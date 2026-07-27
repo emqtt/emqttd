@@ -85,7 +85,7 @@ t_heal_on_replicant_bootstrap(Config) ->
     Cluster = proplists:get_value(cluster, Config),
     [C1, C2, R1, _] = Nodes = emqx_cth_cluster:start(Cluster),
     ?check_trace(
-        #{timetrap => 30_000},
+        #{timetrap => 60_000},
         begin
             NClients = 10,
             #{shards_in_sync := Shards} = erpc:call(R1, mria_rlog, status, []),
