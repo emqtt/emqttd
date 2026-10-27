@@ -413,7 +413,7 @@ defmodule EMQXUmbrella.MixProject do
         {:bbmustache, "1.10.0"},
         {:cth_readable, "1.5.1"},
         common_dep(:proper),
-        {:meck, "1.1.0"}
+        {:meck, "1.2.0"}
       ]
     else
       []
