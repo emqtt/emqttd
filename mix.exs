@@ -62,7 +62,8 @@ defmodule EMQXUmbrella.MixProject do
   def deps(_profile_info, _version) do
     # we need several overrides here because dependencies specify
     # other exact versions, and not ranges.
-    common_deps() ++
+    [common_dep(:classy)] ++
+      common_deps() ++
       quicer_dep() ++
       jq_dep() ++
       extra_release_apps() ++
@@ -81,7 +82,7 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:cowboy),
       common_dep(:esockd),
       common_dep(:rocksdb),
-      common_dep(:ekka),
+      common_dep(:mria),
       common_dep(:gen_rpc),
       common_dep(:grpc),
       common_dep(:minirest),
@@ -174,7 +175,7 @@ defmodule EMQXUmbrella.MixProject do
     end
   end
 
-  def common_dep(:ekka), do: {:ekka, github: "emqx/ekka", tag: "1.0.4", override: true}
+  def common_dep(:mria), do: {:mria, github: "emqx/mria", tag: "1.1.3", override: true}
   def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.18.3", override: true}
   def common_dep(:gproc), do: {:gproc, "1.0.0", override: true}
   def common_dep(:hocon), do: {:hocon, github: "emqx/hocon", tag: "1.0.4", override: true}
