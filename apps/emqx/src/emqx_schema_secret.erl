@@ -15,6 +15,8 @@
 %% HOCON Schema API
 -export([convert_secret/2, source/1]).
 
+-export([deny_file_sources/1]).
+
 %% @doc Secret value.
 -type t() :: binary().
 
@@ -36,6 +38,8 @@
 -dialyzer({nowarn_function, source/1}).
 %% The `is_function/2` guard in `convert_secret/2` hides the opaque `emqx_secret:t/1` type.
 -dialyzer({no_opaque, check_closure/2}).
+%% The argument is known to be a closure, but not to be a secret.
+-dialyzer({no_opaque, file_source/1}).
 
 -define(FILE_SECRET_OPT, file_secret).
 -define(FILE_SECRET_DENIED, <<
@@ -111,3 +115,44 @@ source({file, Filename}) ->
     <<"file://", Filename/binary>>;
 source(Secret) ->
     Secret.
+
+-doc """
+Replace each secret in `Term` that loads its value from a file with an empty secret.
+
+`Term` is a checked config: a map, a list, or a value in one of them.
+Return the new term and the `file://` sources of the replaced secrets.
+""".
+-spec deny_file_sources(Term) -> {Term, [binary()]} when Term :: term().
+deny_file_sources(Term0) ->
+    {Term, Sources} = deny_file_sources(Term0, []),
+    {Term, lists:reverse(Sources)}.
+
+deny_file_sources(Map, Acc0) when is_map(Map) ->
+    maps:fold(
+        fun(Key, Value0, {MapAcc, Acc1}) ->
+            {Value, Acc} = deny_file_sources(Value0, Acc1),
+            {MapAcc#{Key := Value}, Acc}
+        end,
+        {Map, Acc0},
+        Map
+    );
+deny_file_sources([Head0 | Tail0], Acc0) ->
+    {Head, Acc1} = deny_file_sources(Head0, Acc0),
+    {Tail, Acc} = deny_file_sources(Tail0, Acc1),
+    {[Head | Tail], Acc};
+deny_file_sources(Secret, Acc) when is_function(Secret, 0) ->
+    case file_source(Secret) of
+        {ok, Source} -> {emqx_secret:wrap(<<>>), [Source | Acc]};
+        false -> {Secret, Acc}
+    end;
+deny_file_sources(Term, Acc) ->
+    {Term, Acc}.
+
+file_source(Secret) ->
+    try emqx_secret:term(Secret) of
+        {file, Source} -> {ok, unicode:characters_to_binary(Source)};
+        _ -> false
+    catch
+        %% A closure that is not a secret.
+        error:badarg -> false
+    end.
