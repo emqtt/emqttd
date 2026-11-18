@@ -215,3 +215,12 @@ init_metrics() ->
     Specs = [{counter, success}, {counter, fail}],
     ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, message_acked, Specs),
     ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, session_subscribed, Specs).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+main_callbacks_handle_stopped_server_test() ->
+    ?assertEqual(ok, on_config_changed(#{}, #{})),
+    ?assertEqual({error, <<"Plugin is not running">>}, on_health_check()).
+
+-endif.
