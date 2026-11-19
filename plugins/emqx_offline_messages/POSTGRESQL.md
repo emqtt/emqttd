@@ -359,13 +359,3 @@ With `async_batched = true`:
 ./scripts/ct/run.sh --app plugins/emqx_offline_messages
 make plugin-emqx_offline_messages
 ```
-
-The load probe measures database reads and delivery latency. Run it on an otherwise idle host:
-
-```sh
-./scripts/ct/run.sh --app plugins/emqx_offline_messages -- env TERM=dumb SUITES=emqx_offline_messages_pg_load_SUITE make plugins/emqx_offline_messages-ct
-```
-
-It checks that idle subscriptions read PostgreSQL about once per poll interval,
-that subscribers that are up to date receive new messages without database reads,
-and that a stalled subscriber loses no messages.
