@@ -28,51 +28,14 @@ Each function runs on the given connection and raises an error when a statement 
     query/3
 ]).
 
--export_type([
-    namespace/0,
-    topic_id/0,
-    offset/0,
-    start_position/0,
-    encoded_message/0,
-    page_row/0,
-    subscription_row/0
-]).
-
-%% Deployment namespace that isolates the rows of brokers sharing a database.
--type namespace() :: binary().
--type topic_id() :: pos_integer().
--type offset() :: non_neg_integer().
--type start_position() :: earliest | latest.
+-type namespace() :: emqx_omp_backend:namespace().
+-type topic_id() :: emqx_omp_backend:topic_id().
+-type offset() :: emqx_omp_backend:offset().
+-type start_position() :: emqx_omp_backend:start_position().
 -type timestamp_ms() :: integer().
-
-%% Message fields in the versioned JSON format accepted by `omp_append`.
--type encoded_message() :: #{
-    message_id := binary(),
-    sender := binary(),
-    qos := emqx_types:qos(),
-    retain := boolean(),
-    payload := binary(),
-    properties := #{version := 1, values := #{binary() => term()}},
-    published_at := timestamp_ms(),
-    expires_at := timestamp_ms() | null
-}.
-
-%% The topic tip followed by the message columns, which are `null` when no message follows.
--type page_row() :: {
-    _Tip :: offset(),
-    _Offset :: offset() | null,
-    _MessageId :: binary() | null,
-    _Sender :: binary() | null,
-    _QoS :: emqx_types:qos() | null,
-    _Retain :: boolean() | null,
-    _Payload :: binary() | null,
-    _Properties :: binary() | null,
-    _PublishedAt :: timestamp_ms() | null,
-    _ExpiresAt :: timestamp_ms() | null
-}.
-
-%% A subscribed topic and its JSON-encoded subscription options.
--type subscription_row() :: {emqx_types:topic(), binary()}.
+-type encoded_message() :: emqx_omp_backend:encoded_message().
+-type page_row() :: emqx_omp_backend:page_row().
+-type subscription_row() :: emqx_omp_backend:subscription_row().
 
 %%------------------------------------------------------------------------------
 %% API

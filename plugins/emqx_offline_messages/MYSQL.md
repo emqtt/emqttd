@@ -34,9 +34,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON mqtt.* TO 'emqx'@'%';
 
 Alternatively, set `init_default_schema = true`. The plugin installs the schema at startup when
 the schema version is missing. The plugin account then also needs
-the schema owner privileges. Installation is serialized across plugin nodes.
-A node waits at most `query_timeout`, rounded up to whole seconds, for another node's installation.
-If the wait ends first, the start fails and the backend health check fails.
+the schema owner privileges. Several nodes can install the schema at the same time.
 The plugin does not change a complete schema.
 A failed installation or an incompatible schema version fails the backend health check.
 The plugin does not create the database or database account.

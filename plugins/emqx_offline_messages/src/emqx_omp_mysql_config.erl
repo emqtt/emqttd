@@ -63,7 +63,6 @@ parse(Raw) ->
         {database, Database},
         {connect_timeout, Timeout},
         {query_timeout, RequestTimeout},
-        {query_cache_time, 0},
         {try_kill_slow_query, false},
         {queries, [
             "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",

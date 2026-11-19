@@ -24,10 +24,8 @@
     query/3
 ]).
 
-%% Restarts of a transaction or an append call after a deadlock.
+%% Restarts of a transaction after a deadlock.
 -define(TRANSACTION_RETRIES, 3).
-%% MySQL error code of a deadlock.
--define(ER_LOCK_DEADLOCK, 1213).
 %% Size of the `client_id` column.
 -define(MAX_CLIENT_ID_LENGTH, 2048).
 
@@ -53,14 +51,13 @@ close(Conn) ->
 
 -doc """
 Install the packaged schema unless it is already complete.
-Installation is serialized across nodes. A node waits at most `query_timeout` for another
-node's installation. A complete schema is never changed.
+Concurrent installations are safe, because every statement is idempotent.
+A complete schema is never changed.
 """.
 -spec install(config()) -> ok.
-install(#{query_timeout := Timeout} = Config) ->
+install(Config) ->
     {ok, Conn} = connect(Config),
     try
-        ok = lock_schema(Conn, Timeout),
         case is_installed(Conn) of
             true ->
                 ok;
@@ -72,7 +69,6 @@ install(#{query_timeout := Timeout} = Config) ->
                 health(Conn)
         end
     after
-        %% Closing the connection also releases its installation lock.
         close(Conn)
     end.
 
@@ -86,7 +82,7 @@ health(Conn) ->
 Commit a batch at consecutive offsets.
 The transaction is sent as one multi-statement query, so the topic row lock is held for one
 round trip. The lock makes other appends to the topic wait until commit. A rollback releases
-the reserved offsets. A deadlock rolls the transaction back, so the query is repeated.
+the reserved offsets.
 """.
 -spec append(connection(), namespace(), emqx_types:topic(), [
     emqx_omp_backend:encoded_message(), ...
@@ -120,7 +116,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
         "COMMIT;\n"
         "SELECT @omp_first"
     ],
-    {ok, First} = call_append(Conn, SQL, ?TRANSACTION_RETRIES),
+    {ok, First} = call_append(Conn, SQL),
     {ok, {TopicId, First}}.
 
 -doc "Create or update a subscription while serializing its starting position with appends.".
@@ -276,8 +272,8 @@ transaction(Conn, Fun) ->
 -doc """
 Lock the topic row in share mode, and create the row for a new topic first.
 Like `FOR SHARE` in PostgreSQL, the lock blocks appends to the topic until the transaction
-commits, but not other subscriptions. An upsert of an existing row would take an exclusive
-lock, so the row is read first and inserted only when it is missing.
+commits, but not other subscriptions to an existing topic. An upsert of an existing row would
+take an exclusive lock, so the row is read first and inserted only when it is missing.
 """.
 share_lock_topic_tx(Conn, Namespace, Topic) ->
     case select_topic_tx(Conn, Namespace, Topic) of
@@ -331,18 +327,14 @@ select_topic_id(Conn, Namespace, Topic) ->
 -doc """
 Run the append transaction and return the first offset.
 A failed statement stops the query and can leave the transaction open, so it is rolled back.
-The query is repeated after a deadlock.
 """.
-call_append(Conn, SQL, Retries) ->
+call_append(Conn, SQL) ->
     case mysql:query(Conn, SQL) of
         {ok, _Columns, [[First]]} when is_integer(First) ->
             {ok, First};
         {error, Reason} ->
             ok = mysql:query(Conn, <<"ROLLBACK">>),
-            case Reason of
-                {?ER_LOCK_DEADLOCK, _, _} when Retries > 0 -> call_append(Conn, SQL, Retries - 1);
-                _ -> error({mysql, Reason})
-            end
+            error({mysql, Reason})
     end.
 
 -doc "Format an encoded message as a row of the append insert at offset `@omp_first + Index`.".
@@ -384,20 +376,6 @@ sql_bin(Bin) when is_binary(Bin) -> ["FROM_BASE64('", base64:encode(Bin), "')"].
 
 retain_value(true) -> 1;
 retain_value(false) -> 0.
-
--doc """
-Take the database-wide installation lock, waiting at most `Timeout` milliseconds.
-GET_LOCK waits whole seconds, so the wait is rounded up. The statement gets one more second,
-so that the driver does not time out before the lock wait ends.
-""".
-lock_schema(Conn, Timeout) ->
-    Seconds = max(1, ceil(Timeout / 1000)),
-    SQL = "SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), ':mqtt_omp_schema'), 256), ?)",
-    case mysql:query(Conn, SQL, [Seconds], Seconds * 1000 + 1000) of
-        {ok, _Columns, [[1]]} -> ok;
-        {ok, _Columns, [[_TimeoutOrNull]]} -> error(schema_lock_timeout);
-        {error, Reason} -> error({mysql, Reason})
-    end.
 
 -doc "Return `true` when the schema version is present.".
 is_installed(Conn) ->

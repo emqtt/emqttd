@@ -25,7 +25,7 @@ cases() ->
         t_append_binary_values,
         t_append_sql_text,
         t_append_failure_unlocks,
-        t_schema_lock_timeout,
+        t_concurrent_install,
         t_consumed_cleanup_race,
         t_append_timeout,
         t_config
@@ -211,21 +211,19 @@ t_append_failure_unlocks(Config) ->
     {ok, _} = emqx_omp_mysql_sql:query(Other, "ROLLBACK", []),
     ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg])).
 
--doc "Fail MySQL installation after `query_timeout` while another connection installs.".
-t_schema_lock_timeout(Config) ->
+-doc "Install the schema into an empty database from several connections at the same time.".
+t_concurrent_install(Config) ->
     Conn = ?config(db, Config),
-    Raw = ?config(raw, Config),
-    Parsed = parse(mysql, Raw#{<<"query_timeout">> => 1000}),
-    %% Hold the installation lock as another node would during its installation.
-    LockName = "SHA2(CONCAT(DATABASE(), ':mqtt_omp_schema'), 256)",
-    {ok, [{1}]} = emqx_omp_mysql_sql:query(Conn, ["SELECT GET_LOCK(", LockName, ", 0)"], []),
-    emqx_common_test_helpers:on_exit(fun() ->
-        emqx_omp_mysql_sql:query(Conn, ["SELECT RELEASE_LOCK(", LockName, ")"], [])
-    end),
-    %% The installation waits about one second instead of thirty.
-    {Time, Result} = timer:tc(fun() -> catch emqx_omp_mysql_sql:install(Parsed) end, millisecond),
-    ?assertMatch({'EXIT', {schema_lock_timeout, _}}, Result),
-    ?assert(Time < 5000).
+    SQL = fun(Query) -> emqx_omp_mysql_sql:query(Conn, Query, []) end,
+    {ok, _} = SQL("DROP DATABASE IF EXISTS omp_install_race"),
+    {ok, _} = SQL("CREATE DATABASE omp_install_race"),
+    emqx_common_test_helpers:on_exit(fun() -> SQL("DROP DATABASE omp_install_race") end),
+    Parsed = parse(mysql, (?config(raw, Config))#{<<"database">> => <<"omp_install_race">>}),
+    Results = emqx_utils:pmap(
+        fun(_) -> catch emqx_omp_mysql_sql:install(Parsed) end, lists:seq(1, 8), 30000
+    ),
+    ?assertEqual(lists:duplicate(8, ok), Results),
+    {ok, [{1}]} = SQL("SELECT version FROM omp_install_race.mqtt_omp_schema").
 
 -doc "Check that the topic lock orders a `latest` subscription before later appends.".
 t_consumed_cleanup_race(Config) ->
