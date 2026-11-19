@@ -161,7 +161,7 @@ count_messages(Id, Raw, Topic) ->
         case Id of
             postgresql ->
                 """
-                SELECT count(*) FROM mqtt_pg_message JOIN mqtt_pg_topic USING (topic_id)
+                SELECT count(*) FROM mqtt_omp_message JOIN mqtt_omp_topic USING (topic_id)
                 WHERE namespace = $1 AND topic = $2
                 """;
             mysql ->

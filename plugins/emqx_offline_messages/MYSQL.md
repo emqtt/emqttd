@@ -42,7 +42,8 @@ The plugin does not create the database or database account.
 ```hocon
 mysql {
     enable = true
-    server = "mysql.example.net:3306"
+    host = "mysql.example.net"
+    port = 3306
     database = "mqtt"
     username = "emqx"
     password = "secret"
@@ -53,7 +54,7 @@ mysql {
 }
 ```
 
-Connection settings are `server`, `database`, `username`, `password`, `ssl` and `query_timeout`.
+Connection settings are `host`, `port`, `database`, `username`, `password`, `ssl` and `query_timeout`.
 Delivery settings match PostgreSQL: `namespace`, `topics`, `async_batched`, `max_topic_length`,
 `new_subscription_start`, `writer`, `read`, `checkpoint` and `retention`.
 The three connection pool settings are `message_publish_pool_size`, `message_read_pool_size`

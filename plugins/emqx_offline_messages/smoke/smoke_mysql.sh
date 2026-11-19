@@ -139,7 +139,8 @@ put_config <<'JSON'
   "mysql": {
     "enable": true,
     "init_default_schema": true,
-    "server": "mysql:3306",
+    "host": "mysql",
+    "port": 3306,
     "database": "emqx",
     "message_publish_pool_size": 4,
     "message_read_pool_size": 4,

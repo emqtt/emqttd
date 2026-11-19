@@ -81,12 +81,12 @@ config_module(Config) ->
 bad_endpoint(Config, Raw) ->
     case backend_id(Config) of
         postgresql -> Raw#{<<"port">> => 1};
-        mysql -> Raw#{<<"server">> => <<"mysql:1">>}
+        mysql -> Raw#{<<"port">> => 1}
     end.
 
 messages(Config, Topic) ->
     SQL = """
-    SELECT m.msg_offset, m.payload FROM mqtt_pg_message m JOIN mqtt_pg_topic t USING (topic_id)
+    SELECT m.msg_offset, m.payload FROM mqtt_omp_message m JOIN mqtt_omp_topic t USING (topic_id)
     WHERE t.namespace = $1 AND t.topic = $2 ORDER BY m.msg_offset
     """,
     sql(Config, ?config(db, Config), SQL, [?config(namespace, Config), Topic]).
@@ -110,7 +110,7 @@ cursor(Config, ClientId, Topic) ->
     end.
 
 delete_subscriptions(Config) ->
-    SQL = "DELETE FROM mqtt_pg_subscription WHERE namespace = $1",
+    SQL = "DELETE FROM mqtt_omp_subscription WHERE namespace = $1",
     sql(Config, ?config(db, Config), SQL, [?config(namespace, Config)]).
 
 sql(Config, Conn, PostgreSQL, Params) ->
@@ -122,7 +122,7 @@ sql(Config, Conn, PostgreSQL, Params) ->
             emqx_omp_mysql_sql ->
                 %% The test SQL uses parameters in ascending order with no repeats.
                 Renamed = binary:replace(
-                    iolist_to_binary(PostgreSQL), <<"mqtt_pg_">>, <<"mqtt_omp_">>, [global]
+                    iolist_to_binary(PostgreSQL), <<"mqtt_omp_">>, <<"mqtt_omp_">>, [global]
                 ),
                 re:replace(Renamed, "\\$[1-9][0-9]*", "?", [global, {return, binary}])
         end,
@@ -274,7 +274,7 @@ t_append_serialization(Config) ->
     {ok, _} = Backend:query(Conn0, "BEGIN", []),
     {Table, Parameter} =
         case Id of
-            postgresql -> {"mqtt_pg_topic", "$1"};
+            postgresql -> {"mqtt_omp_topic", "$1"};
             mysql -> {"mqtt_omp_topic", "?"}
         end,
     {ok, _} = Backend:query(
@@ -311,7 +311,7 @@ t_subscribe_share_lock(Config) ->
     {ok, _} = Backend:query(Conn0, "BEGIN", []),
     SQL =
         case Id of
-            postgresql -> "SELECT next_offset FROM mqtt_pg_topic WHERE topic_id = $1 FOR SHARE";
+            postgresql -> "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = $1 FOR SHARE";
             mysql -> "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = ? LOCK IN SHARE MODE"
         end,
     {ok, _} = Backend:query(Conn0, SQL, [TopicId]),
@@ -750,8 +750,8 @@ raw(Id, Namespace) ->
     },
     case Id of
         postgresql -> Common#{<<"host">> => <<"pgsql">>};
-        mysql -> Common#{<<"server">> => <<"mysql:3306">>};
-        mariadb -> Common#{<<"server">> => <<"mariadb:3306">>}
+        mysql -> Common#{<<"host">> => <<"mysql">>};
+        mariadb -> Common#{<<"host">> => <<"mariadb">>}
     end.
 
 parse(postgresql, Raw) -> emqx_omp_pg_config:parse(Raw);
@@ -979,7 +979,7 @@ t_mixed_qos(Config) ->
         sql(
             Config,
             ?config(db, Config),
-            "SELECT m.msg_offset, m.qos FROM mqtt_pg_message m JOIN mqtt_pg_topic t USING (topic_id) WHERE t.namespace = $1 ORDER BY 1",
+            "SELECT m.msg_offset, m.qos FROM mqtt_omp_message m JOIN mqtt_omp_topic t USING (topic_id) WHERE t.namespace = $1 ORDER BY 1",
             [?config(namespace, Config)]
         )
     ),
@@ -1035,7 +1035,7 @@ t_settlement(Config) ->
     sql(
         Config,
         Conn,
-        "UPDATE mqtt_pg_message SET properties = '{}' WHERE msg_offset = 3 AND topic_id IN (SELECT topic_id FROM mqtt_pg_topic WHERE namespace = $1)",
+        "UPDATE mqtt_omp_message SET properties = '{}' WHERE msg_offset = 3 AND topic_id IN (SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $1)",
         [?config(namespace, Config)]
     ),
     %% Reject one delivery and acknowledge the next to acknowledge every preceding offset.
@@ -1064,7 +1064,7 @@ t_retention_and_gaps(Config) ->
     sql(
         Config,
         Conn,
-        "DELETE FROM mqtt_pg_message WHERE msg_offset = 4 AND topic_id IN (SELECT topic_id FROM mqtt_pg_topic WHERE namespace = $1)",
+        "DELETE FROM mqtt_omp_message WHERE msg_offset = 4 AND topic_id IN (SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $1)",
         [?config(namespace, Config)]
     ),
     %% Restore the subscription and verify that replay skips the deleted offsets.
@@ -1159,7 +1159,7 @@ t_ack_after_commit(Config) ->
     sql(
         Config,
         Conn,
-        "SELECT topic_id FROM mqtt_pg_topic WHERE namespace = $1 AND topic = $2 FOR UPDATE",
+        "SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $1 AND topic = $2 FOR UPDATE",
         [?config(namespace, Config), Topic]
     ),
     Parent = self(),
@@ -1206,7 +1206,7 @@ t_async_ack_before_commit(Config) ->
     sql(
         Config,
         Conn,
-        "SELECT topic_id FROM mqtt_pg_topic WHERE namespace = $1 AND topic = $2 FOR UPDATE",
+        "SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $1 AND topic = $2 FOR UPDATE",
         [?config(namespace, Config), Topic]
     ),
     %% Both MQTT handshakes finish before the lock is released.

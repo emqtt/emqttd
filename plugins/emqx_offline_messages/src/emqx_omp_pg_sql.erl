@@ -82,7 +82,7 @@ install(Config) ->
 -doc "Check that the schema version table exists and contains version 1.".
 -spec health(epgsql:connection()) -> ok.
 health(Conn) ->
-    {ok, [{1}]} = query(Conn, "SELECT version FROM mqtt_pg_schema", []),
+    {ok, [{1}]} = query(Conn, "SELECT version FROM mqtt_omp_schema", []),
     ok.
 
 -doc "Append encoded messages with consecutive offsets and return the topic ID and first offset.".
@@ -109,13 +109,13 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     transaction(Conn, fun() ->
         {ok, _} = query(
             Conn,
-            "INSERT INTO mqtt_pg_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            "INSERT INTO mqtt_omp_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING",
             [Namespace, Topic]
         ),
         {ok, [{Id, Next}]} = query(
             Conn,
             """
-            SELECT topic_id, next_offset FROM mqtt_pg_topic
+            SELECT topic_id, next_offset FROM mqtt_omp_topic
             WHERE namespace = $1 AND topic = $2 FOR SHARE
             """,
             [Namespace, Topic]
@@ -126,7 +126,7 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
                 latest -> Next - 1
             end,
         {ok, [{Cursor}]} = query(Conn, """
-        INSERT INTO mqtt_pg_subscription(namespace, client_id, topic_id, subopts, ack_offset)
+        INSERT INTO mqtt_omp_subscription(namespace, client_id, topic_id, subopts, ack_offset)
         VALUES ($1, $2, $3, $4::jsonb, $5)
         ON CONFLICT (namespace, client_id, topic_id) DO UPDATE
         SET subopts = EXCLUDED.subopts
@@ -138,8 +138,8 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
 -doc "Read the stored replay cursor without changing the subscription.".
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     Result = query(Conn, """
-    SELECT t.topic_id, s.ack_offset FROM mqtt_pg_subscription s
-    JOIN mqtt_pg_topic t USING (topic_id)
+    SELECT t.topic_id, s.ack_offset FROM mqtt_omp_subscription s
+    JOIN mqtt_omp_topic t USING (topic_id)
     WHERE s.namespace = $1 AND s.client_id = $2 AND t.namespace = $1 AND t.topic = $3
     """, [Namespace, ClientId, Topic]),
     case Result of
@@ -152,7 +152,7 @@ subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     {ok, [subscription_row()]}.
 restore(Conn, Namespace, ClientId) ->
     query(Conn, """
-    SELECT t.topic, s.subopts FROM mqtt_pg_subscription s JOIN mqtt_pg_topic t USING (topic_id)
+    SELECT t.topic, s.subopts FROM mqtt_omp_subscription s JOIN mqtt_omp_topic t USING (topic_id)
     WHERE s.namespace = $1 AND s.client_id = $2
     """, [Namespace, ClientId]).
 
@@ -161,7 +161,7 @@ restore(Conn, Namespace, ClientId) ->
     {ok, non_neg_integer()}.
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
     query(Conn, """
-    DELETE FROM mqtt_pg_subscription s USING mqtt_pg_topic t
+    DELETE FROM mqtt_omp_subscription s USING mqtt_omp_topic t
     WHERE s.topic_id = t.topic_id AND s.namespace = $1 AND s.client_id = $2 AND t.topic = $3
     """, [Namespace, ClientId, Topic]).
 
@@ -171,7 +171,7 @@ unsubscribe(Conn, Namespace, ClientId, Topic) ->
 ) -> {ok, non_neg_integer()}.
 checkpoint(Conn, Namespace, ClientId, TopicId, Offset) ->
     query(Conn, """
-    UPDATE mqtt_pg_subscription SET ack_offset = GREATEST(ack_offset, $4)
+    UPDATE mqtt_omp_subscription SET ack_offset = GREATEST(ack_offset, $4)
     WHERE namespace = $1 AND client_id = $2 AND topic_id = $3
     """, [Namespace, ClientId, TopicId, Offset]).
 
@@ -184,8 +184,8 @@ page(Conn, TopicId, Cursor, Count) ->
     query(Conn, """
     SELECT t.next_offset - 1, m.msg_offset, m.message_id, m.sender, m.qos, m.retain,
            m.payload, m.properties, m.published_at, m.expires_at
-    FROM mqtt_pg_topic t LEFT JOIN LATERAL (
-      SELECT * FROM mqtt_pg_message
+    FROM mqtt_omp_topic t LEFT JOIN LATERAL (
+      SELECT * FROM mqtt_omp_message
       WHERE topic_id = t.topic_id AND msg_offset > $2 ORDER BY msg_offset LIMIT $3
     ) m ON true
     WHERE t.topic_id = $1 ORDER BY m.msg_offset
@@ -196,7 +196,7 @@ page(Conn, TopicId, Cursor, Count) ->
     {ok, [{topic_id(), Next :: offset()}]}.
 topics(Conn, Namespace, After, Limit) ->
     query(Conn, """
-    SELECT topic_id, next_offset FROM mqtt_pg_topic
+    SELECT topic_id, next_offset FROM mqtt_omp_topic
     WHERE namespace = $1 AND topic_id > $2 ORDER BY topic_id LIMIT $3
     """, [Namespace, After, Limit]).
 
@@ -205,7 +205,7 @@ topics(Conn, Namespace, After, Limit) ->
 age_cutoff(Conn, TopicId, Next, Oldest) ->
     %% The scan stops at the end of the expired prefix.
     Result = query(Conn, """
-    SELECT msg_offset FROM mqtt_pg_message
+    SELECT msg_offset FROM mqtt_omp_message
     WHERE topic_id = $1 AND published_at >= $2 ORDER BY msg_offset LIMIT 1
     """, [TopicId, Oldest]),
     case Result of
@@ -218,7 +218,7 @@ age_cutoff(Conn, TopicId, Next, Oldest) ->
 consumed_cutoff(Conn, TopicId, Next) ->
     %% A subscribe transaction blocks appends until its row commits, so no subscriber can
     %% acknowledge an offset above the new subscription's start before this query sees it.
-    SQL = "SELECT min(ack_offset) FROM mqtt_pg_subscription WHERE topic_id = $1",
+    SQL = "SELECT min(ack_offset) FROM mqtt_omp_subscription WHERE topic_id = $1",
     case query(Conn, SQL, [TopicId]) of
         {ok, [{null}]} -> {ok, Next};
         {ok, [{Acked}]} -> {ok, Acked + 1}
@@ -229,7 +229,7 @@ consumed_cutoff(Conn, TopicId, Next) ->
     {ok, Removed :: non_neg_integer()}.
 trim(Conn, TopicId, Cutoff, Batch) ->
     Result = query(Conn, """
-    SELECT min(msg_offset), max(msg_offset) FROM mqtt_pg_message
+    SELECT min(msg_offset), max(msg_offset) FROM mqtt_omp_message
     WHERE topic_id = $1 AND msg_offset < $2
     """, [TopicId, Cutoff]),
     case Result of
@@ -265,6 +265,6 @@ trim_range(_Conn, _TopicId, Min, Max, _Batch, Removed) when Min > Max ->
 trim_range(Conn, TopicId, Min, Max, Batch, Removed0) ->
     Last = min(Max, Min + Batch - 1),
     {ok, Count} = query(Conn, """
-    DELETE FROM mqtt_pg_message WHERE topic_id = $1 AND msg_offset BETWEEN $2 AND $3
+    DELETE FROM mqtt_omp_message WHERE topic_id = $1 AND msg_offset BETWEEN $2 AND $3
     """, [TopicId, Min, Last]),
     trim_range(Conn, TopicId, Last + 1, Max, Batch, Removed0 + Count).

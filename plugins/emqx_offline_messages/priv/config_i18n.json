@@ -76,13 +76,21 @@
     "$mysql_async_batched_desc": {
         "en": "Acknowledge QoS 1/2 publishes after buffer admission, before MySQL commits them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
     },
-    "$mysql_server_label": {
-        "en": "MySQL Server",
-        "zh": "MySQL 服务器"
+    "$mysql_host_label": {
+        "en": "MySQL Host",
+        "zh": "MySQL 主机"
     },
-    "$mysql_server_desc": {
-        "en": "MySQL server addresses",
-        "zh": "MySQL 服务器地址"
+    "$mysql_host_desc": {
+        "en": "MySQL server host name or IP address",
+        "zh": "MySQL 服务器主机名或 IP 地址"
+    },
+    "$mysql_port_label": {
+        "en": "MySQL Port",
+        "zh": "MySQL 端口"
+    },
+    "$mysql_port_desc": {
+        "en": "MySQL server port",
+        "zh": "MySQL 服务器端口"
     },
     "$mysql_database_label": {
         "en": "MySQL Database",

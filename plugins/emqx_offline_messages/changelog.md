@@ -17,6 +17,7 @@ Breaking changes:
   configure and start 3.0.0. The old configuration is not used.
 - MySQL uses new `mqtt_omp_*` tables. Run `priv/mysql-convert-legacy.sql` to convert data from
   the default `mqtt_msg` and `mqtt_sub` tables.
+- MySQL replaces `server` with separate `host` and `port` settings, as in PostgreSQL.
 - MySQL no longer accepts custom SQL settings.
 - A MySQL acknowledgement advances the progress of one subscriber instead of deleting the message.
 - Authorization denies exact-topic subscriptions to MySQL-managed topics with QoS other than 1,

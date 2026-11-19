@@ -8,7 +8,8 @@ mysql {
         certfile = "/certs/mysql-client.crt"
         keyfile = "/certs/mysql-client.key"
     }
-    server = "mysql:3306"
+    host = "mysql"
+    port = 3306
     username = "emqx"
     password = "public"
     database = "emqx"

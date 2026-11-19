@@ -32,14 +32,25 @@
             }
           },
           {
-            "name": "server",
+            "name": "host",
             "type": "string",
-            "default": "127.0.0.1:3306",
+            "default": "127.0.0.1",
             "$ui": {
               "component": "input",
               "required": true,
-              "label": "$mysql_server_label",
-              "description": "$mysql_server_desc"
+              "label": "$mysql_host_label",
+              "description": "$mysql_host_desc"
+            }
+          },
+          {
+            "name": "port",
+            "type": "int",
+            "default": 3306,
+            "$ui": {
+              "component": "input-number",
+              "required": true,
+              "label": "$mysql_port_label",
+              "description": "$mysql_port_desc"
             }
           },
           {

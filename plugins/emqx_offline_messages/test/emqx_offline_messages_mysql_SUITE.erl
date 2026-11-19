@@ -310,7 +310,7 @@ t_config(_Config) ->
     Parsed1 = parse(mysql, maps:get(<<"mysql">>, Decoded)),
     ?assertEqual(maps:remove(instance, Parsed0), maps:remove(instance, Parsed1)),
     #{connection := Connection} = parse(mysql, #{
-        <<"server">> => <<"database.example.net:3306">>,
+        <<"host">> => <<"database.example.net">>,
         <<"ssl">> => #{<<"enable">> => true}
     }),
     SSL = proplists:get_value(ssl, Connection),

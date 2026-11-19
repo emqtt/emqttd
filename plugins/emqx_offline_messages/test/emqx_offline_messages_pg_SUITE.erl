@@ -48,7 +48,7 @@ drop_schema() ->
     }),
     {ok, Conn} = emqx_omp_store:connect(Parsed),
     _ = epgsql:squery(Conn, """
-    DROP TABLE IF EXISTS mqtt_pg_subscription, mqtt_pg_message, mqtt_pg_topic, mqtt_pg_schema CASCADE;
+    DROP TABLE IF EXISTS mqtt_omp_subscription, mqtt_omp_message, mqtt_omp_topic, mqtt_omp_schema CASCADE;
     DROP FUNCTION IF EXISTS omp_append(text, text, text, jsonb);
     DROP FUNCTION IF EXISTS omp_append(text, text, jsonb);
     """),
@@ -72,7 +72,9 @@ init_per_testcase(Case, Config) ->
     {ok, Conn} = emqx_omp_store:connect(Parsed),
     ok = emqx_omp_store:install(Parsed),
     _ = sql(
-        Conn, "TRUNCATE mqtt_pg_subscription, mqtt_pg_message, mqtt_pg_topic RESTART IDENTITY", []
+        Conn,
+        "TRUNCATE mqtt_omp_subscription, mqtt_omp_message, mqtt_omp_topic RESTART IDENTITY",
+        []
     ),
     ok = emqx_offline_messages:on_config_changed(#{}, #{<<"postgresql">> => Raw}),
     [{namespace, Namespace}, {raw, Raw}, {db, Conn}, {pg_config, Parsed} | Config].
@@ -171,7 +173,7 @@ t_write_failure(Config) ->
             Pub = client(Config, atom_to_binary(Version), [{proto_ver, Version}]),
             Conn = ?config(db, Config),
             sql(Conn, "BEGIN", []),
-            sql(Conn, "LOCK TABLE mqtt_pg_topic IN ACCESS EXCLUSIVE MODE", []),
+            sql(Conn, "LOCK TABLE mqtt_omp_topic IN ACCESS EXCLUSIVE MODE", []),
             lists:foreach(
                 fun(QoS) ->
                     ?assertMatch(
@@ -206,7 +208,7 @@ t_consumed_cleanup_race(Config) ->
     {ok, _} = emqx_omp_pg_sql:checkpoint(Conn0, Namespace, <<"old">>, Id, 2),
     %% Hold the share lock as a subscribe transaction does after its tip read.
     sql(Conn1, "BEGIN", []),
-    [{3}] = sql(Conn1, "SELECT next_offset FROM mqtt_pg_topic WHERE topic_id = $1 FOR SHARE", [Id]),
+    [{3}] = sql(Conn1, "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = $1 FOR SHARE", [Id]),
     Parent = self(),
     spawn_link(fun() -> Parent ! {appended, store_append(Conn0, Config, Topic, [<<"3">>])} end),
     receive
@@ -216,7 +218,7 @@ t_consumed_cleanup_race(Config) ->
     sql(
         Conn1,
         """
-        INSERT INTO mqtt_pg_subscription(namespace, client_id, topic_id, subopts, ack_offset)
+        INSERT INTO mqtt_omp_subscription(namespace, client_id, topic_id, subopts, ack_offset)
         VALUES ($1, 'new', $2, '{}', 2)
         """,
         [Namespace, Id]
@@ -271,7 +273,7 @@ t_storage(Config) ->
     {ok, {Id, 4}} = emqx_omp_pg_sql:append(Conn, Namespace, Topic, [Encode(0)]),
     ?assertEqual(
         [{1, 0}, {2, 1}, {3, 2}, {4, 0}],
-        sql(Conn, "SELECT msg_offset, qos FROM mqtt_pg_message ORDER BY 1", [])
+        sql(Conn, "SELECT msg_offset, qos FROM mqtt_omp_message ORDER BY 1", [])
     ),
     ?assertMatch(
         {ok, #{cursor := 4}},
@@ -286,16 +288,16 @@ t_storage(Config) ->
         emqx_omp_pg_sql:subscribe(Conn, Namespace, <<"earliest">>, Topic, #{qos => 1}, earliest)
     ),
     ?assertEqual(
-        [{<<"mqtt_pg_subscription_topic">>}],
+        [{<<"mqtt_omp_subscription_topic">>}],
         sql(
             Conn,
-            "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_pg_subscription' AND indexname <> 'mqtt_pg_subscription_pkey'",
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_omp_subscription' AND indexname <> 'mqtt_omp_subscription_pkey'",
             []
         )
     ),
     ?assertEqual(
-        [{<<"mqtt_pg_message_pkey">>}],
-        sql(Conn, "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_pg_message'", [])
+        [{<<"mqtt_omp_message_pkey">>}],
+        sql(Conn, "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_omp_message'", [])
     ).
 
 %%------------------------------------------------------------------------------
@@ -315,7 +317,7 @@ append(Config, Topic, Payloads) ->
 
 messages(Config, Topic) ->
     sql(?config(db, Config), """
-    SELECT m.msg_offset, m.payload FROM mqtt_pg_message m JOIN mqtt_pg_topic t USING(topic_id)
+    SELECT m.msg_offset, m.payload FROM mqtt_omp_message m JOIN mqtt_omp_topic t USING(topic_id)
     WHERE t.namespace = $1 AND t.topic = $2 ORDER BY m.msg_offset
     """, [?config(namespace, Config), Topic]).
 
@@ -355,7 +357,7 @@ no_messages() ->
 
 cursor(Config, ClientId, Topic) ->
     case sql(?config(db, Config), """
-    SELECT s.ack_offset FROM mqtt_pg_subscription s JOIN mqtt_pg_topic t USING(topic_id)
+    SELECT s.ack_offset FROM mqtt_omp_subscription s JOIN mqtt_omp_topic t USING(topic_id)
     WHERE s.namespace = $1 AND s.client_id = $2 AND t.topic = $3
     """, [?config(namespace, Config), ClientId, Topic]) of
         [{Offset}] -> Offset;

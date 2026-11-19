@@ -354,15 +354,15 @@ t_redis_table_cleanup(_Config) ->
     ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"mqtt:sub:*">>])).
 
 set_backend(Server, Config) when Server =:= mysql_tcp; Server =:= mariadb_tcp ->
-    Address =
+    Host =
         case Server of
-            mysql_tcp -> <<"mysql:3306">>;
-            mariadb_tcp -> <<"mariadb:3306">>
+            mysql_tcp -> <<"mysql">>;
+            mariadb_tcp -> <<"mariadb">>
         end,
     PluginConfig0 = ?config(plugin_config, Config),
     PluginConfig1 = emqx_utils_maps:deep_put([<<"mysql">>, <<"enable">>], PluginConfig0, true),
     PluginConfig2 = emqx_utils_maps:deep_put(
-        [<<"mysql">>, <<"server">>], PluginConfig1, Address
+        [<<"mysql">>, <<"host">>], PluginConfig1, Host
     ),
     PluginConfig3 = emqx_utils_maps:deep_put(
         [<<"mysql">>, <<"ssl">>, <<"enable">>], PluginConfig2, false
@@ -372,7 +372,7 @@ set_backend(mysql_ssl, Config) ->
     PluginConfig0 = ?config(plugin_config, Config),
     PluginConfig1 = emqx_utils_maps:deep_put([<<"mysql">>, <<"enable">>], PluginConfig0, true),
     PluginConfig2 = emqx_utils_maps:deep_put(
-        [<<"mysql">>, <<"server">>], PluginConfig1, <<"mysql-tls:3306">>
+        [<<"mysql">>, <<"host">>], PluginConfig1, <<"mysql-tls">>
     ),
     PluginConfig3 = set_ssl_enabled([<<"mysql">>], PluginConfig2),
     [{backend, mysql} | ?set_config(plugin_config, PluginConfig3, Config)];
@@ -507,7 +507,7 @@ plugin_config() ->
             <<"enable">> => false,
             <<"ssl">> => DefaultSSLConfig#{<<"server_name_indication">> => <<"mysql-server">>},
             <<"topics">> => [<<"t/#">>],
-            <<"server">> => <<"mysql:3306">>,
+            <<"host">> => <<"mysql">>,
             <<"username">> => <<"root">>,
             <<"password">> => <<"public">>,
             <<"message_publish_pool_size">> => 2,

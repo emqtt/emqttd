@@ -18,7 +18,8 @@ desc(_) -> undefined.
 fields(config) ->
     [
         {enable, mk(boolean(), false)},
-        {server, mk(binary(), <<"127.0.0.1:3306">>)},
+        {host, mk(binary(), <<"127.0.0.1">>)},
+        {port, mk(range(1, 65535), 3306)},
         {database, mk(binary(), <<"mqtt">>)},
         {username, mk(binary(), <<"root">>)},
         {password, hoconsc:mk(binary(), #{default => <<"public">>, sensitive => true})},
@@ -32,14 +33,14 @@ mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).
 parse(Raw) ->
     Config = emqx_omp_config:parse(?MODULE, Raw),
     #{
-        server := Server,
+        host := Host,
+        port := Port,
         database := Database,
         username := Username,
         password := Password,
         ssl := SSL,
         query_timeout := Timeout
     } = Config,
-    #{hostname := Host, port := Port} = emqx_schema:parse_server(Server, #{default_port => 3306}),
     ClientSSL =
         case SSL of
             #{server_name_indication := "auto"} -> SSL#{server_name_indication := Host};
@@ -56,7 +57,7 @@ parse(Raw) ->
     LockWait = max(1, ceil(Timeout / 1000)),
     RequestTimeout = LockWait * 1000 + ?REPLY_MARGIN,
     Connection = [
-        {host, Host},
+        {host, binary_to_list(Host)},
         {port, Port},
         {user, Username},
         {password, Password},
