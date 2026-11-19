@@ -2,7 +2,11 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
 -module(emqx_omp).
--moduledoc "Shared offline message lifecycle and MQTT hooks.".
+-moduledoc """
+Lifecycle and MQTT hooks of the offline message backends.
+The SQL backends share the delivery runtime. Redis keeps its own runtime, and this module
+starts and stops it, and rejects Redis-managed publishes while the runtime is not ready.
+""".
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").

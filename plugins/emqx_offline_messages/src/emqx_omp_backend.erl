@@ -15,7 +15,58 @@
     subscription_row/0
 ]).
 
--type config() :: #{backend := module(), backend_id := postgresql | mysql, atom() => term()}.
+-type writer_config() :: #{
+    pool_size := pos_integer(),
+    min_flush_timeout := pos_integer(),
+    max_flush_timeout := pos_integer(),
+    flush_max_messages := pos_integer(),
+    flush_max_bytes := pos_integer(),
+    call_timeout := pos_integer()
+}.
+-type read_config() :: #{
+    page_max_messages := pos_integer(),
+    reorder_max_distance := pos_integer(),
+    reorder_timeout := pos_integer(),
+    idle_poll_interval := pos_integer()
+}.
+-type checkpoint_config() :: #{interval := pos_integer(), max_pending := pos_integer()}.
+-type retention_config() :: #{
+    max_age := pos_integer(), max_messages := pos_integer(), interval := pos_integer()
+}.
+%% Validated configuration of an SQL backend. `instance` changes on every parse and identifies
+%% the running backend.
+-type config() :: #{
+    enable := boolean(),
+    host := binary(),
+    port := inet:port_number(),
+    database := binary(),
+    username := binary(),
+    password := binary(),
+    ssl := map(),
+    namespace := namespace(),
+    topics := [emqx_types:topic()],
+    init_default_schema := boolean(),
+    async_batched := boolean(),
+    max_topic_length := pos_integer(),
+    new_subscription_start := start_position(),
+    query_timeout := pos_integer(),
+    %% How long the client waits for a statement reply.
+    request_timeout := pos_integer(),
+    message_publish_pool_size := pos_integer(),
+    message_read_pool_size := pos_integer(),
+    subscription_meta_pool_size := pos_integer(),
+    writer := writer_config(),
+    read := read_config(),
+    checkpoint := checkpoint_config(),
+    retention := retention_config(),
+    %% Driver connection options.
+    connection := term(),
+    backend := module(),
+    backend_id := postgresql | mysql,
+    instance := reference(),
+    %% PostgreSQL only.
+    set_statement_timeout => boolean()
+}.
 -type namespace() :: binary().
 -type topic_id() :: pos_integer().
 -type offset() :: non_neg_integer().
