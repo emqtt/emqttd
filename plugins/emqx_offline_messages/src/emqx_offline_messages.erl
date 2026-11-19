@@ -15,7 +15,8 @@
     current_config/0,
     start_link/0,
     child_spec/0,
-    validate_backends/1
+    validate_backends/1,
+    health_check/1
 ]).
 
 %% Plugin callbacks
@@ -35,6 +36,7 @@
 
 -define(SERVER, ?MODULE).
 -define(TIMEOUT, 15000).
+-define(HEALTH_CHECK_TIMEOUT, 5000).
 
 %%--------------------------------------------------------------------
 %% Events
@@ -181,18 +183,29 @@ apply_config_changed(OldConf, NewConf) ->
     emqx_omp:apply_changes(Changes).
 
 handle_on_health_check() ->
-    Config = current_config(),
-    DefaultConf = #{<<"enable">> => false},
-    MysqlConf = maps:get(<<"mysql">>, Config, DefaultConf),
-    RedisConf = maps:get(<<"redis">>, Config, DefaultConf),
-    MysqlStatus = emqx_omp:on_health_check(mysql, MysqlConf),
-    RedisStatus = emqx_offline_messages_redis:on_health_check(RedisConf),
-    PgStatus = emqx_omp:on_health_check(
-        postgresql, maps:get(<<"postgresql">>, Config, DefaultConf)
+    health_check(current_config()).
+
+-doc "Check the backends in parallel. Each check fails after `HEALTH_CHECK_TIMEOUT`.".
+-spec health_check(map()) -> ok | {error, binary()}.
+health_check(Config) ->
+    Checks = [
+        {<<"mysql">>, fun(Conf) -> emqx_omp:on_health_check(mysql, Conf) end},
+        {<<"redis">>, fun emqx_offline_messages_redis:on_health_check/1},
+        {<<"postgresql">>, fun(Conf) -> emqx_omp:on_health_check(postgresql, Conf) end}
+    ],
+    Statuses = emqx_utils:pmap(
+        fun({Id, Check}) ->
+            Conf = maps:get(Id, Config, #{<<"enable">> => false}),
+            try
+                emqx_utils:nolink_apply(fun() -> Check(Conf) end, ?HEALTH_CHECK_TIMEOUT)
+            catch
+                exit:timeout -> {error, <<Id/binary, " health check timed out">>}
+            end
+        end,
+        Checks,
+        infinity
     ),
-    Errors =
-        status_to_error_list(MysqlStatus) ++ status_to_error_list(RedisStatus) ++
-            status_to_error_list(PgStatus),
+    Errors = lists:append([status_to_error_list(Status) || Status <- Statuses]),
     case Errors of
         [] ->
             ok;

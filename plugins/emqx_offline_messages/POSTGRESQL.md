@@ -256,6 +256,7 @@ The database account of the application needs access to the plugin tables.
 ### Health and metrics
 
 The plugin health check fails when PostgreSQL is not reachable or the schema version does not match.
+The backends are checked in parallel. A backend that does not answer within 5 seconds fails the check.
 The plugin reports these counters:
 
 - `write_failed`: messages that could not be written,

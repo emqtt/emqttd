@@ -1445,6 +1445,23 @@ t_reload(Config) ->
     ?assertEqual(ok, emqx_omp:on_health_check(backend_id(Config), Raw)),
     ok = emqtt:disconnect(Sub).
 
+-doc "Fail the plugin health check within the time limit when both SQL databases stall.".
+t_health_check_timeout(Config) ->
+    Raw = ?config(raw, Config),
+    ok = meck:new(emqx_omp_store, [passthrough, no_link]),
+    ok = meck:expect(emqx_omp_store, health, fun(_) -> timer:sleep(infinity) end),
+    {Time, Result} = timer:tc(
+        fun() ->
+            emqx_offline_messages:health_check(#{<<"mysql">> => Raw, <<"postgresql">> => Raw})
+        end,
+        millisecond
+    ),
+    ?assertEqual(
+        {error, <<"mysql health check timed out,postgresql health check timed out">>}, Result
+    ),
+    %% The checks run in parallel, so the time does not add up.
+    ?assert(Time < 7000, Time).
+
 -doc "Check that the HTTP publish handler reports a committed message as persisted.".
 t_http_publish(Config) ->
     %% Publish through the HTTP handler and check the committed database row.
