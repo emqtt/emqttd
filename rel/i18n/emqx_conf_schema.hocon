@@ -529,15 +529,21 @@ In a pattern:
 - `**`, as a whole path component, matches any number of components. For example, `/run/secrets/**` matches every file below `/run/secrets`.
 
 A pattern must be an absolute path, or start with `**`. The pattern `**` on its own allows every path. An empty list allows no file.
-Path separators are `/`. EMQX makes the path of the file absolute before it compares it, and it does not follow symbolic links. A path that has a `..` component matches only the pattern `**`.
+Path separators are `/`.
 
-When the path matches no pattern, EMQX does not read the file. The secret is then empty, and an error log names the path.
+EMQX compares a pattern with the real path of the file. It makes the path absolute, and it resolves the symbolic links and the `..` components in it first. So a symbolic link in an allowed directory does not give access to a file outside of that directory. The directory at the start of a pattern, up to its first wildcard, can be a symbolic link too.
+In a mounted secret volume, for example in Kubernetes, each file is a symbolic link to a file in a subdirectory of the volume. Use a pattern that ends with `/**` for such a volume, for example `/run/secrets/**`. The pattern `/run/secrets/*` does not match these files.
 
-Two more rules do not depend on this setting:
+When the file matches no pattern, EMQX does not read it. The secret is then empty, an error log names the path, and the alarm `secret_file_read_denied` is raised.
+Nothing clears this alarm automatically. Find the denied reads in the error log, fix the cause, then deactivate the alarm manually.
+
+Two more rules do not depend on this setting. They also write the error log and raise the alarm:
 - A connector, an action or a source in a namespace does not read `file://` secrets.
 - The file that `node.cookie` points to is never read as a secret.
 
 A connectivity test of a connector, an action or a source does not run with an empty secret. It fails with an error that gives the reason.
+
+Some connectors check the value of a secret when their config is checked, for example a service account JSON. For a `file://` secret, they read the file for this check only when the global config is updated or tested. When the node starts, the file is not read for the check.
 
 This setting does not apply to `license.key`. A license file needs no pattern in the list."""
 
