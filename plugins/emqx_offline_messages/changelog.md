@@ -1,15 +1,17 @@
 ## 3.0.0
 
-- Use independent subscriber progress, ordered replay, batching and retention for MySQL.
+- Add PostgreSQL storage. It stores QoS 1/2 publishes, delivers them at QoS 1 in per-topic order,
+  and tracks independent progress for each subscriber. QoS 0 uses regular broker dispatch.
+- Use the same storage and delivery model for MySQL: independent subscriber progress, ordered
+  replay, optional asynchronous batching and retention.
 - Replace custom MySQL queries with a fixed schema. Provide schema installation and legacy conversion SQL files.
-- Allow PostgreSQL and MySQL to run simultaneously with disjoint topic filters.
+- Allow PostgreSQL, MySQL and Redis to run simultaneously. Reject a configuration in which the
+  topic filters of two backends overlap.
 - Accept wildcard subscriptions over SQL-managed topics at any QoS. They are stored and restored
   on connect, and they receive live messages without replay.
-- Save subscriber progress only while acknowledgements are unsaved. Idle subscriptions do not
-  write to the database. The `checkpoint.interval` default changes from 1 to 5 seconds.
-- Remove the PostgreSQL `subscription_expiry` setting. Only an explicit UNSUBSCRIBE deletes a
-  stored subscription.
 - Replace MySQL `pool_size`, `batch_size` and `batch_time` with separate connection pool and writer settings.
+- Reject QoS 1/2 publishes to Redis-managed topics while the Redis backend restarts or after it
+  fails to start.
 
 Breaking changes:
 
@@ -17,7 +19,7 @@ Breaking changes:
   configure and start 3.0.0. The old configuration is not used.
 - MySQL uses new `mqtt_omp_*` tables. Run `priv/mysql-convert-legacy.sql` to convert data from
   the default `mqtt_msg` and `mqtt_sub` tables.
-- MySQL replaces `server` with separate `host` and `port` settings, as in PostgreSQL.
+- MySQL replaces `server` with separate `host` and `port` settings.
 - MySQL no longer accepts custom SQL settings.
 - A MySQL acknowledgement advances the progress of one subscriber instead of deleting the message.
 - Authorization denies exact-topic subscriptions to MySQL-managed topics with QoS other than 1,
@@ -29,5 +31,4 @@ Breaking changes:
 
 ## 2.0.0
 
-- Add PostgreSQL storage for offline messages with per-client replay progress and optional asynchronous batching of QoS 1/2 publishes. QoS 0 uses regular broker dispatch.
 - Add the `emqx_offline_messages` plugin to the monorepo.

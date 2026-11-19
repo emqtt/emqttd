@@ -23,8 +23,8 @@ The backends only persist messages when:
 - the publish QoS is greater than `0`
 - the topic matches one of the configured `topics` filters
 
-MySQL and PostgreSQL can run simultaneously with disjoint topic filters.
-The plugin rejects overlapping topic filters between these two backends.
+MySQL, PostgreSQL and Redis can run simultaneously.
+The plugin rejects a configuration in which the topic filters of two backends overlap.
 
 ## Build And Test
 

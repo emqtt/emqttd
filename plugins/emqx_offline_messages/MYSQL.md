@@ -80,8 +80,8 @@ MySQL limits the size of one statement with `max_allowed_packet`.
 A batch of messages is sent in one multi-statement query with base64-encoded payloads.
 Set `max_allowed_packet` above 1.4 times `writer.flush_max_bytes` plus the largest expected payload.
 
-PostgreSQL and MySQL can run simultaneously. Their topic filters must not overlap.
-Do not assign Redis the topics managed by either SQL backend.
+PostgreSQL, MySQL and Redis can run simultaneously.
+The plugin rejects a configuration in which the topic filters of two backends overlap.
 
 ## Upgrade from plugin versions before 3.0.0
 

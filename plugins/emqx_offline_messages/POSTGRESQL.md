@@ -216,9 +216,8 @@ Durations are in milliseconds. Sizes are in bytes. The defaults are in `priv/con
 | `retention.max_messages` | Keep at most this many messages per topic |
 | `retention.interval` | How often the cleanup job runs |
 
-PostgreSQL and MySQL can run simultaneously for disjoint topic sets.
-The plugin rejects configuration changes with overlapping PostgreSQL and MySQL topic filters.
-Do not configure Redis for topics managed by either SQL backend.
+PostgreSQL, MySQL and Redis can run simultaneously.
+The plugin rejects a configuration in which the topic filters of two backends overlap.
 
 The SQL backends share MQTT delivery, batch writing, checkpoints and retention policy.
 Each backend has separate connection pools, writers and metrics.
@@ -286,8 +285,7 @@ To start a topic from scratch, delete its message, subscription and topic rows w
 
 ### Schema version
 
-The plugin checks the schema version at startup. This version of the schema replaces earlier development versions
-without migration. Recreate development databases when upgrading from a development build.
+The plugin checks the schema version at startup.
 
 ## Technical details
 
