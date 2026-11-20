@@ -12,10 +12,8 @@
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include("emqx_offline_messages.hrl").
 -include("emqx_omp.hrl").
+-include("../../../apps/emqx_extsub/src/emqx_extsub_internal.hrl").
 
-%% ExtSub sends the events of a message target to the process that created it.
-%% The record is internal to ExtSub, so the test matches its tuple.
--define(READER_EVENT(Event), {info_to_extsub, _, Event}).
 %% A traced database read of the handler that the test has not taken yet.
 -define(NEW_REQUEST(Taken),
     #{?snk_kind := Kind__, ref := Ref__} when
@@ -1394,7 +1392,7 @@ t_async_missing_pool(Config) ->
     Ref = make_ref(),
     Target = test_reader_target(),
     ok = emqx_omp_store:page_async(key, 1, 0, 1, Target, Ref, ?config(parsed, Config)),
-    ?assertReceive(?READER_EVENT({result, Ref, {error, no_such_pool}})).
+    ?assertReceive(#info_to_extsub{info = {result, Ref, {error, no_such_pool}}}).
 
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
 t_reload(Config) ->
@@ -1835,7 +1833,7 @@ t_no_demand(Config) ->
     {ok, Handler1, [Msg1]} = live_info(Handler0, Context, live(Identity, [1])),
     {ok, Handler2, []} = live_info(Handler1, NoDemand, live(Identity, [2])),
     %% The scheduled tick starts no read while demand is zero.
-    ?assertReceive(?READER_EVENT(tick)),
+    ?assertReceive(#info_to_extsub{info = tick}),
     {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, NoDemand, tick),
     no_read(),
     %% An acknowledgement with restored demand starts recovery after the delivered offset.
@@ -1957,11 +1955,11 @@ test_reader_target() ->
 
 -doc "Put a tick back into the mailbox, as the handler does when it schedules a read.".
 send_tick() ->
-    self() ! {info_to_extsub, get(omp_test_handler_ref), tick}.
+    self() ! #info_to_extsub{handler_ref = get(omp_test_handler_ref), info = tick}.
 
 -doc "Process the scheduled reader tick and return the database request it starts.".
 handler_request(Handler0, Context) ->
-    ?assertReceive(?READER_EVENT(tick)),
+    ?assertReceive(#info_to_extsub{info = tick}),
     {ok, Handler} = emqx_omp_extsub:handle_info(Handler0, Context, tick),
     {Ref, Operation} = next_request(),
     {Handler, Ref, Operation}.
@@ -1992,14 +1990,16 @@ get_taken_requests() ->
 
 -doc "Return the result of a real database request from the mailbox.".
 database_reply(Ref) ->
-    ?READER_EVENT({result, Ref, Result}) = ?assertReceive(?READER_EVENT({result, Ref, _}), 5000),
+    #info_to_extsub{info = {result, Ref, Result}} = ?assertReceive(
+        #info_to_extsub{info = {result, Ref, _}}, 5000
+    ),
     Result.
 
 run_request(Config, {Statement, Args}) ->
     apply(?config(backend, Config), Statement, [?config(db, Config) | Args]).
 
 handler_event(Handler, Context, reorder) ->
-    ?READER_EVENT(Event) = ?assertReceive(?READER_EVENT({reorder, _})),
+    #info_to_extsub{info = Event} = ?assertReceive(#info_to_extsub{info = {reorder, _}}),
     emqx_omp_extsub:handle_info(Handler, Context, Event).
 
 handler_result(Handler, Context, Ref, Result) ->
@@ -2042,7 +2042,7 @@ db_row(Tip, #omp_live{
         emqx_utils_json:encode(#{version => 1, values => #{}}), Published, null}.
 
 no_read() ->
-    ?assertNotReceive(?READER_EVENT(tick), 20),
+    ?assertNotReceive(#info_to_extsub{info = tick}, 20),
     Taken = get_taken_requests(),
     ?assertEqual(timeout, ?block_until(?NEW_REQUEST(Taken), 20)).
 
