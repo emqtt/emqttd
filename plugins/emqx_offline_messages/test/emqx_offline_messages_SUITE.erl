@@ -13,6 +13,16 @@
 -include("emqx_offline_messages.hrl").
 -include("emqx_omp.hrl").
 
+%% ExtSub sends the events of a message target to the process that created it.
+%% The record is internal to ExtSub, so the test matches its tuple.
+-define(READER_EVENT(Event), {info_to_extsub, _, Event}).
+%% A traced database read of the handler that the test has not taken yet.
+-define(NEW_REQUEST(Taken),
+    #{?snk_kind := Kind__, ref := Ref__} when
+        (Kind__ =:= omp_read_cursor orelse Kind__ =:= omp_read_page) andalso
+            not is_map_key(Ref__, Taken)
+).
+
 all() -> [{group, postgresql}, {group, mysql}, {group, mariadb}].
 
 groups() ->
@@ -1384,7 +1394,7 @@ t_async_missing_pool(Config) ->
     Ref = make_ref(),
     Target = test_reader_target(),
     ok = emqx_omp_store:page_async(key, 1, 0, 1, Target, Ref, ?config(parsed, Config)),
-    ?assertReceive({reader_event, {result, Ref, {error, no_such_pool}}}).
+    ?assertReceive(?READER_EVENT({result, Ref, {error, no_such_pool}})).
 
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
 t_reload(Config) ->
@@ -1784,11 +1794,7 @@ t_read_retry(Config) ->
     {Handler3, Ref0, {page, [_, 1, 2]}} = handler_request(Handler2, Context),
     {ok, Handler4} = handler_result(Handler3, Context, Ref0, {error, disconnected}),
     {ok, Handler5} = emqx_omp_extsub:handle_info(Handler4, Context, retry),
-    Ref1 =
-        receive
-            {handler_request, Ref, {page, [_, 1, 2]}} -> Ref
-        after 1000 -> ct:fail(no_retry)
-        end,
+    {Ref1, {page, [_, 1, 2]}} = next_request(),
     [Live2] = live(Identity, [2]),
     %% Ignore the stale reply and accept only the replacement request's result.
     {ok, Handler5} = handler_result(Handler5, Context, Ref0, {ok, [db_row(2, Live2)]}),
@@ -1818,7 +1824,7 @@ retry_delays(Handler0, Context, N) ->
         1000
     ),
     {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, Context, retry),
-    self() ! {reader_event, tick},
+    send_tick(),
     [Delay | retry_delays(Handler3, Context, N - 1)].
 
 -doc "Check that recovery waits for ExtSub demand and starts after an acknowledgement restores it.".
@@ -1829,10 +1835,7 @@ t_no_demand(Config) ->
     {ok, Handler1, [Msg1]} = live_info(Handler0, Context, live(Identity, [1])),
     {ok, Handler2, []} = live_info(Handler1, NoDemand, live(Identity, [2])),
     %% The scheduled tick starts no read while demand is zero.
-    receive
-        {reader_event, tick} -> ok
-    after 1000 -> ct:fail(no_tick)
-    end,
+    ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, NoDemand, tick),
     no_read(),
     %% An acknowledgement with restored demand starts recovery after the delivered offset.
@@ -1923,24 +1926,6 @@ handler(Config, ReadOptions) ->
             new = Raw#{<<"read">> => Read}
         }
     ]),
-    Parent = self(),
-    ok = meck:new(emqx_omp_store, [passthrough, no_link]),
-    %% Capture requests as `{Statement, Args}` so the test can run them on its own connection.
-    ok = meck:expect(
-        emqx_omp_store,
-        subscription_cursor_async,
-        fun(Namespace, ClientId, Topic, _Target, Ref, _BackendConfig) ->
-            Parent !
-                {handler_request, Ref, {subscription_cursor, [Namespace, ClientId, Topic]}},
-            ok
-        end
-    ),
-    ok = meck:expect(emqx_omp_store, page_async, fun(
-        _Key, Id, Cursor, Count, _Target, Ref, _BackendConfig
-    ) ->
-        Parent ! {handler_request, Ref, {page, [Id, Cursor, Count]}},
-        ok
-    end),
     Context = #{
         can_receive_acks => true,
         message_target => test_reader_target(),
@@ -1957,58 +1942,65 @@ handler(Config, ReadOptions) ->
         }
     ),
     {ok, Handler0} = emqx_omp_extsub:handle_subscribe(subscribe, Context, undefined, Topic),
-    {Handler1, Ref0, Init} = handler_request(Handler0, Context),
-    {ok, #{topic_id := Id}} = InitResult = run_request(Config, Init),
+    {Handler1, Ref0, {subscription_cursor, _}} = handler_request(Handler0, Context),
+    {ok, #{topic_id := Id}} = InitResult = database_reply(Ref0),
     {ok, Handler2} = handler_result(Handler1, Context, Ref0, InitResult),
-    {Handler3, Ref1, Page} = handler_request(Handler2, Context),
-    {ok, Handler4, []} = handler_result(
-        Handler3,
-        Context,
-        Ref1,
-        run_request(Config, Page)
-    ),
+    {Handler3, Ref1, {page, _}} = handler_request(Handler2, Context),
+    {ok, Handler4, []} = handler_result(Handler3, Context, Ref1, database_reply(Ref1)),
     {Handler4, Context, {{backend_id(Config), ?config(namespace, Config)}, Id}}.
 
+-doc "Return a target whose ExtSub events arrive in the test process mailbox.".
 test_reader_target() ->
-    Parent = self(),
-    Target = emqx_extsub_handler:message_target(make_ref()),
-    ok = meck:new(emqx_extsub_handler, [passthrough, no_link]),
-    ok = meck:expect(emqx_extsub_handler, send, fun
-        (To, Event) when To =:= Target ->
-            Parent ! {reader_event, Event},
-            ok;
-        (To, Event) ->
-            meck:passthrough([To, Event])
-    end),
-    ok = meck:expect(emqx_extsub_handler, send_after, fun
-        (Delay, To, Event) when To =:= Target ->
-            erlang:send_after(Delay, Parent, {reader_event, Event});
-        (Delay, To, Event) ->
-            meck:passthrough([Delay, To, Event])
-    end),
-    Target.
+    HandlerRef = make_ref(),
+    put(omp_test_handler_ref, HandlerRef),
+    emqx_extsub_handler:message_target(HandlerRef).
+
+-doc "Put a tick back into the mailbox, as the handler does when it schedules a read.".
+send_tick() ->
+    self() ! {info_to_extsub, get(omp_test_handler_ref), tick}.
 
 -doc "Process the scheduled reader tick and return the database request it starts.".
 handler_request(Handler0, Context) ->
-    receive
-        {reader_event, tick} -> ok
-    after 1000 -> ct:fail(no_tick)
-    end,
+    ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler} = emqx_omp_extsub:handle_info(Handler0, Context, tick),
-    receive
-        {handler_request, Ref, Operation} -> {Handler, Ref, Operation}
-    after 1000 -> ct:fail(no_read_request)
+    {Ref, Operation} = next_request(),
+    {Handler, Ref, Operation}.
+
+-doc "Return the oldest traced database request that the test has not taken yet.".
+next_request() ->
+    Taken = get_taken_requests(),
+    {ok, Event} = ?block_until(?NEW_REQUEST(Taken), 1000),
+    #{ref := Ref} = Event,
+    put(omp_taken_requests, Taken#{Ref => true}),
+    case Event of
+        #{
+            ?snk_kind := omp_read_cursor,
+            namespace := Namespace,
+            clientid := ClientId,
+            topic := Topic
+        } ->
+            {Ref, {subscription_cursor, [Namespace, ClientId, Topic]}};
+        #{?snk_kind := omp_read_page, topic_id := Id, cursor := Cursor, count := Count} ->
+            {Ref, {page, [Id, Cursor, Count]}}
     end.
+
+get_taken_requests() ->
+    case get(omp_taken_requests) of
+        undefined -> #{};
+        Taken -> Taken
+    end.
+
+-doc "Return the result of a real database request from the mailbox.".
+database_reply(Ref) ->
+    ?READER_EVENT({result, Ref, Result}) = ?assertReceive(?READER_EVENT({result, Ref, _}), 5000),
+    Result.
 
 run_request(Config, {Statement, Args}) ->
     apply(?config(backend, Config), Statement, [?config(db, Config) | Args]).
 
 handler_event(Handler, Context, reorder) ->
-    receive
-        {reader_event, {reorder, _} = Event} ->
-            emqx_omp_extsub:handle_info(Handler, Context, Event)
-    after 1000 -> ct:fail(no_reorder_timer)
-    end.
+    ?READER_EVENT(Event) = ?assertReceive(?READER_EVENT({reorder, _})),
+    emqx_omp_extsub:handle_info(Handler, Context, Event).
 
 handler_result(Handler, Context, Ref, Result) ->
     emqx_omp_extsub:handle_info(Handler, Context, {result, Ref, Result}).
@@ -2050,11 +2042,9 @@ db_row(Tip, #omp_live{
         emqx_utils_json:encode(#{version => 1, values => #{}}), Published, null}.
 
 no_read() ->
-    receive
-        {handler_request, _, _} = Request -> ct:fail({unexpected_read, Request});
-        {reader_event, tick} -> ct:fail(unexpected_read_tick)
-    after 20 -> ok
-    end.
+    ?assertNotReceive(?READER_EVENT(tick), 20),
+    Taken = get_taken_requests(),
+    ?assertEqual(timeout, ?block_until(?NEW_REQUEST(Taken), 20)).
 
 client(Config, Id, Options) ->
     {ok, Client} = emqtt:start_link(

@@ -153,6 +153,7 @@ subscribe(Namespace, ClientId, Topic, SubOpts, Start, Config) ->
     config()
 ) -> ok.
 subscription_cursor_async(Namespace, ClientId, Topic, Target, Ref, Config) ->
+    ?tp(omp_read_cursor, #{namespace => Namespace, clientid => ClientId, topic => Topic, ref => Ref}),
     Args = [Namespace, ClientId, Topic],
     async(?SUBSCRIPTION_META_POOL, ClientId, subscription_cursor, Args, Target, Ref, Config).
 
@@ -167,7 +168,7 @@ subscription_cursor_async(Namespace, ClientId, Topic, Target, Ref, Config) ->
     config()
 ) -> ok.
 page_async(Key, TopicId, Cursor, Count, Target, Ref, Config) ->
-    ?tp(omp_read_page, #{topic_id => TopicId, cursor => Cursor, count => Count}),
+    ?tp(omp_read_page, #{topic_id => TopicId, cursor => Cursor, count => Count, ref => Ref}),
     async(?MESSAGE_READ_POOL, Key, page, [TopicId, Cursor, Count], Target, Ref, Config).
 
 -doc "Run a statement on a pool connection and return errors instead of raising them.".
