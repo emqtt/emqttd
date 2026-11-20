@@ -32,8 +32,8 @@ needs metrics to be present in a shared "parent" metrics worker.
 
 -spec child_spec(
     _ChildId :: term(),
-    emqx_metrics_worker:handler_name(),
-    emqx_metrics_worker:metric_id(),
+    emqx_metrics_worker:worker_name(),
+    emqx_metrics_worker:metric_group(),
     [emqx_metrics_worker:metric_spec()],
     [emqx_metrics_worker:metric_name()]
 ) -> supervisor:child_spec().
@@ -47,8 +47,8 @@ child_spec(ChldName, Name, MetricId, Metrics, RateMetrics) ->
     }.
 
 -spec start_link(
-    emqx_metrics_worker:handler_name(),
-    emqx_metrics_worker:metric_id(),
+    emqx_metrics_worker:worker_name(),
+    emqx_metrics_worker:metric_group(),
     [emqx_metrics_worker:metric_spec()],
     [emqx_metrics_worker:metric_name()]
 ) -> gen_server:start_ret().

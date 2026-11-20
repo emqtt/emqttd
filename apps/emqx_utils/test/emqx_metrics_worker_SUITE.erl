@@ -131,6 +131,9 @@ t_get_metrics(_) ->
 t_clear_metrics(_Config) ->
     Metrics = [a, b, c, {hist, e, [10, 20, 30]}],
     Id = <<"testid">>,
+    ?assertEqual(#{}, emqx_metrics_worker:get_rates(?NAME, Id)),
+    ok = emqx_metrics_worker:create_metrics(?NAME, Id, Metrics, []),
+    ?assertEqual(#{}, emqx_metrics_worker:get_rates(?NAME, Id)),
     ok = emqx_metrics_worker:create_metrics(?NAME, Id, Metrics),
     ?assertMatch(
         #{
@@ -165,7 +168,7 @@ t_clear_metrics(_Config) ->
         #{
             counters => #{},
             gauges => #{},
-            rate => #{current => +0.0, last5m => +0.0, max => +0.0},
+            rate => #{},
             slides => #{},
             hists => #{}
         },
@@ -219,7 +222,7 @@ t_reset_metrics(_) ->
     ok = emqx_metrics_worker:observe_hist(?NAME, Id, e, 40),
     ct:sleep(1500),
     ?assertMatch(
-        #{d := #{n_samples := 2}}, emqx_metrics_worker:get_slide(?NAME, <<"testid">>)
+        #{d := #{n_samples := 2}}, emqx_metrics_worker:get_slides(?NAME, <<"testid">>)
     ),
     ok = emqx_metrics_worker:reset_metrics(?NAME, Id),
     ?LET(
@@ -411,7 +414,7 @@ t_recreate_metrics_reordered(_) ->
     %% Move every metric and change histogram size to exercise the replacement indexes.
     ok = emqx_metrics_worker:create_metrics(?NAME, Id, [b, {hist, h, [5, 10]}, {slide, s}, a]),
     ?assertEqual(#{a => 11, b => 22}, emqx_metrics_worker:get_counters(?NAME, Id)),
-    ?assertMatch(#{s := #{current := 0}}, emqx_metrics_worker:get_slide(?NAME, Id)),
+    ?assertMatch(#{s := #{current := 0}}, emqx_metrics_worker:get_slides(?NAME, Id)),
     ?assertMatch(#{h := #{count := 0, sum := 0}}, emqx_metrics_worker:get_hists(?NAME, Id)),
     ok = emqx_metrics_worker:inc(?NAME, Id, a, 3),
     ok = emqx_metrics_worker:set(?NAME, Id, b, 44),
@@ -419,7 +422,7 @@ t_recreate_metrics_reordered(_) ->
     ok = emqx_metrics_worker:observe_hist(?NAME, Id, h, 7),
     ?assertEqual(14, emqx_metrics_worker:get(?NAME, Id, a)),
     ?assertEqual(44, emqx_metrics_worker:get(?NAME, Id, b)),
-    ?assertEqual(#{s => 20}, emqx_metrics_worker:get_slide(?NAME, Id, 5)),
+    ?assertEqual(#{s => 20}, emqx_metrics_worker:get_slides(?NAME, Id, 5)),
     ?assertEqual(
         #{h => #{bucket_counts => [{5, 0}, {10, 1}, {infinity, 1}], count => 1, sum => 7}},
         emqx_metrics_worker:get_hists(?NAME, Id)
@@ -449,7 +452,7 @@ t_rate(_) ->
     ct:sleep(1100),
     ?LET(
         #{'rules.matched' := #{max := Max, current := Current, last5m := Last5Min} = Rate},
-        emqx_metrics_worker:get_rate(?NAME, <<"rule1">>),
+        emqx_metrics_worker:get_rates(?NAME, <<"rule1">>),
         ?assert(
             (Max == 2.0) andalso (Current == 2.0) andalso (Last5Min == 2.0),
             Rate
@@ -460,7 +463,7 @@ t_rate(_) ->
     %% Moving average dips below 1.0:
     ?LET(
         #{'rules.matched' := Rate = #{max := Max, current := Current, last5m := Last5Min}},
-        emqx_metrics_worker:get_rate(?NAME, <<"rule1">>),
+        emqx_metrics_worker:get_rates(?NAME, <<"rule1">>),
         ?assert(
             (Max =< 2.0) andalso (Current == 0.0) andalso (Last5Min =< 1.0),
             Rate

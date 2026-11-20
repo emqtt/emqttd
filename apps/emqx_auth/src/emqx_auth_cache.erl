@@ -93,7 +93,7 @@
 -spec start_link(
     name(),
     emqx_config:runtime_config_key_path(),
-    emqx_metrics_worker:handler_name()
+    emqx_metrics_worker:worker_name()
 ) ->
     {ok, pid()}.
 start_link(Name, ConfigPath, MetricsWorker) ->
@@ -102,7 +102,7 @@ start_link(Name, ConfigPath, MetricsWorker) ->
 -spec child_spec(
     name(),
     emqx_config:runtime_config_key_path(),
-    emqx_metrics_worker:handler_name()
+    emqx_metrics_worker:worker_name()
 ) ->
     supervisor:child_spec().
 child_spec(Name, ConfigPath, MetricsWorker) ->
