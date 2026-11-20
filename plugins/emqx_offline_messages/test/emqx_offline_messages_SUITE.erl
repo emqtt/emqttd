@@ -1722,7 +1722,7 @@ t_live_batch_demand(Config) ->
     ]),
     ?assertEqual([1, 2, 3], offsets(Messages)),
     %% Restore demand and check that recovery starts after the accepted prefix.
-    {Handler2, Ref, {page, [Id, 3, 2]}} = handle_tick_and_wait_db_request(Handler1, Context0),
+    {Handler2, Ref, {page, [Id, 3, 2]}} = handle_tick_and_take_db_request(Handler1, Context0),
     {ok, Handler3, Recovered} = handle_db_result(
         Handler2, Context0, Ref, {ok, [db_row(5, Term) || Term <- lists:nthtail(3, Terms)]}
     ),
@@ -1757,7 +1757,7 @@ t_live_gap(Config) ->
     {ok, Handler1, []} = live_info(Handler0, Context, [Live3]),
     assert_no_db_request(),
     {ok, Handler2} = handle_reorder_timeout(Handler1, Context),
-    {Handler3, Ref, {page, [_, 0, 2]}} = handle_tick_and_wait_db_request(Handler2, Context),
+    {Handler3, Ref, {page, [_, 0, 2]}} = handle_tick_and_take_db_request(Handler2, Context),
     %% Fill the missing prefix from storage and drain the buffered live copy once.
     {ok, Handler4, Messages} = handle_db_result(
         Handler3, Context, Ref, {ok, [db_row(3, Live1), db_row(3, Live2)]}
@@ -1771,7 +1771,7 @@ t_read_overlap(Config) ->
     {Handler0, Context, Identity} = handler(Config, #{}),
     %% Force a recovery read through a large gap, independently of wall-clock time.
     {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    {Handler2, Ref, {page, [_, 0, 2]}} = handle_tick_and_wait_db_request(Handler1, Context),
+    {Handler2, Ref, {page, [_, 0, 2]}} = handle_tick_and_take_db_request(Handler1, Context),
     [Live1, Live2, Live3, Live4] = live(Identity, [1, 2, 3, 4]),
     {ok, Handler3, []} = live_info(Handler2, Context, [Live3]),
     %% Without ExtSub demand, the next copy is dropped instead of buffered.
@@ -1781,7 +1781,7 @@ t_read_overlap(Config) ->
     ),
     ?assertEqual([1, 2, 3], offsets(Messages)),
     %% The dropped copy is recovered from the cursor.
-    {Handler6, _Ref1, {page, [_, 3, 2]}} = handle_tick_and_wait_db_request(Handler5, Context),
+    {Handler6, _Ref1, {page, [_, 3, 2]}} = handle_tick_and_take_db_request(Handler5, Context),
     ok = emqx_omp_extsub:handle_terminate(Handler6).
 
 -doc "Check that failed reads keep consumed offsets and stale results do not replace new requests.".
@@ -1790,10 +1790,10 @@ t_read_retry(Config) ->
     {Handler0, Context, Identity} = handler(Config, #{}),
     {ok, Handler1, [_]} = live_info(Handler0, Context, live(Identity, [1])),
     {ok, Handler2, []} = live_info(Handler1, Context, live(Identity, [40])),
-    {Handler3, Ref0, {page, [_, 1, 2]}} = handle_tick_and_wait_db_request(Handler2, Context),
+    {Handler3, Ref0, {page, [_, 1, 2]}} = handle_tick_and_take_db_request(Handler2, Context),
     {ok, Handler4} = handle_db_result(Handler3, Context, Ref0, {error, disconnected}),
     {ok, Handler5} = emqx_omp_extsub:handle_info(Handler4, Context, retry),
-    {Ref1, {page, [_, 1, 2]}} = wait_next_db_request(),
+    {Ref1, {page, [_, 1, 2]}} = take_db_request(),
     [Live2] = live(Identity, [2]),
     %% Ignore the stale reply and accept only the replacement request's result.
     {ok, Handler5} = handle_db_result(Handler5, Context, Ref0, {ok, [db_row(2, Live2)]}),
@@ -1806,7 +1806,7 @@ t_retry_backoff(Config) ->
     %% Fail four consecutive reads and collect their scheduled retry delays.
     {Handler0, Context, Identity} = handler(Config, #{<<"idle_poll_interval">> => 4000}),
     {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    {Handler2, Ref, {page, _}} = handle_tick_and_wait_db_request(Handler1, Context),
+    {Handler2, Ref, {page, _}} = handle_tick_and_take_db_request(Handler1, Context),
     Delays = retry_delays(Handler2, Ref, Context, 4),
     %% Delays are 1000, 2000, 4000 and 4000 milliseconds, each with jitter of +-50%.
     lists:foreach(
@@ -1825,7 +1825,7 @@ retry_delays(Handler0, Ref0, Context, N) ->
     ),
     %% The retry starts the next read at once.
     {ok, Handler2} = emqx_omp_extsub:handle_info(Handler1, Context, retry),
-    {Ref, {page, _}} = wait_next_db_request(),
+    {Ref, {page, _}} = take_db_request(),
     [Delay | retry_delays(Handler2, Ref, Context, N - 1)].
 
 -doc "Check that recovery waits for ExtSub demand and starts after an acknowledgement restores it.".
@@ -1841,7 +1841,7 @@ t_no_demand(Config) ->
     assert_no_db_request(),
     %% An acknowledgement with restored demand starts recovery after the delivered offset.
     {ok, Handler4} = emqx_omp_extsub:handle_delivered(Handler3, Context, Msg1, 0),
-    {Handler5, _Ref, {page, [_, 1, 2]}} = handle_tick_and_wait_db_request(Handler4, Context),
+    {Handler5, _Ref, {page, [_, 1, 2]}} = handle_tick_and_take_db_request(Handler4, Context),
     ok = emqx_omp_extsub:handle_terminate(Handler5).
 
 -doc "Check that no-local and expiry drops advance the checkpoint.".
@@ -1943,10 +1943,10 @@ handler(Config, ReadOptions) ->
         }
     ),
     {ok, Handler0} = emqx_omp_extsub:handle_subscribe(subscribe, Context, undefined, Topic),
-    {Handler1, Ref0, {initialize, _}} = handle_tick_and_wait_db_request(Handler0, Context),
+    {Handler1, Ref0, {initialize, _}} = handle_tick_and_take_db_request(Handler0, Context),
     {ok, #{topic_id := Id}} = InitResult = wait_db_reply(Ref0),
     {ok, Handler2} = handle_db_result(Handler1, Context, Ref0, InitResult),
-    {Handler3, Ref1, {page, _}} = handle_tick_and_wait_db_request(Handler2, Context),
+    {Handler3, Ref1, {page, _}} = handle_tick_and_take_db_request(Handler2, Context),
     {ok, Handler4, []} = handle_db_result(Handler3, Context, Ref1, wait_db_reply(Ref1)),
     {Handler4, Context, {{backend_id(Config), ?config(namespace, Config)}, Id}}.
 
@@ -1955,22 +1955,22 @@ test_reader_target() ->
     emqx_extsub_handler:message_target(make_ref()).
 
 -doc """
-Wait for the tick that the handler schedules, pass it to the handler and wait for the database
-request that the tick starts. Return the new handler state, the request reference and
-`{Kind, Args}`.
+Take the tick that the handler has sent, pass it to the handler and take the database request
+that the tick starts. Return the new handler state, the request reference and `{Kind, Args}`.
 """.
-handle_tick_and_wait_db_request(Handler0, Context) ->
+handle_tick_and_take_db_request(Handler0, Context) ->
     ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler} = emqx_omp_extsub:handle_info(Handler0, Context, tick),
-    {Ref, Operation} = wait_next_db_request(),
+    {Ref, Operation} = take_db_request(),
     {Handler, Ref, Operation}.
 
 -doc """
-Wait for a database request that the test has not taken yet, mark it as taken and return
-`{Ref, {Kind, Args}}`. Requests are taken in the order the handler starts them.
+Take the oldest database request that the test has not taken yet, mark it as taken and return
+`{Ref, {Kind, Args}}`. The handler emits the request trace event in the calling process,
+so the event is already in the trace. The timeout only limits the time to fail.
 The search starts at the beginning of the trace, so taken requests are remembered by reference.
 """.
-wait_next_db_request() ->
+take_db_request() ->
     Taken = taken_db_requests(),
     {ok, #{ref := Ref, kind := Kind, args := Args}} = ?block_until(
         ?UNTAKEN_DB_REQUEST(Taken), 1000
