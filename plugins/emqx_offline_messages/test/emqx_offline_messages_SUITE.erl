@@ -292,43 +292,6 @@ t_append_serialization(Config) ->
     {ok, Rows} = Backend:page(Conn0, TopicId, 0, 10),
     ?assertEqual([1, 2, 3], [?PAGE_ROW_OFFSET(Row) || Row <- Rows]).
 
--doc "Let subscriptions share the topic lock with each other, while appends wait for it.".
-t_subscribe_share_lock(Config) ->
-    Backend = ?config(backend, Config),
-    Conn0 = ?config(db, Config),
-    Parsed = ?config(parsed, Config),
-    #{namespace := Namespace, backend_id := Id} = Parsed,
-    {ok, Conn1} = Backend:connect(Parsed),
-    {ok, Conn2} = Backend:connect(Parsed),
-    emqx_common_test_helpers:on_exit(fun() ->
-        Backend:close(Conn1),
-        Backend:close(Conn2)
-    end),
-    Topic = <<"contract/shared-lock">>,
-    Encoded = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, Topic, <<"data">>)),
-    {ok, {TopicId, 1}} = Backend:append(Conn0, Namespace, Topic, [Encoded]),
-    %% Hold a share lock on the topic row, as an uncommitted subscription does.
-    {ok, _} = Backend:query(Conn0, "BEGIN", []),
-    SQL =
-        case Id of
-            postgresql -> "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = $1 FOR SHARE";
-            mysql -> "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = ? LOCK IN SHARE MODE"
-        end,
-    {ok, _} = Backend:query(Conn0, SQL, [TopicId]),
-    Parent = self(),
-    %% Another subscription does not wait for the lock holder.
-    _ = spawn(fun() ->
-        Parent !
-            {subscribed,
-                Backend:subscribe(Conn1, Namespace, <<"second">>, Topic, #{qos => 1}, latest)}
-    end),
-    ?assertReceive({subscribed, {ok, #{topic_id := TopicId, cursor := 1}}}, 2000),
-    %% An append waits until the lock holder ends its transaction.
-    spawn_link(fun() -> Parent ! {appended, Backend:append(Conn2, Namespace, Topic, [Encoded])} end),
-    ?assertNotReceive({appended, _}, 200),
-    {ok, _} = Backend:query(Conn0, "ROLLBACK", []),
-    ?assertReceive({appended, {ok, {TopicId, 2}}}, 5000).
-
 -doc "Repeat provisioning without removing messages and check schema health.".
 t_provision(Config) ->
     Backend = ?config(backend, Config),

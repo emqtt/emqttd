@@ -25,8 +25,6 @@
     query/3
 ]).
 
-%% Restarts of a transaction after a deadlock.
--define(TRANSACTION_RETRIES, 3).
 %% Size of the `client_id` column.
 -define(MAX_CLIENT_ID_LENGTH, 2048).
 
@@ -90,7 +88,7 @@ the reserved offsets.
 ]) ->
     {ok, {topic_id(), offset()}}.
 append(Conn, Namespace, Topic, [_ | _] = Messages) ->
-    TopicId = ensure_topic(Conn, Namespace, Topic),
+    {TopicId, _Next} = ensure_topic(Conn, Namespace, Topic),
     %% Values enter the text only through `sql_int/1` and `sql_bin/1`.
     Id = sql_int(TopicId),
     Rows = [
@@ -120,7 +118,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
     {ok, First} = call_append(Conn, SQL),
     {ok, {TopicId, First}}.
 
--doc "Create or update a subscription while serializing its starting position with appends.".
+-doc "Create a subscription, or keep the progress of an existing one, and return its cursor.".
 -spec subscribe(
     connection(),
     namespace(),
@@ -131,26 +129,24 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
 ) ->
     {ok, #{topic_id := topic_id(), cursor := offset()}}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
-    transaction(Conn, fun() ->
-        {Id, Next} = share_lock_topic_tx(Conn, Namespace, Topic),
-        Ack =
-            case Start of
-                earliest -> 0;
-                latest -> Next - 1
-            end,
-        Options = emqx_utils_json:encode(SubOpts),
-        {ok, _} = query(Conn, """
-        INSERT INTO mqtt_omp_subscription
-          (namespace, client_id, topic_id, subopts, ack_offset)
-        VALUES (?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE subopts = ?
-        """, [Namespace, ClientId, Id, Options, Ack, Options]),
-        {ok, [{Cursor}]} = query(Conn, """
-        SELECT ack_offset FROM mqtt_omp_subscription
-        WHERE namespace = ? AND client_id = ? AND topic_id = ?
-        """, [Namespace, ClientId, Id]),
-        {ok, #{topic_id => Id, cursor => Cursor}}
-    end).
+    {Id, Next} = ensure_topic(Conn, Namespace, Topic),
+    Ack =
+        case Start of
+            earliest -> 0;
+            latest -> Next - 1
+        end,
+    Options = emqx_utils_json:encode(SubOpts),
+    {ok, _} = query(Conn, """
+    INSERT INTO mqtt_omp_subscription
+      (namespace, client_id, topic_id, subopts, ack_offset)
+    VALUES (?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE subopts = ?
+    """, [Namespace, ClientId, Id, Options, Ack, Options]),
+    {ok, [{Cursor}]} = query(Conn, """
+    SELECT ack_offset FROM mqtt_omp_subscription
+    WHERE namespace = ? AND client_id = ? AND topic_id = ?
+    """, [Namespace, ClientId, Id]),
+    {ok, #{topic_id => Id, cursor => Cursor}}.
 
 -doc "Read the stored replay cursor without changing the subscription.".
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
@@ -263,65 +259,28 @@ query(Conn, SQL, Params) ->
 %% Private
 %%------------------------------------------------------------------------------
 
--doc "Run `Fun` in a transaction. The driver restarts it after a deadlock.".
-transaction(Conn, Fun) ->
-    case mysql:transaction(Conn, Fun, ?TRANSACTION_RETRIES) of
-        {atomic, Result} -> Result;
-        {aborted, Reason} -> error({mysql_transaction, Reason})
-    end.
-
 -doc """
-Lock the topic row in share mode, and create the row for a new topic first.
-Like `FOR SHARE` in PostgreSQL, the lock blocks appends to the topic until the transaction
-commits, but not other subscriptions to an existing topic. An upsert of an existing row would
-take an exclusive lock, so the row is read first and inserted only when it is missing.
-""".
-share_lock_topic_tx(Conn, Namespace, Topic) ->
-    case select_topic_tx(Conn, Namespace, Topic) of
-        {ok, Row} ->
-            Row;
-        not_found ->
-            %% A concurrent creation of the same row turns this insert into a no-op.
-            {ok, _} = query(Conn, """
-            INSERT INTO mqtt_omp_topic(namespace, topic) VALUES (?, ?)
-            ON DUPLICATE KEY UPDATE topic_id = topic_id
-            """, [Namespace, Topic]),
-            {ok, Row} = select_topic_tx(Conn, Namespace, Topic),
-            Row
-    end.
-
-select_topic_tx(Conn, Namespace, Topic) ->
-    Result = query(Conn, """
-    SELECT topic_id, next_offset FROM mqtt_omp_topic
-    WHERE namespace = ? AND topic = ? LOCK IN SHARE MODE
-    """, [Namespace, Topic]),
-    case Result of
-        {ok, [{Id, Next}]} -> {ok, {Id, Next}};
-        {ok, []} -> not_found
-    end.
-
--doc """
-Return the topic ID, and create the topic row for a new topic first.
+Return the topic ID and next offset, and create the topic row for a new topic first.
 The read takes no lock, so it does not wait for appends to the topic.
 """.
 ensure_topic(Conn, Namespace, Topic) ->
-    case select_topic_id(Conn, Namespace, Topic) of
-        {ok, [{Id}]} ->
-            Id;
+    case select_topic(Conn, Namespace, Topic) of
+        {ok, [Row]} ->
+            Row;
         {ok, []} ->
             %% A concurrent creation of the same row turns this insert into a no-op.
             {ok, _} = query(Conn, """
             INSERT INTO mqtt_omp_topic(namespace, topic) VALUES (?, ?)
             ON DUPLICATE KEY UPDATE topic_id = topic_id
             """, [Namespace, Topic]),
-            {ok, [{Id}]} = select_topic_id(Conn, Namespace, Topic),
-            Id
+            {ok, [Row]} = select_topic(Conn, Namespace, Topic),
+            Row
     end.
 
-select_topic_id(Conn, Namespace, Topic) ->
+select_topic(Conn, Namespace, Topic) ->
     query(
         Conn,
-        "SELECT topic_id FROM mqtt_omp_topic WHERE namespace = ? AND topic = ?",
+        "SELECT topic_id, next_offset FROM mqtt_omp_topic WHERE namespace = ? AND topic = ?",
         [Namespace, Topic]
     ).
 

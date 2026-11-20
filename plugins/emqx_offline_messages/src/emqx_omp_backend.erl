@@ -105,7 +105,8 @@
 %% Appends commit atomically and allocate consecutive offsets. Rollbacks do not consume offsets.
 -callback append(connection(), namespace(), emqx_types:topic(), [encoded_message(), ...]) ->
     result({topic_id(), offset()}).
-%% Subscription creation serializes with appends so consumed cleanup cannot pass its start cursor.
+%% Subscription creation does not wait for appends. With a `latest` start, consumed cleanup can
+%% remove messages appended while the subscription is being created.
 -callback subscribe(
     connection(),
     namespace(),

@@ -195,43 +195,6 @@ t_write_failure(Config) ->
 write_failed() ->
     emqx_metrics_worker:get(?METRICS_WORKER, postgresql, write_failed).
 
--doc "Check that the topic lock orders a `latest` subscription before later appends.".
-t_consumed_cleanup_race(Config) ->
-    %% Acknowledge the existing history before creating a concurrent latest subscription.
-    Conn0 = ?config(db, Config),
-    {ok, Conn1} = emqx_omp_store:connect(?config(pg_config, Config)),
-    emqx_common_test_helpers:on_exit(fun() -> epgsql:close(Conn1) end),
-    Namespace = ?config(namespace, Config),
-    Topic = <<"offline/race">>,
-    {ok, {Id, 1}} = store_append(Conn0, Config, Topic, [<<"1">>, <<"2">>]),
-    {ok, _} = emqx_omp_pg_sql:subscribe(Conn0, Namespace, <<"old">>, Topic, #{qos => 1}, earliest),
-    {ok, _} = emqx_omp_pg_sql:checkpoint(Conn0, Namespace, <<"old">>, Id, 2),
-    %% Hold the share lock as a subscribe transaction does after its tip read.
-    sql(Conn1, "BEGIN", []),
-    [{3}] = sql(Conn1, "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = $1 FOR SHARE", [Id]),
-    Parent = self(),
-    spawn_link(fun() -> Parent ! {appended, store_append(Conn0, Config, Topic, [<<"3">>])} end),
-    receive
-        {appended, _} -> ct:fail(append_did_not_wait)
-    after 200 -> ok
-    end,
-    sql(
-        Conn1,
-        """
-        INSERT INTO mqtt_omp_subscription(namespace, client_id, topic_id, subopts, ack_offset)
-        VALUES ($1, 'new', $2, '{}', 2)
-        """,
-        [Namespace, Id]
-    ),
-    sql(Conn1, "COMMIT", []),
-    receive
-        {appended, Result} -> ?assertEqual({ok, {Id, 3}}, Result)
-    after 5000 -> ct:fail(append_timeout)
-    end,
-    %% The old subscriber acknowledges the new offset, and the cutoff stays at the new start.
-    {ok, _} = emqx_omp_pg_sql:checkpoint(Conn0, Namespace, <<"old">>, Id, 3),
-    ?assertEqual({ok, 3}, emqx_omp_pg_sql:consumed_cutoff(Conn0, Id, 4)).
-
 -doc "Check that the packaged defaults round-trip through the Avro configuration schema.".
 t_config_schema(_Config) ->
     %% Round-trip the packaged defaults through Avro and compare the parsed configuration.

@@ -26,7 +26,6 @@ cases() ->
         t_append_sql_text,
         t_append_failure_unlocks,
         t_concurrent_install,
-        t_consumed_cleanup_race,
         t_append_timeout,
         t_config
     ].
@@ -224,41 +223,6 @@ t_concurrent_install(Config) ->
     ),
     ?assertEqual(lists:duplicate(8, ok), Results),
     {ok, [{1}]} = SQL("SELECT version FROM omp_install_race.mqtt_omp_schema").
-
--doc "Check that the topic lock orders a `latest` subscription before later appends.".
-t_consumed_cleanup_race(Config) ->
-    %% Acknowledge the existing history before creating a concurrent latest subscription.
-    Backend = ?config(backend, Config),
-    Conn0 = ?config(db, Config),
-    #{namespace := Namespace} = Parsed = ?config(parsed, Config),
-    {ok, Conn1} = Backend:connect(Parsed),
-    emqx_common_test_helpers:on_exit(fun() -> Backend:close(Conn1) end),
-    Topic = <<"contract/race">>,
-    {ok, {TopicId, 1}} = Backend:append(Conn0, Namespace, Topic, encoded(Topic, [1, 2])),
-    {ok, _} = Backend:subscribe(Conn0, Namespace, <<"old">>, Topic, #{qos => 1}, earliest),
-    {ok, _} = Backend:checkpoint(Conn0, Namespace, <<"old">>, TopicId, 2),
-    %% Hold the share lock as a subscribe transaction does after its tip read.
-    {ok, _} = Backend:query(Conn1, "BEGIN", []),
-    {ok, [{3}]} = Backend:query(
-        Conn1, "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = ? LOCK IN SHARE MODE", [
-            TopicId
-        ]
-    ),
-    Parent = self(),
-    spawn_link(fun() ->
-        Parent ! {appended, Backend:append(Conn0, Namespace, Topic, encoded(Topic, [3]))}
-    end),
-    ?assertNotReceive({appended, _}, 200),
-    {ok, _} = Backend:query(Conn1, """
-    INSERT INTO mqtt_omp_subscription
-      (namespace, client_id, topic_id, subopts, ack_offset)
-    VALUES (?, 'new', ?, '{}', 2)
-    """, [Namespace, TopicId]),
-    {ok, _} = Backend:query(Conn1, "COMMIT", []),
-    ?assertReceive({appended, {ok, {TopicId, 3}}}, 5000),
-    %% The old subscriber acknowledges the new offset, and the cutoff stays at the new start.
-    {ok, _} = Backend:checkpoint(Conn0, Namespace, <<"old">>, TopicId, 3),
-    ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn0, TopicId, 4)).
 
 -doc "Check that appends over the query timeout do not disconnect publishers.".
 t_append_timeout(Config) ->

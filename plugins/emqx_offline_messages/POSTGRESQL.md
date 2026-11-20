@@ -158,6 +158,8 @@ With `earliest`, acknowledged messages stay until the age or count limit removes
 With `latest`, a topic without subscriptions keeps no messages.
 With `latest`, a subscription of a client that does not connect again keeps the messages that
 it has not acknowledged until the age or count limit removes them. Delete such subscriptions in SQL to release them earlier.
+With `latest`, the cleanup job can delete messages that are published while a new subscription is being created,
+before the new subscriber reads them.
 
 The cleanup job runs every `retention.interval` (1 minute by default) on one node of the cluster.
 

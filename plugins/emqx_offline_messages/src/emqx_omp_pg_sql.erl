@@ -104,36 +104,29 @@ append(Conn, Namespace, Topic, Messages) ->
     start_position()
 ) -> {ok, #{topic_id := topic_id(), cursor := offset()}}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
-    %% The share lock on the topic row blocks appends until the subscription row commits.
-    %% No subscriber can acknowledge an offset above the tip before cleanup sees this row.
-    transaction(Conn, fun() ->
-        {ok, _} = query(
-            Conn,
-            "INSERT INTO mqtt_omp_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            [Namespace, Topic]
-        ),
-        {ok, [{Id, Next}]} = query(
-            Conn,
-            """
-            SELECT topic_id, next_offset FROM mqtt_omp_topic
-            WHERE namespace = $1 AND topic = $2 FOR SHARE
-            """,
-            [Namespace, Topic]
-        ),
-        Ack =
-            case Start of
-                earliest -> 0;
-                latest -> Next - 1
-            end,
-        {ok, [{Cursor}]} = query(Conn, """
-        INSERT INTO mqtt_omp_subscription(namespace, client_id, topic_id, subopts, ack_offset)
-        VALUES ($1, $2, $3, $4::jsonb, $5)
-        ON CONFLICT (namespace, client_id, topic_id) DO UPDATE
-        SET subopts = EXCLUDED.subopts
-        RETURNING ack_offset
-        """, [Namespace, ClientId, Id, emqx_utils_json:encode(SubOpts), Ack]),
-        {ok, #{topic_id => Id, cursor => Cursor}}
-    end).
+    {ok, _} = query(
+        Conn,
+        "INSERT INTO mqtt_omp_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        [Namespace, Topic]
+    ),
+    {ok, [{Id, Next}]} = query(
+        Conn,
+        "SELECT topic_id, next_offset FROM mqtt_omp_topic WHERE namespace = $1 AND topic = $2",
+        [Namespace, Topic]
+    ),
+    Ack =
+        case Start of
+            earliest -> 0;
+            latest -> Next - 1
+        end,
+    {ok, [{Cursor}]} = query(Conn, """
+    INSERT INTO mqtt_omp_subscription(namespace, client_id, topic_id, subopts, ack_offset)
+    VALUES ($1, $2, $3, $4::jsonb, $5)
+    ON CONFLICT (namespace, client_id, topic_id) DO UPDATE
+    SET subopts = EXCLUDED.subopts
+    RETURNING ack_offset
+    """, [Namespace, ClientId, Id, emqx_utils_json:encode(SubOpts), Ack]),
+    {ok, #{topic_id => Id, cursor => Cursor}}.
 
 -doc "Read the stored replay cursor without changing the subscription.".
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
@@ -216,8 +209,6 @@ age_cutoff(Conn, TopicId, Next, Oldest) ->
 -doc "Return the first offset that some subscription has not acknowledged.".
 -spec consumed_cutoff(epgsql:connection(), topic_id(), offset()) -> {ok, offset()}.
 consumed_cutoff(Conn, TopicId, Next) ->
-    %% A subscribe transaction blocks appends until its row commits, so no subscriber can
-    %% acknowledge an offset above the new subscription's start before this query sees it.
     SQL = "SELECT min(ack_offset) FROM mqtt_omp_subscription WHERE topic_id = $1",
     case query(Conn, SQL, [TopicId]) of
         {ok, [{null}]} -> {ok, Next};
@@ -255,9 +246,6 @@ query(Conn, SQL, Params) ->
 %%------------------------------------------------------------------------------
 %% Private
 %%------------------------------------------------------------------------------
-
-transaction(Conn, Fun) ->
-    epgsql:with_transaction(Conn, fun(_) -> Fun() end, [{reraise, true}]).
 
 -doc "Delete a retained prefix in bounded offset ranges and count the removed rows.".
 trim_range(_Conn, _TopicId, Min, Max, _Batch, Removed) when Min > Max ->
