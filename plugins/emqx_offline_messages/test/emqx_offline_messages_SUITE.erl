@@ -14,6 +14,9 @@
 -include("emqx_omp.hrl").
 -include("../../../apps/emqx_extsub/src/emqx_extsub_internal.hrl").
 
+%% An event that the handler sent to its ExtSub message target.
+-define(READER_EVENT(Event), #info_to_extsub{info = Event}).
+
 %% A traced database read of the handler that the test has not taken yet.
 -define(NEW_REQUEST(Taken),
     #{?snk_kind := Kind__, ref := Ref__} when
@@ -1392,7 +1395,7 @@ t_async_missing_pool(Config) ->
     Ref = make_ref(),
     Target = test_reader_target(),
     ok = emqx_omp_store:page_async(key, 1, 0, 1, Target, Ref, ?config(parsed, Config)),
-    ?assertReceive(#info_to_extsub{info = {result, Ref, {error, no_such_pool}}}).
+    ?assertReceive(?READER_EVENT({result, Ref, {error, no_such_pool}})).
 
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
 t_reload(Config) ->
@@ -1805,25 +1808,27 @@ t_retry_backoff(Config) ->
     %% Fail four consecutive reads and collect their scheduled retry delays.
     {Handler0, Context, Identity} = handler(Config, #{<<"idle_poll_interval">> => 4000}),
     {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    Delays = retry_delays(Handler1, Context, 4),
+    {Handler2, Ref, {page, _}} = handler_request(Handler1, Context),
+    Delays = retry_delays(Handler2, Ref, Context, 4),
     %% Delays are 1000, 2000, 4000 and 4000 milliseconds, each with jitter of +-50%.
     lists:foreach(
         fun({Delay, Base}) -> ?assert(Delay >= Base div 2 andalso Delay =< Base * 3 div 2) end,
         lists:zip(Delays, [1000, 2000, 4000, 4000])
     ).
 
-retry_delays(_Handler, _Context, 0) ->
+-doc "Fail the pending read `N` times and return the scheduled retry delays.".
+retry_delays(_Handler, _Ref, _Context, 0) ->
     [];
-retry_delays(Handler0, Context, N) ->
-    {Handler1, Ref, _} = handler_request(Handler0, Context),
-    {{ok, Handler2}, {ok, #{timeout := Delay}}} = ?wait_async_action(
-        handler_result(Handler1, Context, Ref, {error, disconnected}),
+retry_delays(Handler0, Ref0, Context, N) ->
+    {{ok, Handler1}, {ok, #{timeout := Delay}}} = ?wait_async_action(
+        handler_result(Handler0, Context, Ref0, {error, disconnected}),
         #{?snk_kind := omp_retry},
         1000
     ),
-    {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, Context, retry),
-    send_tick(),
-    [Delay | retry_delays(Handler3, Context, N - 1)].
+    %% The retry starts the next read at once.
+    {ok, Handler2} = emqx_omp_extsub:handle_info(Handler1, Context, retry),
+    {Ref, {page, _}} = next_request(),
+    [Delay | retry_delays(Handler2, Ref, Context, N - 1)].
 
 -doc "Check that recovery waits for ExtSub demand and starts after an acknowledgement restores it.".
 t_no_demand(Config) ->
@@ -1833,7 +1838,7 @@ t_no_demand(Config) ->
     {ok, Handler1, [Msg1]} = live_info(Handler0, Context, live(Identity, [1])),
     {ok, Handler2, []} = live_info(Handler1, NoDemand, live(Identity, [2])),
     %% The scheduled tick starts no read while demand is zero.
-    ?assertReceive(#info_to_extsub{info = tick}),
+    ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, NoDemand, tick),
     no_read(),
     %% An acknowledgement with restored demand starts recovery after the delivered offset.
@@ -1949,17 +1954,11 @@ handler(Config, ReadOptions) ->
 
 -doc "Return a target whose ExtSub events arrive in the test process mailbox.".
 test_reader_target() ->
-    HandlerRef = make_ref(),
-    put(omp_test_handler_ref, HandlerRef),
-    emqx_extsub_handler:message_target(HandlerRef).
-
--doc "Put a tick back into the mailbox, as the handler does when it schedules a read.".
-send_tick() ->
-    self() ! #info_to_extsub{handler_ref = get(omp_test_handler_ref), info = tick}.
+    emqx_extsub_handler:message_target(make_ref()).
 
 -doc "Process the scheduled reader tick and return the database request it starts.".
 handler_request(Handler0, Context) ->
-    ?assertReceive(#info_to_extsub{info = tick}),
+    ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler} = emqx_omp_extsub:handle_info(Handler0, Context, tick),
     {Ref, Operation} = next_request(),
     {Handler, Ref, Operation}.
@@ -1990,8 +1989,8 @@ get_taken_requests() ->
 
 -doc "Return the result of a real database request from the mailbox.".
 database_reply(Ref) ->
-    #info_to_extsub{info = {result, Ref, Result}} = ?assertReceive(
-        #info_to_extsub{info = {result, Ref, _}}, 5000
+    ?READER_EVENT({result, Ref, Result}) = ?assertReceive(
+        ?READER_EVENT({result, Ref, _}), 5000
     ),
     Result.
 
@@ -1999,7 +1998,7 @@ run_request(Config, {Statement, Args}) ->
     apply(?config(backend, Config), Statement, [?config(db, Config) | Args]).
 
 handler_event(Handler, Context, reorder) ->
-    #info_to_extsub{info = Event} = ?assertReceive(#info_to_extsub{info = {reorder, _}}),
+    ?READER_EVENT(Event) = ?assertReceive(?READER_EVENT({reorder, _})),
     emqx_omp_extsub:handle_info(Handler, Context, Event).
 
 handler_result(Handler, Context, Ref, Result) ->
@@ -2042,7 +2041,7 @@ db_row(Tip, #omp_live{
         emqx_utils_json:encode(#{version => 1, values => #{}}), Published, null}.
 
 no_read() ->
-    ?assertNotReceive(#info_to_extsub{info = tick}, 20),
+    ?assertNotReceive(?READER_EVENT(tick), 20),
     Taken = get_taken_requests(),
     ?assertEqual(timeout, ?block_until(?NEW_REQUEST(Taken), 20)).
 
