@@ -17,8 +17,9 @@
 %% An event that the handler sent to its ExtSub message target.
 -define(READER_EVENT(Event), #info_to_extsub{info = Event}).
 
-%% A traced database read of the handler that the test has not taken yet.
--define(NEW_REQUEST(Taken),
+%% An `omp_request` trace event of the handler whose reference is not in `Taken`.
+%% The handler emits the event each time it starts a database read.
+-define(UNTAKEN_DB_REQUEST(Taken),
     #{?snk_kind := omp_request, ref := Ref__} when not is_map_key(Ref__, Taken)
 ).
 
@@ -1706,7 +1707,7 @@ t_live_reorder_buffer(Config) ->
     {ok, Handler2, Messages} = live_info(Handler1, Context, [Live1]),
     ?assertEqual([1, 2, 3], offsets(Messages)),
     ?assertEqual([1, 1, 1], [QoS || #message{qos = QoS} <- Messages]),
-    no_read(),
+    assert_no_db_request(),
     ok = emqx_omp_extsub:handle_terminate(Handler2).
 
 -doc "Check that a live batch is limited by ExtSub demand and the rest is recovered from storage.".
@@ -1721,8 +1722,8 @@ t_live_batch_demand(Config) ->
     ]),
     ?assertEqual([1, 2, 3], offsets(Messages)),
     %% Restore demand and check that recovery starts after the accepted prefix.
-    {Handler2, Ref, {page, [Id, 3, 2]}} = handler_request(Handler1, Context0),
-    {ok, Handler3, Recovered} = handler_result(
+    {Handler2, Ref, {page, [Id, 3, 2]}} = handle_tick_and_wait_db_request(Handler1, Context0),
+    {ok, Handler3, Recovered} = handle_db_result(
         Handler2, Context0, Ref, {ok, [db_row(5, Term) || Term <- lists:nthtail(3, Terms)]}
     ),
     ?assertEqual([4, 5], offsets(Recovered)),
@@ -1730,7 +1731,7 @@ t_live_batch_demand(Config) ->
     {ok, Handler4, []} = live_info(Handler3, Context0, [
         #omp_live{namespace = Namespace, topic_id = Id, offset = 1, messages = Batch}
     ]),
-    no_read(),
+    assert_no_db_request(),
     ok = emqx_omp_extsub:handle_terminate(Handler4).
 
 -doc "Check that copies from another namespace or topic and unrelated terms are ignored.".
@@ -1745,7 +1746,7 @@ t_live_identity(Config) ->
     %% Accept the first offset only from the handler's own topic identity.
     {ok, Handler2, Messages} = live_info(Handler1, Context, live(Identity, [1])),
     ?assertEqual([1], offsets(Messages)),
-    no_read(),
+    assert_no_db_request(),
     ok = emqx_omp_extsub:handle_terminate(Handler2).
 
 -doc "Check that a missing offset starts one recovery page after the reorder timeout.".
@@ -1754,15 +1755,15 @@ t_live_gap(Config) ->
     {Handler0, Context, Identity} = handler(Config, #{}),
     [Live1, Live2, Live3] = live(Identity, [1, 2, 3]),
     {ok, Handler1, []} = live_info(Handler0, Context, [Live3]),
-    no_read(),
-    {ok, Handler2} = handler_event(Handler1, Context, reorder),
-    {Handler3, Ref, {page, [_, 0, 2]}} = handler_request(Handler2, Context),
+    assert_no_db_request(),
+    {ok, Handler2} = handle_reorder_timeout(Handler1, Context),
+    {Handler3, Ref, {page, [_, 0, 2]}} = handle_tick_and_wait_db_request(Handler2, Context),
     %% Fill the missing prefix from storage and drain the buffered live copy once.
-    {ok, Handler4, Messages} = handler_result(
+    {ok, Handler4, Messages} = handle_db_result(
         Handler3, Context, Ref, {ok, [db_row(3, Live1), db_row(3, Live2)]}
     ),
     ?assertEqual([1, 2, 3], offsets(Messages)),
-    no_read(),
+    assert_no_db_request(),
     ok = emqx_omp_extsub:handle_terminate(Handler4).
 
 -doc "Check that live copies received during a read stay available after the read completes.".
@@ -1770,17 +1771,17 @@ t_read_overlap(Config) ->
     {Handler0, Context, Identity} = handler(Config, #{}),
     %% Force a recovery read through a large gap, independently of wall-clock time.
     {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    {Handler2, Ref, {page, [_, 0, 2]}} = handler_request(Handler1, Context),
+    {Handler2, Ref, {page, [_, 0, 2]}} = handle_tick_and_wait_db_request(Handler1, Context),
     [Live1, Live2, Live3, Live4] = live(Identity, [1, 2, 3, 4]),
     {ok, Handler3, []} = live_info(Handler2, Context, [Live3]),
     %% Without ExtSub demand, the next copy is dropped instead of buffered.
     {ok, Handler4, []} = live_info(Handler3, Context#{desired_message_count := 0}, [Live4]),
-    {ok, Handler5, Messages} = handler_result(
+    {ok, Handler5, Messages} = handle_db_result(
         Handler4, Context, Ref, {ok, [db_row(2, Live1), db_row(2, Live2)]}
     ),
     ?assertEqual([1, 2, 3], offsets(Messages)),
     %% The dropped copy is recovered from the cursor.
-    {Handler6, _Ref1, {page, [_, 3, 2]}} = handler_request(Handler5, Context),
+    {Handler6, _Ref1, {page, [_, 3, 2]}} = handle_tick_and_wait_db_request(Handler5, Context),
     ok = emqx_omp_extsub:handle_terminate(Handler6).
 
 -doc "Check that failed reads keep consumed offsets and stale results do not replace new requests.".
@@ -1789,14 +1790,14 @@ t_read_retry(Config) ->
     {Handler0, Context, Identity} = handler(Config, #{}),
     {ok, Handler1, [_]} = live_info(Handler0, Context, live(Identity, [1])),
     {ok, Handler2, []} = live_info(Handler1, Context, live(Identity, [40])),
-    {Handler3, Ref0, {page, [_, 1, 2]}} = handler_request(Handler2, Context),
-    {ok, Handler4} = handler_result(Handler3, Context, Ref0, {error, disconnected}),
+    {Handler3, Ref0, {page, [_, 1, 2]}} = handle_tick_and_wait_db_request(Handler2, Context),
+    {ok, Handler4} = handle_db_result(Handler3, Context, Ref0, {error, disconnected}),
     {ok, Handler5} = emqx_omp_extsub:handle_info(Handler4, Context, retry),
-    {Ref1, {page, [_, 1, 2]}} = next_request(),
+    {Ref1, {page, [_, 1, 2]}} = wait_next_db_request(),
     [Live2] = live(Identity, [2]),
     %% Ignore the stale reply and accept only the replacement request's result.
-    {ok, Handler5} = handler_result(Handler5, Context, Ref0, {ok, [db_row(2, Live2)]}),
-    {ok, Handler6, Messages} = handler_result(Handler5, Context, Ref1, {ok, [db_row(2, Live2)]}),
+    {ok, Handler5} = handle_db_result(Handler5, Context, Ref0, {ok, [db_row(2, Live2)]}),
+    {ok, Handler6, Messages} = handle_db_result(Handler5, Context, Ref1, {ok, [db_row(2, Live2)]}),
     ?assertEqual([2], offsets(Messages)),
     ok = emqx_omp_extsub:handle_terminate(Handler6).
 
@@ -1805,7 +1806,7 @@ t_retry_backoff(Config) ->
     %% Fail four consecutive reads and collect their scheduled retry delays.
     {Handler0, Context, Identity} = handler(Config, #{<<"idle_poll_interval">> => 4000}),
     {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    {Handler2, Ref, {page, _}} = handler_request(Handler1, Context),
+    {Handler2, Ref, {page, _}} = handle_tick_and_wait_db_request(Handler1, Context),
     Delays = retry_delays(Handler2, Ref, Context, 4),
     %% Delays are 1000, 2000, 4000 and 4000 milliseconds, each with jitter of +-50%.
     lists:foreach(
@@ -1818,13 +1819,13 @@ retry_delays(_Handler, _Ref, _Context, 0) ->
     [];
 retry_delays(Handler0, Ref0, Context, N) ->
     {{ok, Handler1}, {ok, #{timeout := Delay}}} = ?wait_async_action(
-        handler_result(Handler0, Context, Ref0, {error, disconnected}),
+        handle_db_result(Handler0, Context, Ref0, {error, disconnected}),
         #{?snk_kind := omp_retry},
         1000
     ),
     %% The retry starts the next read at once.
     {ok, Handler2} = emqx_omp_extsub:handle_info(Handler1, Context, retry),
-    {Ref, {page, _}} = next_request(),
+    {Ref, {page, _}} = wait_next_db_request(),
     [Delay | retry_delays(Handler2, Ref, Context, N - 1)].
 
 -doc "Check that recovery waits for ExtSub demand and starts after an acknowledgement restores it.".
@@ -1837,10 +1838,10 @@ t_no_demand(Config) ->
     %% The scheduled tick starts no read while demand is zero.
     ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, NoDemand, tick),
-    no_read(),
+    assert_no_db_request(),
     %% An acknowledgement with restored demand starts recovery after the delivered offset.
     {ok, Handler4} = emqx_omp_extsub:handle_delivered(Handler3, Context, Msg1, 0),
-    {Handler5, _Ref, {page, [_, 1, 2]}} = handler_request(Handler4, Context),
+    {Handler5, _Ref, {page, [_, 1, 2]}} = handle_tick_and_wait_db_request(Handler4, Context),
     ok = emqx_omp_extsub:handle_terminate(Handler5).
 
 -doc "Check that no-local and expiry drops advance the checkpoint.".
@@ -1942,39 +1943,50 @@ handler(Config, ReadOptions) ->
         }
     ),
     {ok, Handler0} = emqx_omp_extsub:handle_subscribe(subscribe, Context, undefined, Topic),
-    {Handler1, Ref0, {initialize, _}} = handler_request(Handler0, Context),
-    {ok, #{topic_id := Id}} = InitResult = database_reply(Ref0),
-    {ok, Handler2} = handler_result(Handler1, Context, Ref0, InitResult),
-    {Handler3, Ref1, {page, _}} = handler_request(Handler2, Context),
-    {ok, Handler4, []} = handler_result(Handler3, Context, Ref1, database_reply(Ref1)),
+    {Handler1, Ref0, {initialize, _}} = handle_tick_and_wait_db_request(Handler0, Context),
+    {ok, #{topic_id := Id}} = InitResult = wait_db_reply(Ref0),
+    {ok, Handler2} = handle_db_result(Handler1, Context, Ref0, InitResult),
+    {Handler3, Ref1, {page, _}} = handle_tick_and_wait_db_request(Handler2, Context),
+    {ok, Handler4, []} = handle_db_result(Handler3, Context, Ref1, wait_db_reply(Ref1)),
     {Handler4, Context, {{backend_id(Config), ?config(namespace, Config)}, Id}}.
 
 -doc "Return a target whose ExtSub events arrive in the test process mailbox.".
 test_reader_target() ->
     emqx_extsub_handler:message_target(make_ref()).
 
--doc "Process the scheduled reader tick and return the database request it starts.".
-handler_request(Handler0, Context) ->
+-doc """
+Wait for the tick that the handler schedules, pass it to the handler and wait for the database
+request that the tick starts. Return the new handler state, the request reference and
+`{Kind, Args}`.
+""".
+handle_tick_and_wait_db_request(Handler0, Context) ->
     ?assertReceive(?READER_EVENT(tick)),
     {ok, Handler} = emqx_omp_extsub:handle_info(Handler0, Context, tick),
-    {Ref, Operation} = next_request(),
+    {Ref, Operation} = wait_next_db_request(),
     {Handler, Ref, Operation}.
 
--doc "Return the oldest traced database request that the test has not taken yet.".
-next_request() ->
-    Taken = get_taken_requests(),
-    {ok, #{ref := Ref, kind := Kind, args := Args}} = ?block_until(?NEW_REQUEST(Taken), 1000),
-    put(omp_taken_requests, Taken#{Ref => true}),
+-doc """
+Wait for a database request that the test has not taken yet, mark it as taken and return
+`{Ref, {Kind, Args}}`. Requests are taken in the order the handler starts them.
+The search starts at the beginning of the trace, so taken requests are remembered by reference.
+""".
+wait_next_db_request() ->
+    Taken = taken_db_requests(),
+    {ok, #{ref := Ref, kind := Kind, args := Args}} = ?block_until(
+        ?UNTAKEN_DB_REQUEST(Taken), 1000
+    ),
+    put(omp_taken_db_requests, Taken#{Ref => true}),
     {Ref, {Kind, Args}}.
 
-get_taken_requests() ->
-    case get(omp_taken_requests) of
+-doc "Return the references of the database requests that the test has taken.".
+taken_db_requests() ->
+    case get(omp_taken_db_requests) of
         undefined -> #{};
         Taken -> Taken
     end.
 
--doc "Return the result of a real database request from the mailbox.".
-database_reply(Ref) ->
+-doc "Wait for the real database result of the request `Ref` and return it.".
+wait_db_reply(Ref) ->
     ?READER_EVENT({result, Ref, Result}) = ?assertReceive(
         ?READER_EVENT({result, Ref, _}), 5000
     ),
@@ -1983,11 +1995,13 @@ database_reply(Ref) ->
 run_request(Config, {Statement, Args}) ->
     apply(?config(backend, Config), Statement, [?config(db, Config) | Args]).
 
-handler_event(Handler, Context, reorder) ->
+-doc "Wait for the reorder timer of the handler and pass its event to the handler.".
+handle_reorder_timeout(Handler, Context) ->
     ?READER_EVENT(Event) = ?assertReceive(?READER_EVENT({reorder, _})),
     emqx_omp_extsub:handle_info(Handler, Context, Event).
 
-handler_result(Handler, Context, Ref, Result) ->
+-doc "Pass a database result for the request `Ref` to the handler.".
+handle_db_result(Handler, Context, Ref, Result) ->
     emqx_omp_extsub:handle_info(Handler, Context, {result, Ref, Result}).
 
 -doc "Pass live terms one at a time, as the channel does, and collect returned messages.".
@@ -2026,10 +2040,14 @@ db_row(Tip, #omp_live{
     {Tip, Offset, Id, <<"publisher">>, 1, false, Payload,
         emqx_utils_json:encode(#{version => 1, values => #{}}), Published, null}.
 
-no_read() ->
+-doc """
+Check that the handler has started no database request that the test has not taken,
+and has scheduled no tick that would start one.
+""".
+assert_no_db_request() ->
     ?assertNotReceive(?READER_EVENT(tick), 20),
-    Taken = get_taken_requests(),
-    ?assertEqual(timeout, ?block_until(?NEW_REQUEST(Taken), 20)).
+    Taken = taken_db_requests(),
+    ?assertEqual(timeout, ?block_until(?UNTAKEN_DB_REQUEST(Taken), 20)).
 
 client(Config, Id, Options) ->
     {ok, Client} = emqtt:start_link(
