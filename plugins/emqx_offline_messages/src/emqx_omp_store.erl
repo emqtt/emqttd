@@ -28,10 +28,10 @@ The backend uses three pools:
     unsubscribe/4,
     checkpoint/5,
     subscribe/6,
-    subscription_cursor_async/6,
-    page_async/7
+    subscription_cursor_async/5,
+    page_async/6
 ]).
--export([exec/4, exec_async/4, reply/3]).
+-export([exec/4, exec_async/4, reply/2]).
 
 -define(MESSAGE_PUBLISH_POOL, message_publish).
 -define(MESSAGE_READ_POOL, message_read).
@@ -42,6 +42,10 @@ The backend uses three pools:
 -type topic_id() :: emqx_omp_backend:topic_id().
 -type offset() :: emqx_omp_backend:offset().
 -type error() :: {error, term()}.
+%% Called as `apply(M, F, A ++ [Result])` with the result of an asynchronous statement.
+-type result_callback() :: {module(), atom(), [term()]}.
+
+-export_type([result_callback/0]).
 
 %%------------------------------------------------------------------------------
 %% API
@@ -143,33 +147,19 @@ subscribe(Namespace, ClientId, Topic, SubOpts, Start, Config) ->
         Config
     ).
 
--doc "Read a subscription cursor and send the result to the replay handler.".
+-doc "Read a subscription cursor and pass the result to `Callback`.".
 -spec subscription_cursor_async(
-    namespace(),
-    emqx_types:clientid(),
-    emqx_types:topic(),
-    emqx_extsub_handler:message_target(),
-    reference(),
-    config()
+    namespace(), emqx_types:clientid(), emqx_types:topic(), result_callback(), config()
 ) -> ok.
-subscription_cursor_async(Namespace, ClientId, Topic, Target, Ref, Config) ->
-    ?tp(omp_read_cursor, #{namespace => Namespace, clientid => ClientId, topic => Topic, ref => Ref}),
+subscription_cursor_async(Namespace, ClientId, Topic, Callback, Config) ->
     Args = [Namespace, ClientId, Topic],
-    async(?SUBSCRIPTION_META_POOL, ClientId, subscription_cursor, Args, Target, Ref, Config).
+    async(?SUBSCRIPTION_META_POOL, ClientId, subscription_cursor, Args, Callback, Config).
 
--doc "Read a message page and send the result to the handler.".
--spec page_async(
-    term(),
-    topic_id(),
-    offset(),
-    pos_integer(),
-    emqx_extsub_handler:message_target(),
-    reference(),
-    config()
-) -> ok.
-page_async(Key, TopicId, Cursor, Count, Target, Ref, Config) ->
-    ?tp(omp_read_page, #{topic_id => TopicId, cursor => Cursor, count => Count, ref => Ref}),
-    async(?MESSAGE_READ_POOL, Key, page, [TopicId, Cursor, Count], Target, Ref, Config).
+-doc "Read a message page and pass the result to `Callback`.".
+-spec page_async(term(), topic_id(), offset(), pos_integer(), result_callback(), config()) -> ok.
+page_async(Key, TopicId, Cursor, Count, Callback, Config) ->
+    ?tp(omp_read_page, #{topic_id => TopicId, cursor => Cursor, count => Count}),
+    async(?MESSAGE_READ_POOL, Key, page, [TopicId, Cursor, Count], Callback, Config).
 
 -doc "Run a statement on a pool connection and return errors instead of raising them.".
 -spec exec(pid(), module(), atom(), [term()]) -> term().
@@ -185,10 +175,10 @@ exec(Conn, Backend, Fun, Args) ->
 exec_async(Conn, Backend, Fun, Args) ->
     {done, exec(Conn, Backend, Fun, Args)}.
 
--doc "Send the result of an asynchronous statement to the handler.".
--spec reply({done, term()}, emqx_extsub_handler:message_target(), reference()) -> ok.
-reply({done, Result}, Target, Ref) ->
-    emqx_extsub_handler:send(Target, {result, Ref, Result}).
+-doc "Pass the result of an asynchronous statement to the caller's callback.".
+-spec reply({done, term()}, result_callback()) -> term().
+reply({done, Result}, {M, F, A}) ->
+    apply(M, F, A ++ [Result]).
 
 -doc "Send a committed topic batch as one term, with its first assigned offset.".
 -spec dispatch([emqx_types:message(), ...], {{atom(), namespace()}, topic_id()}, offset()) -> ok.
@@ -292,16 +282,18 @@ cast(Role, Key, Fun, Args, #{backend := Backend} = Config) ->
     ok.
 
 -doc """
-Send `{result, Ref, Result}` to the handler. A missing or empty pool fails at once.
-The pool sends no result when its connection is down, so the caller needs a timeout.
+Pass the statement result to `Callback`. A missing or empty pool fails at once.
+The pool calls no callback when its connection is down, so the caller needs a timeout.
 """.
-async(Role, Key, Fun, Args, Target, Ref, #{backend := Backend} = Config) ->
+async(Role, Key, Fun, Args, Callback, #{backend := Backend} = Config) ->
     Pool = pool(Role, Config),
-    Callback = {?MODULE, reply, [Target, Ref]},
     MFA = {?MODULE, exec_async, [Backend, Fun, Args]},
-    case ecpool:pick_and_do({Pool, Key}, MFA, {handover_async, Callback}) of
-        {error, _} = Error -> reply({done, Error}, Target, Ref);
-        _ -> ok
+    case ecpool:pick_and_do({Pool, Key}, MFA, {handover_async, {?MODULE, reply, [Callback]}}) of
+        {error, _} = Error ->
+            _ = reply({done, Error}, Callback),
+            ok;
+        _ ->
+            ok
     end.
 
 -doc "Return the backend-scoped pool name.".

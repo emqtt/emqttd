@@ -16,6 +16,7 @@
 -export([
     handle_subscribe/4, handle_unsubscribe/4, handle_terminate/1, handle_info/3, handle_delivered/4
 ]).
+-export([send_result/3]).
 
 -define(RETRY_INTERVAL, 1000).
 -define(REQUEST_TIMEOUT_MARGIN, 5000).
@@ -333,36 +334,51 @@ clear_reorder_buffer(Handler) ->
 pump(#h{retry_timer = Timer} = Handler, _Context) when Timer =/= undefined -> Handler;
 pump(#h{pending = Pending} = Handler, _Context) when Pending =/= undefined -> Handler;
 pump(#h{topic_id = undefined} = Handler, _Context) ->
-    #h{config = #{namespace := Namespace} = Config, topic = Topic, clientid = ClientId} = Handler,
-    request(Handler, initialize, fun(Target, Ref) ->
-        emqx_omp_store:subscription_cursor_async(Namespace, ClientId, Topic, Target, Ref, Config)
-    end);
+    #h{config = #{namespace := Namespace}, topic = Topic, clientid = ClientId} = Handler,
+    request(Handler, initialize, [Namespace, ClientId, Topic]);
 pump(#h{dirty = true} = Handler, Context) ->
     read_page(Handler, Context);
 pump(Handler, _Context) ->
     Handler.
 
 -doc "Read a page no larger than the ExtSub demand. Without demand, wait for an acknowledgement.".
-read_page(#h{config = #{read := #{page_max_messages := PageSize}} = Config} = Handler, Context) ->
+read_page(#h{config = #{read := #{page_max_messages := PageSize}}} = Handler, Context) ->
     case Context of
         #{desired_message_count := Demand} when Demand > 0 ->
-            #h{topic_id = Id, key = Key, offset_cursor = Cursor} = Handler,
-            Count = min(Demand, PageSize),
-            request(Handler#h{dirty = false}, page, fun(Target, Ref) ->
-                emqx_omp_store:page_async(Key, Id, Cursor, Count, Target, Ref, Config)
-            end);
+            #h{topic_id = Id, offset_cursor = Cursor} = Handler,
+            request(Handler#h{dirty = false}, page, [Id, Cursor, min(Demand, PageSize)]);
         _ ->
             Handler
     end.
 
--doc "Send an asynchronous database request with a timeout for missing pool callbacks.".
-request(#h{target = Target, config = #{request_timeout := Timeout}} = Handler, Kind, Send) ->
+-doc """
+Send an asynchronous database request with a timeout for missing pool callbacks.
+The pool sends the result to the handler as `{result, Ref, Result}`.
+""".
+request(#h{target = Target, config = #{request_timeout := Timeout} = Config} = Handler, Kind, Args) ->
     Ref = make_ref(),
-    ok = Send(Target, Ref),
+    Callback = {?MODULE, send_result, [Target, Ref]},
+    ?tp(omp_request, #{kind => Kind, args => Args, ref => Ref}),
+    ok =
+        case Kind of
+            initialize ->
+                [Namespace, ClientId, Topic] = Args,
+                emqx_omp_store:subscription_cursor_async(
+                    Namespace, ClientId, Topic, Callback, Config
+                );
+            page ->
+                [Id, Cursor, Count] = Args,
+                emqx_omp_store:page_async(Handler#h.key, Id, Cursor, Count, Callback, Config)
+        end,
     Timer = emqx_extsub_handler:send_after(
         Timeout + ?REQUEST_TIMEOUT_MARGIN, Target, {timeout, Ref}
     ),
     Handler#h{pending = {Ref, Kind, Timer}}.
+
+-doc "Send the result of a database request to the handler.".
+-spec send_result(emqx_extsub_handler:message_target(), reference(), term()) -> ok.
+send_result(Target, Ref, Result) ->
+    emqx_extsub_handler:send(Target, {result, Ref, Result}).
 
 -doc "Advance over each stored row and return only valid messages that have not expired.".
 row(Row, Acc) when ?IS_EMPTY_PAGE_ROW(Row) ->

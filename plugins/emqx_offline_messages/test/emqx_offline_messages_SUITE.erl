@@ -19,9 +19,7 @@
 
 %% A traced database read of the handler that the test has not taken yet.
 -define(NEW_REQUEST(Taken),
-    #{?snk_kind := Kind__, ref := Ref__} when
-        (Kind__ =:= omp_read_cursor orelse Kind__ =:= omp_read_page) andalso
-            not is_map_key(Ref__, Taken)
+    #{?snk_kind := omp_request, ref := Ref__} when not is_map_key(Ref__, Taken)
 ).
 
 all() -> [{group, postgresql}, {group, mysql}, {group, mariadb}].
@@ -1392,10 +1390,9 @@ t_takeover_live(Config) ->
 t_async_missing_pool(Config) ->
     %% Stop the pools, send a page read and check its immediate error callback.
     ok = emqx_omp:stop(backend_id(Config)),
-    Ref = make_ref(),
-    Target = test_reader_target(),
-    ok = emqx_omp_store:page_async(key, 1, 0, 1, Target, Ref, ?config(parsed, Config)),
-    ?assertReceive(?READER_EVENT({result, Ref, {error, no_such_pool}})).
+    Callback = {erlang, send, [self()]},
+    ok = emqx_omp_store:page_async(key, 1, 0, 1, Callback, ?config(parsed, Config)),
+    ?assertReceive({error, no_such_pool}).
 
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
 t_reload(Config) ->
@@ -1945,7 +1942,7 @@ handler(Config, ReadOptions) ->
         }
     ),
     {ok, Handler0} = emqx_omp_extsub:handle_subscribe(subscribe, Context, undefined, Topic),
-    {Handler1, Ref0, {subscription_cursor, _}} = handler_request(Handler0, Context),
+    {Handler1, Ref0, {initialize, _}} = handler_request(Handler0, Context),
     {ok, #{topic_id := Id}} = InitResult = database_reply(Ref0),
     {ok, Handler2} = handler_result(Handler1, Context, Ref0, InitResult),
     {Handler3, Ref1, {page, _}} = handler_request(Handler2, Context),
@@ -1966,20 +1963,9 @@ handler_request(Handler0, Context) ->
 -doc "Return the oldest traced database request that the test has not taken yet.".
 next_request() ->
     Taken = get_taken_requests(),
-    {ok, Event} = ?block_until(?NEW_REQUEST(Taken), 1000),
-    #{ref := Ref} = Event,
+    {ok, #{ref := Ref, kind := Kind, args := Args}} = ?block_until(?NEW_REQUEST(Taken), 1000),
     put(omp_taken_requests, Taken#{Ref => true}),
-    case Event of
-        #{
-            ?snk_kind := omp_read_cursor,
-            namespace := Namespace,
-            clientid := ClientId,
-            topic := Topic
-        } ->
-            {Ref, {subscription_cursor, [Namespace, ClientId, Topic]}};
-        #{?snk_kind := omp_read_page, topic_id := Id, cursor := Cursor, count := Count} ->
-            {Ref, {page, [Id, Cursor, Count]}}
-    end.
+    {Ref, {Kind, Args}}.
 
 get_taken_requests() ->
     case get(omp_taken_requests) of
