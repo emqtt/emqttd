@@ -83,7 +83,7 @@ t_legacy_conversion(Config) ->
     end,
     PublishedAt = fun(Namespace) ->
         {ok, PageRows} = emqx_omp_mysql_sql:page(Conn, TopicId(Namespace), 0, 10),
-        lists:usort([element(9, Row) || Row <- PageRows])
+        lists:usort([?PAGE_ROW_PUBLISHED_AT(Row) || Row <- PageRows])
     end,
     %% Read legacy values in the server's global time zone by default.
     {ok, [{GlobalZone}]} = SQL("SELECT @@GLOBAL.time_zone"),
@@ -95,7 +95,7 @@ t_legacy_conversion(Config) ->
     Convert(),
     ?assertEqual([Midnight - 3 * 3600000], PublishedAt(<<"converted">>)),
     {ok, Rows} = emqx_omp_mysql_sql:page(Conn, TopicId(<<"converted">>), 0, 10),
-    ?assertEqual([<<1, 2>>, <<0, 255>>], [element(7, Row) || Row <- Rows]),
+    ?assertEqual([<<1, 2>>, <<0, 255>>], [?PAGE_ROW_PAYLOAD(Row) || Row <- Rows]),
     %% The exact subscription uses QoS 1, and the wildcard subscription keeps its QoS.
     {ok, Subscriptions} = emqx_omp_mysql_sql:restore(Conn, <<"converted">>, <<"legacy">>),
     ?assertEqual(
@@ -167,8 +167,8 @@ t_append_binary_values(Config) ->
         Conn, Namespace, Topic, [emqx_omp_store:encode(Msg)]
     ),
     {ok, [Row]} = emqx_omp_mysql_sql:page(Conn, Id, 0, 1),
-    ?assertEqual(Sender, element(4, Row)),
-    ?assertEqual(Payload, element(7, Row)),
+    ?assertEqual(Sender, ?PAGE_ROW_SENDER(Row)),
+    ?assertEqual(Payload, ?PAGE_ROW_PAYLOAD(Row)),
     {ok, Decoded} = emqx_omp_store:decode(Topic, {{BackendId, Namespace}, Id}, Row),
     ?assertEqual(Props, emqx_message:get_header(properties, Decoded)).
 

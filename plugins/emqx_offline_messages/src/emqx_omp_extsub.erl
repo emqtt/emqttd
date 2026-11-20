@@ -206,11 +206,11 @@ result(Handler, initialize, {ok, #{topic_id := Id, cursor := Cursor}}) ->
 result(Handler0, page, {ok, [_ | _] = Rows}) ->
     %% Decode the rows and advance the cursor over them.
     {Handler1, Messages0} = lists:foldl(fun row/2, {Handler0, []}, Rows),
-    Tip = element(1, hd(Rows)),
+    Tip = ?PAGE_ROW_TIP(hd(Rows)),
     %% A single row without a message means that no stored message follows the cursor.
     Cursor =
         case Rows of
-            [{_, null, _, _, _, _, _, _, _, _}] -> Tip;
+            [Row] when ?IS_EMPTY_PAGE_ROW(Row) -> Tip;
             _ -> Handler1#h.offset_cursor
         end,
     %% Drop buffered live copies that the page already returned.
@@ -365,9 +365,11 @@ request(#h{target = Target, config = #{request_timeout := Timeout}} = Handler, K
     Handler#h{pending = {Ref, Kind, Timer}}.
 
 -doc "Advance over each stored row and return only valid messages that have not expired.".
-row({_, null, _, _, _, _, _, _, _, _}, Acc) ->
+row(Row, Acc) when ?IS_EMPTY_PAGE_ROW(Row) ->
     Acc;
-row({_, Offset, _, _, _, _, _, _, _, Expiry} = Row, {Handler0, Messages}) ->
+row(Row, {Handler0, Messages}) ->
+    Offset = ?PAGE_ROW_OFFSET(Row),
+    Expiry = ?PAGE_ROW_EXPIRES_AT(Row),
     Handler = Handler0#h{offset_cursor = Offset},
     #h{
         config = #{namespace := Namespace, backend_id := BackendId} = Config,

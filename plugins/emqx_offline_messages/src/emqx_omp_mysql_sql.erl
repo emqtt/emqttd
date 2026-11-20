@@ -4,6 +4,7 @@
 -module(emqx_omp_mysql_sql).
 -moduledoc "Fixed MySQL statements for ordered offline message storage.".
 -behaviour(emqx_omp_backend).
+-include("emqx_omp.hrl").
 -export([
     connect/1,
     close/1,
@@ -385,7 +386,7 @@ is_installed(Conn) ->
         error:_ -> false
     end.
 
-normalize_row({_, null, _, _, _, _, _, _, _, _} = Row) ->
+normalize_row(Row) when ?IS_EMPTY_PAGE_ROW(Row) ->
     Row;
 normalize_row({Tip, Offset, Id, Sender, QoS, Retain, Payload, Properties, Published, Expiry}) ->
     {Tip, Offset, Id, Sender, QoS, Retain =:= 1, Payload, Properties, Published, Expiry}.

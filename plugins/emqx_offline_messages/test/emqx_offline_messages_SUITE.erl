@@ -177,14 +177,14 @@ t_storage_contract(Config) ->
     ?assertException(error, _, Backend:append(Conn, Namespace, Topic, [Encoded#{qos := 3}])),
     {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, [Encoded, Encoded, Encoded]),
     {ok, Rows0} = Backend:page(Conn, Id, 0, 2),
-    ?assertEqual([1, 2], [element(2, Row) || Row <- Rows0]),
-    ?assertEqual([3, 3], [element(1, Row) || Row <- Rows0]),
+    ?assertEqual([1, 2], [?PAGE_ROW_OFFSET(Row) || Row <- Rows0]),
+    ?assertEqual([3, 3], [?PAGE_ROW_TIP(Row) || Row <- Rows0]),
     {ok, Decoded} = emqx_omp_store:decode(Topic, {{mysql, Namespace}, Id}, hd(Rows0)),
     ?assertEqual(<<0, 255>>, Decoded#message.payload),
     ?assertEqual(#{retain => true}, Decoded#message.flags),
     ?assertEqual(Props, emqx_message:get_header(properties, Decoded)),
     {ok, [Row1]} = Backend:page(Conn, Id, 2, 2),
-    ?assertEqual(3, element(2, Row1)),
+    ?assertEqual(3, ?PAGE_ROW_OFFSET(Row1)),
     {ok, #{cursor := 3}} = Backend:subscribe(Conn, Namespace, <<"b">>, Topic, #{qos => 1}, latest),
     {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 2),
     {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 1),
@@ -225,8 +225,8 @@ t_batch_append(Config) ->
     ],
     {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, Encoded),
     {ok, Rows} = Backend:page(Conn, Id, 0, 200),
-    ?assertEqual(lists:seq(1, 100), [element(2, Row) || Row <- Rows]),
-    ?assertEqual(Payloads, [element(7, Row) || Row <- Rows]),
+    ?assertEqual(lists:seq(1, 100), [?PAGE_ROW_OFFSET(Row) || Row <- Rows]),
+    ?assertEqual(Payloads, [?PAGE_ROW_PAYLOAD(Row) || Row <- Rows]),
     ?assertEqual({ok, {Id, 101}}, Backend:append(Conn, Namespace, Topic, [hd(Encoded)])).
 
 -doc "Deny MySQL-managed subscriptions for client IDs longer than 2048 bytes.".
@@ -290,7 +290,7 @@ t_append_serialization(Config) ->
     {ok, _} = Backend:query(Conn0, "ROLLBACK", []),
     ?assertReceive({appended, {ok, {TopicId, 2}}}, 5000),
     {ok, Rows} = Backend:page(Conn0, TopicId, 0, 10),
-    ?assertEqual([1, 2, 3], [element(2, Row) || Row <- Rows]).
+    ?assertEqual([1, 2, 3], [?PAGE_ROW_OFFSET(Row) || Row <- Rows]).
 
 -doc "Let subscriptions share the topic lock with each other, while appends wait for it.".
 t_subscribe_share_lock(Config) ->
@@ -411,8 +411,10 @@ t_retention(Config) ->
     {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 2),
     ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, Id, 4)),
     ?assertEqual({ok, 2}, Backend:trim(Conn, Id, 3, 1)),
-    ?assertMatch({ok, [{3, 3, _, _, _, _, _, _, _, _}]}, Backend:page(Conn, Id, 0, 10)),
-    ?assertMatch({ok, [{1, 1, _, _, _, _, _, _, _, _}]}, Backend:page(Conn, OtherId, 0, 10)),
+    {ok, [Row]} = Backend:page(Conn, Id, 0, 10),
+    ?assertEqual({3, 3}, {?PAGE_ROW_TIP(Row), ?PAGE_ROW_OFFSET(Row)}),
+    {ok, [OtherRow]} = Backend:page(Conn, OtherId, 0, 10),
+    ?assertEqual({1, 1}, {?PAGE_ROW_TIP(OtherRow), ?PAGE_ROW_OFFSET(OtherRow)}),
     ?assertEqual({ok, 1}, Backend:trim(Conn, Id, 4, 1)),
     ?assertEqual({ok, {Id, 4}}, Backend:append(Conn, Namespace, Topic, [Msg])).
 
