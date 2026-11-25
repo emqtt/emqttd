@@ -185,7 +185,8 @@ restore(Conn, Namespace, ClientId) ->
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
     query(Conn, """
     DELETE FROM mqtt_omp_subscription s USING mqtt_omp_topic t
-    WHERE s.topic_id = t.topic_id AND s.namespace = $1 AND s.client_id = $2 AND t.topic = $3
+    WHERE s.topic_id = t.topic_id AND s.namespace = $1 AND s.client_id = $2
+      AND t.namespace = $1 AND t.topic = $3
     """, [Namespace, ClientId, Topic]).
 
 -doc "Save acknowledged progress. Progress never moves backwards.".

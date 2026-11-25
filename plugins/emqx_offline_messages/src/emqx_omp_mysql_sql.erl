@@ -96,25 +96,20 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
      || {Index, Message} <- lists:enumerate(0, Messages)
     ],
     %% The reset makes a missing topic row fail the insert instead of reusing an old offset.
-    SQL = [
-        "SET @omp_first = NULL;\n"
-        "START TRANSACTION;\n"
-        "SELECT next_offset INTO @omp_first FROM mqtt_omp_topic WHERE topic_id = ",
-        Id,
-        " FOR UPDATE;\n"
-        "UPDATE mqtt_omp_topic SET next_offset = next_offset + ",
-        sql_int(length(Messages)),
-        " WHERE topic_id = ",
-        Id,
-        ";\n"
-        "INSERT INTO mqtt_omp_message\n"
-        "(topic_id, msg_offset, message_id, sender, qos, retain, payload, properties,"
-        " published_at, expires_at) VALUES\n",
-        lists:join(",\n", Rows),
-        ";\n"
-        "COMMIT;\n"
-        "SELECT @omp_first"
-    ],
+    Head = io_lib:format(
+        """
+        SET @omp_first = NULL;
+        START TRANSACTION;
+        SELECT next_offset INTO @omp_first FROM mqtt_omp_topic WHERE topic_id = ~s FOR UPDATE;
+        UPDATE mqtt_omp_topic SET next_offset = next_offset + ~s WHERE topic_id = ~s;
+        INSERT INTO mqtt_omp_message
+        (topic_id, msg_offset, message_id, sender, qos, retain, payload, properties,
+         published_at, expires_at) VALUES~n
+        """,
+        [Id, sql_int(length(Messages)), Id]
+    ),
+    %% The rows hold the payloads, so they stay iodata instead of formatted text.
+    SQL = [Head, lists:join(",\n", Rows), ";\nCOMMIT;\nSELECT @omp_first"],
     {ok, First} = call_append(Conn, SQL),
     {ok, {TopicId, First}}.
 
@@ -175,8 +170,8 @@ restore(Conn, Namespace, ClientId) ->
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
     query(Conn, """
     DELETE s FROM mqtt_omp_subscription s JOIN mqtt_omp_topic t USING (topic_id)
-    WHERE s.namespace = ? AND s.client_id = ? AND t.topic = ?
-    """, [Namespace, ClientId, Topic]).
+    WHERE s.namespace = ? AND s.client_id = ? AND t.namespace = ? AND t.topic = ?
+    """, [Namespace, ClientId, Namespace, Topic]).
 
 -doc "Save progress without moving it backwards.".
 -spec checkpoint(connection(), namespace(), emqx_types:clientid(), topic_id(), offset()) ->
