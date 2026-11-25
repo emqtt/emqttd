@@ -28,6 +28,30 @@ Each function runs on the given connection and raises an error when a statement 
     query/3
 ]).
 
+-define(INSERT_TOPIC,
+    "INSERT INTO mqtt_omp_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+).
+
+%% Inserts the JSON array `$4` of `$3` messages at consecutive offsets in array order.
+%% Returns no row when the topic row does not exist.
+-define(APPEND, """
+WITH t AS (
+  UPDATE mqtt_omp_topic SET next_offset = next_offset + $3
+  WHERE namespace = $1 AND topic = $2
+  RETURNING topic_id, next_offset - $3 AS first_offset
+), m AS (
+  INSERT INTO mqtt_omp_message
+    (topic_id, msg_offset, message_id, sender, qos, retain, payload, properties, published_at,
+     expires_at)
+  SELECT t.topic_id, t.first_offset + a.ord - 1, decode(a.m->>'message_id', 'base64'),
+         a.m->>'sender', (a.m->>'qos')::smallint, (a.m->>'retain')::boolean,
+         decode(a.m->>'payload', 'base64'), a.m->'properties',
+         (a.m->>'published_at')::bigint, (a.m->>'expires_at')::bigint
+  FROM t, jsonb_array_elements($4::jsonb) WITH ORDINALITY AS a(m, ord)
+)
+SELECT topic_id, first_offset FROM t
+""").
+
 -type namespace() :: emqx_omp_backend:namespace().
 -type topic_id() :: emqx_omp_backend:topic_id().
 -type offset() :: emqx_omp_backend:offset().
@@ -85,14 +109,24 @@ health(Conn) ->
     {ok, [{1}]} = query(Conn, "SELECT version FROM mqtt_omp_schema", []),
     ok.
 
--doc "Append encoded messages with consecutive offsets and return the topic ID and first offset.".
--spec append(epgsql:connection(), namespace(), emqx_types:topic(), [encoded_message()]) ->
+-doc """
+Append encoded messages with consecutive offsets and return the topic ID and first offset.
+The statement locks the topic row to reserve the offsets, so other appends to the topic wait
+until it commits. A failed statement releases the reservation.
+""".
+-spec append(epgsql:connection(), namespace(), emqx_types:topic(), [encoded_message(), ...]) ->
     {ok, {topic_id(), offset()}}.
-append(Conn, Namespace, Topic, Messages) ->
-    {ok, [{Id, Offset}]} = query(Conn, "SELECT * FROM omp_append($1, $2, $3::jsonb)", [
-        Namespace, Topic, emqx_utils_json:encode(Messages)
-    ]),
-    {ok, {Id, Offset}}.
+append(Conn, Namespace, Topic, [_ | _] = Messages) ->
+    Params = [Namespace, Topic, length(Messages), emqx_utils_json:encode(Messages)],
+    case query(Conn, ?APPEND, Params) of
+        {ok, [{Id, First}]} ->
+            {ok, {Id, First}};
+        {ok, []} ->
+            %% The topic row does not exist yet.
+            {ok, _} = query(Conn, ?INSERT_TOPIC, [Namespace, Topic]),
+            {ok, [{Id, First}]} = query(Conn, ?APPEND, Params),
+            {ok, {Id, First}}
+    end.
 
 -doc "Create a subscription, or keep the progress of an existing one, and return its cursor.".
 -spec subscribe(
@@ -104,11 +138,7 @@ append(Conn, Namespace, Topic, Messages) ->
     start_position()
 ) -> {ok, #{topic_id := topic_id(), cursor := offset()}}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
-    {ok, _} = query(
-        Conn,
-        "INSERT INTO mqtt_omp_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        [Namespace, Topic]
-    ),
+    {ok, _} = query(Conn, ?INSERT_TOPIC, [Namespace, Topic]),
     {ok, [{Id, Next}]} = query(
         Conn,
         "SELECT topic_id, next_offset FROM mqtt_omp_topic WHERE namespace = $1 AND topic = $2",

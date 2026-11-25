@@ -225,33 +225,6 @@ The SQL backends share MQTT delivery, batch writing, checkpoints and retention p
 Each backend has separate connection pools, writers and metrics.
 Changing one backend's configuration restarts only that backend.
 
-## Writing messages with SQL
-
-Applications can write messages to a managed topic directly in PostgreSQL with the `omp_append` function.
-Call it in a short transaction:
-
-```sql
-SELECT * FROM omp_append('production', 'offline/example', '[{
-  "message_id": "", "sender": "sql-producer", "qos": 1, "retain": false,
-  "payload": "aGVsbG8=", "properties": {"version": 1, "values": {}},
-  "published_at": 1792454400000, "expires_at": null
-}]'::jsonb);
-```
-
-- The first argument is the `namespace` from the plugin configuration.
-- The third argument is a non-empty JSON array of messages.
-- `message_id`, `payload` and the `Correlation-Data` property are base64 encoded.
-- `published_at` and `expires_at` are Unix time in milliseconds. `expires_at` sets the message expiry interval on delivery.
-- Supported properties are `Payload-Format-Indicator`, `Content-Type`, `Response-Topic`, `Correlation-Data`
-  and `User-Property`. Write user properties as an array of `[key, value]` pairs.
-- The function returns the topic ID and the offset of the first message.
-
-Subscribers receive messages written with SQL with a delay of up to `read.idle_poll_interval` (30 seconds by default),
-or earlier when a broker publish to the same topic follows.
-
-Do not insert into the message table, change offsets or update message rows directly.
-The database account of the application needs access to the plugin tables.
-
 ## Operations
 
 ### Health and metrics
@@ -301,8 +274,8 @@ The reader keeps the offset of the last message it delivered.
 - When a message arrives ahead of a missing one, the reader holds it for up to `read.reorder_timeout`.
   If the missing message does not arrive, the reader reads the messages from PostgreSQL.
 - When the gap is larger than `read.reorder_max_distance`, the reader reads from PostgreSQL immediately.
-- An idle reader reads from PostgreSQL every `read.idle_poll_interval`. This finds messages written with SQL
-  and messages whose live copy was lost.
+- An idle reader reads from PostgreSQL every `read.idle_poll_interval`. This finds messages whose live copy
+  was lost.
 - A failed read is retried with exponential backoff from 1 second up to `read.idle_poll_interval`.
 
 ### Flow control
