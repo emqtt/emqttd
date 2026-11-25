@@ -165,6 +165,7 @@ page_async(Key, TopicId, Cursor, Count, Callback, Config) ->
 -spec exec(pid(), module(), atom(), [term()]) -> term().
 exec(Conn, Backend, Fun, Args) ->
     try
+        ?tp(omp_statement, #{statement => Fun}),
         apply(Backend, Fun, [Conn | Args])
     catch
         Class:Reason -> {error, {Class, Reason}}
@@ -183,9 +184,13 @@ reply({done, Result}, {M, F, A}) ->
 -doc "Send a committed topic batch as one term, with its first assigned offset.".
 -spec dispatch([emqx_types:message(), ...], {{atom(), namespace()}, topic_id()}, offset()) -> ok.
 dispatch([#message{topic = Topic} | _] = Messages, {Namespace, Id}, Offset) ->
-    emqx_broker:dispatch_info(Topic, #omp_live{
-        namespace = Namespace, topic_id = Id, offset = Offset, messages = Messages
-    }).
+    ?tp_span(
+        omp_dispatch,
+        #{topic => Topic, offset => Offset},
+        emqx_broker:dispatch_info(Topic, #omp_live{
+            namespace = Namespace, topic_id = Id, offset = Offset, messages = Messages
+        })
+    ).
 
 -doc "Encode MQTT fields and binary properties for the versioned JSON append format.".
 -spec encode(emqx_types:message()) -> emqx_omp_backend:encoded_message().

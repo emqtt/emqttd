@@ -358,7 +358,6 @@ The pool sends the result to the handler as `{result, Ref, Result}`.
 request(#h{target = Target, config = #{request_timeout := Timeout} = Config} = Handler, Kind, Args) ->
     Ref = make_ref(),
     Callback = {?MODULE, send_result, [Target, Ref]},
-    ?tp(omp_request, #{kind => Kind, args => Args, ref => Ref}),
     ok =
         case Kind of
             initialize ->

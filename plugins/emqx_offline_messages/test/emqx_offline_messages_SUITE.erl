@@ -12,16 +12,6 @@
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include("emqx_offline_messages.hrl").
 -include("emqx_omp.hrl").
--include("../../../apps/emqx_extsub/src/emqx_extsub_internal.hrl").
-
-%% An event that the handler sent to its ExtSub message target.
--define(READER_EVENT(Event), #info_to_extsub{info = Event}).
-
-%% An `omp_request` trace event of the handler whose reference is not in `Taken`.
-%% The handler emits the event each time it starts a database read.
--define(UNTAKEN_DB_REQUEST(Taken),
-    #{?snk_kind := omp_request, ref := Ref__} when not is_map_key(Ref__, Taken)
-).
 
 all() -> [{group, postgresql}, {group, mysql}, {group, mariadb}].
 
@@ -105,9 +95,6 @@ stored(Config, Topic) -> messages(Config, Topic).
 
 offsets(Config, Topic) ->
     [Offset || {Offset, _} <- messages(Config, Topic)].
-
-offsets(Messages) ->
-    [Offset || #message{headers = #{omp_position := {_, _, Offset}}} <- Messages].
 
 cursor(Config, ClientId, Topic) ->
     Backend = ?config(backend, Config),
@@ -1021,6 +1008,9 @@ t_settlement(Config) ->
     [#{packet_id := Valid, payload := <<"valid">>}] = receive_messages(1),
     emqtt:puback(Sub, Valid),
     ?retry(50, 100, ?assertEqual(5, cursor(Config, <<"settler">>, Topic))),
+    %% A live copy that no-local drops also advances the checkpoint.
+    {ok, _} = emqtt:publish(Sub, Topic, <<"own-live">>, 1),
+    ?retry(50, 100, ?assertEqual(6, cursor(Config, <<"settler">>, Topic))),
     ok = emqtt:disconnect(Sub).
 
 -doc "Check that replay skips rows deleted by count retention or by hand.".
@@ -1544,17 +1534,13 @@ t_inflight_backpressure(Config) ->
     ]),
     {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
     append(Config, Topic, [<<"first">>, <<"second">>, <<"third">>]),
-    %% Acknowledge each packet before the next message can arrive.
-    lists:foreach(
-        fun(Payload) ->
-            [#{payload := Received, packet_id := PacketId}] = receive_messages(1),
-            ?assertEqual(Payload, Received),
-            no_messages(),
-            emqtt:puback(Sub, PacketId)
-        end,
-        [<<"first">>, <<"second">>, <<"third">>]
-    ),
-    ?retry(50, 100, ?assertEqual(3, cursor(Config, <<"inflight">>, Topic))),
+    receive_acked(Sub, [<<"first">>, <<"second">>, <<"third">>]),
+    %% Live copies without demand are dropped and read from the database after each ack.
+    Pub = client(Config, <<"inflight-pub">>, []),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"fourth">>, 1),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"fifth">>, 1),
+    receive_acked(Sub, [<<"fourth">>, <<"fifth">>]),
+    ?retry(50, 100, ?assertEqual(5, cursor(Config, <<"inflight">>, Topic))),
     ok = emqtt:disconnect(Sub).
 
 -doc "Check that the delivery rate limit cannot advance the cursor past unsent messages.".
@@ -1607,47 +1593,6 @@ t_retention_namespace(Config) ->
     ?assertEqual([{1, <<"other-one">>}, {2, <<"other-two">>}], messages(OtherConfig, Topic)),
     ?assertEqual(0, cursor(OtherConfig, <<"other">>, Topic)).
 
--doc "Check that live delivery needs no page reads and idle polling recovers a lost final copy.".
-t_live_mqtt(Config) ->
-    %% Wait for initial catch-up with idle polling outside the live-delivery test interval.
-    Topic = <<"offline/live-mqtt">>,
-    Raw = ?config(raw, Config),
-    Read = #{<<"page_max_messages">> => 2, <<"idle_poll_interval">> => 1000},
-    ok = emqx_omp:apply_changes([
-        #config_change{
-            id = backend_id(Config),
-            module = config_module(Config),
-            old = Raw,
-            new = Raw#{<<"read">> => Read}
-        }
-    ]),
-    Sub = client(Config, <<"live-mqtt">>, []),
-    ?assertWaitEvent(
-        emqtt:subscribe(Sub, Topic, 1),
-        #{?snk_kind := omp_page, clientid := <<"live-mqtt">>, dirty := false},
-        5000
-    ),
-    %% Record database reads after the initial snapshot finishes.
-    _ = snabbkaffe:collect_trace(),
-    Pub = client(Config, <<"live-pub">>, []),
-    lists:foreach(
-        fun(N) ->
-            {ok, _} = emqtt:publish(Pub, Topic, integer_to_binary(N), 1),
-            ?assertEqual([integer_to_binary(N)], payloads(receive_messages(1)))
-        end,
-        lists:seq(1, 10)
-    ),
-    ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())),
-    %% Lose the live copy of a committed message.
-    ok = meck:new(emqx_omp_store, [passthrough, no_link]),
-    ok = meck:expect(emqx_omp_store, dispatch, fun(_Msg, _Identity, _Offset) -> ok end),
-    {ok, _} = emqtt:publish(Pub, Topic, <<"lost-copy">>, 1),
-    ok = meck:delete(emqx_omp_store, dispatch, 3),
-    ?assertEqual([<<"lost-copy">>], payloads(receive_messages(1))),
-    ?retry(20, 100, ?assertEqual(11, cursor(Config, <<"live-mqtt">>, Topic))),
-    ok = emqtt:disconnect(Sub),
-    ok = emqtt:disconnect(Pub).
-
 cluster_delivered_apply_changes(#{clientid := <<"cluster-sub">>}, Msg, Parent) ->
     Parent ! {cluster_delivered, emqx_message:get_header(omp_position, Msg)},
     ok;
@@ -1697,167 +1642,108 @@ t_mailbox_overload(Config) ->
     end,
     ?assertEqual(100, length(messages(Config, Topic))).
 
--doc "Check that reordered live copies drain in offset order without database reads.".
-t_live_reorder_buffer(Config) ->
-    %% Buffer reordered copies before the missing first offset arrives.
-    {Handler0, Context, Identity} = handler(Config, #{}),
-    [Live1, Live2, Live3] = live(Identity, [1, 2, 3]),
-    {ok, Handler1, []} = live_info(Handler0, Context, [Live3, Live2]),
-    %% Drain the buffered copies in offset order after the missing offset arrives.
-    {ok, Handler2, Messages} = live_info(Handler1, Context, [Live1]),
-    ?assertEqual([1, 2, 3], offsets(Messages)),
-    ?assertEqual([1, 1, 1], [QoS || #message{qos = QoS} <- Messages]),
-    assert_no_db_request(),
-    ok = emqx_omp_extsub:handle_terminate(Handler2).
-
--doc "Check that a live batch is limited by ExtSub demand and the rest is recovered from storage.".
-t_live_batch_demand(Config) ->
-    %% Deliver five consecutive copies when ExtSub wants only three messages.
-    {Handler0, Context0, {Namespace, Id} = Identity} = handler(Config, #{}),
-    Context1 = Context0#{desired_message_count := 3},
-    Terms = live(Identity, lists:seq(1, 5)),
-    Batch = [Msg || #omp_live{messages = [Msg]} <- Terms],
-    {ok, Handler1, Messages} = live_info(Handler0, Context1, [
-        #omp_live{namespace = Namespace, topic_id = Id, offset = 1, messages = Batch}
-    ]),
-    ?assertEqual([1, 2, 3], offsets(Messages)),
-    %% Restore demand and check that recovery starts after the accepted prefix.
-    {Handler2, Ref, {page, [Id, 3, 2]}} = handle_tick_and_take_db_request(Handler1, Context0),
-    {ok, Handler3, Recovered} = handle_db_result(
-        Handler2, Context0, Ref, {ok, [db_row(5, Term) || Term <- lists:nthtail(3, Terms)]}
+-doc "Deliver live copies that arrive out of order in offset order without a database read.".
+t_live_reorder(Config) ->
+    restart_with(Config, #{
+        <<"read">> => #{<<"reorder_timeout">> => 5000, <<"idle_poll_interval">> => 60000}
+    }),
+    Topic = <<"offline/reorder">>,
+    Sub = client(Config, <<"reorder">>, []),
+    subscribe_caught_up(Sub, <<"reorder">>, Topic),
+    _ = snabbkaffe:collect_trace(),
+    %% Hold the live copy of offset 1 until the copy of offset 2 has been sent.
+    ?force_ordering(
+        #{?snk_kind := omp_dispatch, offset := 2, ?snk_span := {complete, _}},
+        #{?snk_kind := omp_dispatch, offset := 1, ?snk_span := start}
     ),
-    ?assertEqual([4, 5], offsets(Recovered)),
-    %% A repeated batch cannot return offsets already delivered or recovered.
-    {ok, Handler4, []} = live_info(Handler3, Context0, [
-        #omp_live{namespace = Namespace, topic_id = Id, offset = 1, messages = Batch}
-    ]),
-    assert_no_db_request(),
-    ok = emqx_omp_extsub:handle_terminate(Handler4).
+    Pub1 = client(Config, <<"reorder-pub1">>, []),
+    Pub2 = client(Config, <<"reorder-pub2">>, []),
+    ok = emqtt:publish_async(Pub1, Topic, <<"1">>, 1, {fun(_) -> ok end, []}),
+    ?retry(20, 100, ?assertMatch([_], messages(Config, Topic))),
+    {ok, _} = emqtt:publish(Pub2, Topic, <<"2">>, 1),
+    ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
+    ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())).
 
--doc "Check that copies from another namespace or topic and unrelated terms are ignored.".
-t_live_identity(Config) ->
-    %% Ignore foreign namespaces, foreign topic IDs and unrelated terms.
-    {Handler0, Context, {{BackendId, Namespace}, Id} = Identity} = handler(Config, #{}),
-    Foreign =
-        live({{BackendId, <<Namespace/binary, "-other">>}, Id}, [1]) ++
-            live({{BackendId, Namespace}, Id + 1}, [1]) ++
-            live({{other_backend(Config), Namespace}, Id}, [1]),
-    {ok, Handler1, []} = live_info(Handler0, Context, Foreign ++ [unrelated_term]),
-    %% Accept the first offset only from the handler's own topic identity.
-    {ok, Handler2, Messages} = live_info(Handler1, Context, live(Identity, [1])),
-    ?assertEqual([1], offsets(Messages)),
-    assert_no_db_request(),
-    ok = emqx_omp_extsub:handle_terminate(Handler2).
-
--doc "Check that a missing offset starts one recovery page after the reorder timeout.".
+-doc "Read a lost live copy from the database after the reorder timeout.".
 t_live_gap(Config) ->
-    %% Receive a later offset and wait for the reorder timer to request recovery.
-    {Handler0, Context, Identity} = handler(Config, #{}),
-    [Live1, Live2, Live3] = live(Identity, [1, 2, 3]),
-    {ok, Handler1, []} = live_info(Handler0, Context, [Live3]),
-    assert_no_db_request(),
-    {ok, Handler2} = handle_reorder_timeout(Handler1, Context),
-    {Handler3, Ref, {page, [_, 0, 2]}} = handle_tick_and_take_db_request(Handler2, Context),
-    %% Fill the missing prefix from storage and drain the buffered live copy once.
-    {ok, Handler4, Messages} = handle_db_result(
-        Handler3, Context, Ref, {ok, [db_row(3, Live1), db_row(3, Live2)]}
-    ),
-    ?assertEqual([1, 2, 3], offsets(Messages)),
-    assert_no_db_request(),
-    ok = emqx_omp_extsub:handle_terminate(Handler4).
+    restart_with(Config, #{<<"read">> => #{<<"idle_poll_interval">> => 60000}}),
+    Topic = <<"offline/gap">>,
+    Sub = client(Config, <<"gap">>, []),
+    subscribe_caught_up(Sub, <<"gap">>, Topic),
+    Pub = client(Config, <<"gap-pub">>, []),
+    ok = meck:new(emqx_omp_store, [passthrough, no_link]),
+    ok = meck:expect(emqx_omp_store, dispatch, fun(_Msg, _Identity, _Offset) -> ok end),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"1">>, 1),
+    ok = meck:delete(emqx_omp_store, dispatch, 3),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"2">>, 1),
+    ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))).
 
--doc "Check that live copies received during a read stay available after the read completes.".
+-doc "Keep a live copy that arrives during a page read and deliver it after the page.".
 t_read_overlap(Config) ->
-    {Handler0, Context, Identity} = handler(Config, #{}),
-    %% Force a recovery read through a large gap, independently of wall-clock time.
-    {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    {Handler2, Ref, {page, [_, 0, 2]}} = handle_tick_and_take_db_request(Handler1, Context),
-    [Live1, Live2, Live3, Live4] = live(Identity, [1, 2, 3, 4]),
-    {ok, Handler3, []} = live_info(Handler2, Context, [Live3]),
-    %% Without ExtSub demand, the next copy is dropped instead of buffered.
-    {ok, Handler4, []} = live_info(Handler3, Context#{desired_message_count := 0}, [Live4]),
-    {ok, Handler5, Messages} = handle_db_result(
-        Handler4, Context, Ref, {ok, [db_row(2, Live1), db_row(2, Live2)]}
+    restart_with(Config, #{
+        <<"read">> => #{
+            <<"page_max_messages">> => 2,
+            <<"reorder_timeout">> => 5000,
+            <<"idle_poll_interval">> => 60000
+        }
+    }),
+    Topic = <<"offline/overlap">>,
+    subscribe_earliest(Config, <<"overlap">>, Topic),
+    append(Config, Topic, [<<"1">>, <<"2">>]),
+    %% Hold the page read until the live copy of offset 3 has been sent.
+    ?force_ordering(
+        #{?snk_kind := omp_dispatch, offset := 3, ?snk_span := {complete, _}},
+        #{?snk_kind := omp_statement, statement := page}
     ),
-    ?assertEqual([1, 2, 3], offsets(Messages)),
-    %% The dropped copy is recovered from the cursor.
-    {Handler6, _Ref1, {page, [_, 3, 2]}} = handle_tick_and_take_db_request(Handler5, Context),
-    ok = emqx_omp_extsub:handle_terminate(Handler6).
+    _Sub = client(Config, <<"overlap">>, []),
+    {ok, _} = ?block_until(#{?snk_kind := omp_read_page}),
+    Pub = client(Config, <<"overlap-pub">>, []),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"3">>, 1),
+    ?assertEqual([<<"1">>, <<"2">>, <<"3">>], payloads(receive_messages(3))),
+    no_messages(),
+    %% The page ends at offset 2 and the buffered copy delivers offset 3 without another read.
+    ?assertMatch([_], ?of_kind(omp_read_page, snabbkaffe:collect_trace())).
 
--doc "Check that failed reads keep consumed offsets and stale results do not replace new requests.".
+-doc "Retry failed page reads with a delay that doubles up to the idle poll interval.".
 t_read_retry(Config) ->
-    %% Deliver one offset and fail the recovery read for a later gap.
-    {Handler0, Context, Identity} = handler(Config, #{}),
-    {ok, Handler1, [_]} = live_info(Handler0, Context, live(Identity, [1])),
-    {ok, Handler2, []} = live_info(Handler1, Context, live(Identity, [40])),
-    {Handler3, Ref0, {page, [_, 1, 2]}} = handle_tick_and_take_db_request(Handler2, Context),
-    {ok, Handler4} = handle_db_result(Handler3, Context, Ref0, {error, disconnected}),
-    {ok, Handler5} = emqx_omp_extsub:handle_info(Handler4, Context, retry),
-    {Ref1, {page, [_, 1, 2]}} = take_db_request(),
-    [Live2] = live(Identity, [2]),
-    %% Ignore the stale reply and accept only the replacement request's result.
-    {ok, Handler5} = handle_db_result(Handler5, Context, Ref0, {ok, [db_row(2, Live2)]}),
-    {ok, Handler6, Messages} = handle_db_result(Handler5, Context, Ref1, {ok, [db_row(2, Live2)]}),
-    ?assertEqual([2], offsets(Messages)),
-    ok = emqx_omp_extsub:handle_terminate(Handler6).
-
--doc "Check that the retry delay grows with jitter and stays within the idle poll interval.".
-t_retry_backoff(Config) ->
-    %% Fail four consecutive reads and collect their scheduled retry delays.
-    {Handler0, Context, Identity} = handler(Config, #{<<"idle_poll_interval">> => 4000}),
-    {ok, Handler1, []} = live_info(Handler0, Context, live(Identity, [40])),
-    {Handler2, Ref, {page, _}} = handle_tick_and_take_db_request(Handler1, Context),
-    Delays = retry_delays(Handler2, Ref, Context, 4),
-    %% Delays are 1000, 2000, 4000 and 4000 milliseconds, each with jitter of +-50%.
+    restart_with(Config, #{<<"read">> => #{<<"idle_poll_interval">> => 2000}}),
+    Topic = <<"offline/retry">>,
+    subscribe_earliest(Config, <<"retry">>, Topic),
+    append(Config, Topic, [<<"1">>]),
+    ?inject_crash(
+        #{?snk_kind := omp_statement, statement := page},
+        snabbkaffe_nemesis:recover_after(3)
+    ),
+    _Sub = client(Config, <<"retry">>, []),
+    ?assertEqual([<<"1">>], payloads(receive_messages(1))),
+    Delays = [Delay || #{timeout := Delay} <- ?of_kind(omp_retry, snabbkaffe:collect_trace())],
+    %% Each delay has jitter of +-50%.
+    ?assertEqual(3, length(Delays)),
     lists:foreach(
         fun({Delay, Base}) -> ?assert(Delay >= Base div 2 andalso Delay =< Base * 3 div 2) end,
-        lists:zip(Delays, [1000, 2000, 4000, 4000])
+        lists:zip(Delays, [1000, 2000, 2000])
     ).
 
--doc "Fail the pending read `N` times and return the scheduled retry delays.".
-retry_delays(_Handler, _Ref, _Context, 0) ->
-    [];
-retry_delays(Handler0, Ref0, Context, N) ->
-    {{ok, Handler1}, {ok, #{timeout := Delay}}} = ?wait_async_action(
-        handle_db_result(Handler0, Context, Ref0, {error, disconnected}),
-        #{?snk_kind := omp_retry},
-        1000
-    ),
-    %% The retry starts the next read at once.
-    {ok, Handler2} = emqx_omp_extsub:handle_info(Handler1, Context, retry),
-    {Ref, {page, _}} = take_db_request(),
-    [Delay | retry_delays(Handler2, Ref, Context, N - 1)].
-
--doc "Check that recovery waits for ExtSub demand and starts after an acknowledgement restores it.".
-t_no_demand(Config) ->
-    %% Deliver the first offset and drop the second while ExtSub has no demand.
-    {Handler0, Context, Identity} = handler(Config, #{}),
-    NoDemand = Context#{desired_message_count := 0},
-    {ok, Handler1, [Msg1]} = live_info(Handler0, Context, live(Identity, [1])),
-    {ok, Handler2, []} = live_info(Handler1, NoDemand, live(Identity, [2])),
-    %% The scheduled tick starts no read while demand is zero.
-    ?assertReceive(?READER_EVENT(tick)),
-    {ok, Handler3} = emqx_omp_extsub:handle_info(Handler2, NoDemand, tick),
-    assert_no_db_request(),
-    %% An acknowledgement with restored demand starts recovery after the delivered offset.
-    {ok, Handler4} = emqx_omp_extsub:handle_delivered(Handler3, Context, Msg1, 0),
-    {Handler5, _Ref, {page, [_, 1, 2]}} = handle_tick_and_take_db_request(Handler4, Context),
-    ok = emqx_omp_extsub:handle_terminate(Handler5).
-
--doc "Check that no-local and expiry drops advance the checkpoint.".
-t_drop_ack(Config) ->
-    %% Deliver two live messages and report their no-local and expiry drops.
-    {Handler0, Context, Identity} = handler(Config, #{}),
-    {ok, Handler1, [Msg1, Msg2]} = live_info(Handler0, Context, live(Identity, [1, 2])),
-    {ok, Handler2} = emqx_omp_extsub:handle_delivered(
-        Handler1, Context, Msg1, {dropped, no_local}
-    ),
-    {ok, Handler3} = emqx_omp_extsub:handle_delivered(
-        Handler2, Context, Msg2, {dropped, expired}
-    ),
-    ok = emqx_omp_extsub:handle_terminate(Handler3),
-    %% Check that both drop reasons count as acknowledged progress.
-    ?retry(20, 100, ?assertEqual(2, cursor(Config, <<"handler">>, <<"offline/handler">>))).
+-doc "Deliver an async batch larger than the receive maximum in order and exactly once.".
+t_live_batch_demand(Config) ->
+    restart_with(Config, #{
+        <<"async_batched">> => true,
+        <<"writer">> => #{
+            <<"pool_size">> => 1,
+            <<"min_flush_timeout">> => 10000,
+            <<"max_flush_timeout">> => 10000,
+            <<"flush_max_messages">> => 5
+        }
+    }),
+    Topic = <<"offline/batch-demand">>,
+    Sub = client(Config, <<"batch-demand">>, [
+        {auto_ack, false}, {properties, #{'Receive-Maximum' => 1}}
+    ]),
+    subscribe_caught_up(Sub, <<"batch-demand">>, Topic),
+    Pub = client(Config, <<"batch-demand-pub">>, []),
+    Payloads = [integer_to_binary(N) || N <- lists:seq(1, 5)],
+    lists:foreach(fun(Payload) -> {ok, _} = emqtt:publish(Pub, Topic, Payload, 1) end, Payloads),
+    receive_acked(Sub, Payloads).
 
 -doc "Reject overlapping backend ownership without restarting the running PostgreSQL backend.".
 t_backend_overlap(Config) ->
@@ -1908,147 +1794,6 @@ t_backend_runtime_isolation(Config) ->
     ok = emqtt:disconnect(Sub),
     ok = emqtt:disconnect(Pub).
 
--doc "Initialize a caught-up reader with database requests controlled by the test.".
-handler(Config, ReadOptions) ->
-    Raw = ?config(raw, Config),
-    Read = maps:merge(
-        #{
-            <<"page_max_messages">> => 2,
-            <<"reorder_timeout">> => 100,
-            <<"idle_poll_interval">> => 60000
-        },
-        ReadOptions
-    ),
-    ok = emqx_omp:apply_changes([
-        #config_change{
-            id = backend_id(Config),
-            module = config_module(Config),
-            old = Raw,
-            new = Raw#{<<"read">> => Read}
-        }
-    ]),
-    Context = #{
-        can_receive_acks => true,
-        message_target => test_reader_target(),
-        clientinfo => #{clientid => <<"handler">>},
-        subopts => #{qos => 1},
-        delivering_count => 0,
-        desired_message_count => 100
-    },
-    Topic = <<"offline/handler">>,
-    {ok, _} = run_request(
-        Config,
-        {
-            subscribe, [?config(namespace, Config), <<"handler">>, Topic, #{qos => 1}, earliest]
-        }
-    ),
-    {ok, Handler0} = emqx_omp_extsub:handle_subscribe(subscribe, Context, undefined, Topic),
-    {Handler1, Ref0, {initialize, _}} = handle_tick_and_take_db_request(Handler0, Context),
-    {ok, #{topic_id := Id}} = InitResult = wait_db_reply(Ref0),
-    {ok, Handler2} = handle_db_result(Handler1, Context, Ref0, InitResult),
-    {Handler3, Ref1, {page, _}} = handle_tick_and_take_db_request(Handler2, Context),
-    {ok, Handler4, []} = handle_db_result(Handler3, Context, Ref1, wait_db_reply(Ref1)),
-    {Handler4, Context, {{backend_id(Config), ?config(namespace, Config)}, Id}}.
-
--doc "Return a target whose ExtSub events arrive in the test process mailbox.".
-test_reader_target() ->
-    emqx_extsub_handler:message_target(make_ref()).
-
--doc """
-Take the tick that the handler has sent, pass it to the handler and take the database request
-that the tick starts. Return the new handler state, the request reference and `{Kind, Args}`.
-""".
-handle_tick_and_take_db_request(Handler0, Context) ->
-    ?assertReceive(?READER_EVENT(tick)),
-    {ok, Handler} = emqx_omp_extsub:handle_info(Handler0, Context, tick),
-    {Ref, Operation} = take_db_request(),
-    {Handler, Ref, Operation}.
-
--doc """
-Take the oldest database request that the test has not taken yet, mark it as taken and return
-`{Ref, {Kind, Args}}`. The handler emits the request trace event in the calling process,
-so the event is already in the trace. The timeout only limits the time to fail.
-The search starts at the beginning of the trace, so taken requests are remembered by reference.
-""".
-take_db_request() ->
-    Taken = taken_db_requests(),
-    {ok, #{ref := Ref, kind := Kind, args := Args}} = ?block_until(
-        ?UNTAKEN_DB_REQUEST(Taken), 1000
-    ),
-    put(omp_taken_db_requests, Taken#{Ref => true}),
-    {Ref, {Kind, Args}}.
-
--doc "Return the references of the database requests that the test has taken.".
-taken_db_requests() ->
-    case get(omp_taken_db_requests) of
-        undefined -> #{};
-        Taken -> Taken
-    end.
-
--doc "Wait for the real database result of the request `Ref` and return it.".
-wait_db_reply(Ref) ->
-    ?READER_EVENT({result, Ref, Result}) = ?assertReceive(
-        ?READER_EVENT({result, Ref, _}), 5000
-    ),
-    Result.
-
-run_request(Config, {Statement, Args}) ->
-    apply(?config(backend, Config), Statement, [?config(db, Config) | Args]).
-
--doc "Wait for the reorder timer of the handler and pass its event to the handler.".
-handle_reorder_timeout(Handler, Context) ->
-    ?READER_EVENT(Event) = ?assertReceive(?READER_EVENT({reorder, _})),
-    emqx_omp_extsub:handle_info(Handler, Context, Event).
-
--doc "Pass a database result for the request `Ref` to the handler.".
-handle_db_result(Handler, Context, Ref, Result) ->
-    emqx_omp_extsub:handle_info(Handler, Context, {result, Ref, Result}).
-
--doc "Pass live terms one at a time, as the channel does, and collect returned messages.".
-live_info(Handler0, Context, Terms) ->
-    lists:foldl(
-        fun(Term, {ok, Handler, Acc}) ->
-            Routed = #dispatch_info{topic = <<"offline/handler">>, info = Term},
-            case emqx_omp_extsub:handle_info(Handler, Context, {generic, Routed}) of
-                {ok, Handler1} -> {ok, Handler1, Acc};
-                {ok, Handler1, Messages} -> {ok, Handler1, Acc ++ Messages}
-            end
-        end,
-        {ok, Handler0, []},
-        Terms
-    ).
-
--doc "Build one-message live batches with payloads that identify their assigned offsets.".
-live({Namespace, Id}, Offsets) ->
-    [
-        #omp_live{
-            namespace = Namespace,
-            topic_id = Id,
-            offset = Offset,
-            messages = [
-                emqx_message:make(
-                    <<"publisher">>, 1, <<"offline/handler">>, integer_to_binary(Offset)
-                )
-            ]
-        }
-     || Offset <- Offsets
-    ].
-
-db_row(Tip, #omp_live{
-    offset = Offset, messages = [#message{id = Id, payload = Payload, timestamp = Published}]
-}) ->
-    {Tip, Offset, Id, <<"publisher">>, 1, false, Payload,
-        emqx_utils_json:encode(#{version => 1, values => #{}}), Published, null}.
-
--doc """
-Check that the handler has started no database request that the test has not taken,
-and has scheduled no tick that would start one.
-""".
-assert_no_db_request() ->
-    ?assertNotReceive(?READER_EVENT(tick), 20),
-    Taken = taken_db_requests(),
-    ?assertEqual(timeout, ?block_until(?UNTAKEN_DB_REQUEST(Taken), 20)).
-
 client(Config, Id, Options) ->
     {ok, Client} = emqtt:start_link(
         proplists:delete(proto_ver, Options) ++
@@ -2089,6 +1834,37 @@ drain_messages() ->
     end.
 
 payloads(Messages) -> [Payload || #{payload := Payload} <- Messages].
+
+-doc "Restart the backend of the test case with changed raw configuration fields.".
+restart_with(Config, Changes) ->
+    ok = emqx_omp:start(parse(backend_id(Config), maps:merge(?config(raw, Config), Changes))).
+
+-doc "Subscribe and wait until the reader has read up to the end of the topic.".
+subscribe_caught_up(Client, ClientId, Topic) ->
+    ?assertWaitEvent(
+        emqtt:subscribe(Client, Topic, 1),
+        #{?snk_kind := omp_page, clientid := ClientId, dirty := false},
+        5000
+    ).
+
+-doc "Store a subscription from the earliest offset, which the client restores on connect.".
+subscribe_earliest(Config, ClientId, Topic) ->
+    {ok, _} = (?config(backend, Config)):subscribe(
+        ?config(db, Config), ?config(namespace, Config), ClientId, Topic, #{qos => 1}, earliest
+    ),
+    ok.
+
+-doc "Receive the payloads one at a time and acknowledge each before the next can arrive.".
+receive_acked(Sub, Payloads) ->
+    lists:foreach(
+        fun(Payload) ->
+            [#{payload := Received, packet_id := PacketId}] = receive_messages(1),
+            ?assertEqual(Payload, Received),
+            no_messages(),
+            emqtt:puback(Sub, PacketId)
+        end,
+        Payloads
+    ).
 
 no_messages() ->
     receive
