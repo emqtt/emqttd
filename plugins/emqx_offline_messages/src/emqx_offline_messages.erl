@@ -70,10 +70,67 @@ child_spec() ->
         shutdown => ?TIMEOUT
     }.
 
+-doc "Return the plugin configuration of the running plugin version.".
+-spec current_config() -> map().
+current_config() ->
+    emqx_plugins:get_config(name_vsn(), #{}).
+
+-doc "Reject intersecting topic filters before changing any storage runtime.".
+-spec validate_backends(map()) -> ok | {error, term()}.
+validate_backends(Config) ->
+    Enabled = [
+        {Id, maps:get(<<"topics">>, Raw, [])}
+     || Id <- [<<"postgresql">>, <<"mysql">>, <<"redis">>],
+        #{Id := #{<<"enable">> := true} = Raw} <- [Config]
+    ],
+    Overlaps = [
+        {Left, Right, A, B}
+     || {Left, FiltersA} <- Enabled,
+        {Right, FiltersB} <- Enabled,
+        Left < Right,
+        A <- FiltersA,
+        B <- FiltersB,
+        emqx_topic:intersection(A, B) =/= false
+    ],
+    case Overlaps of
+        [] -> ok;
+        _ -> {error, {overlapping_backend_topics, Overlaps}}
+    end.
+
+-doc "Check the backends in parallel. Each check fails after `HEALTH_CHECK_TIMEOUT`.".
+-spec health_check(map()) -> ok | {error, binary()}.
+health_check(Config) ->
+    Checks = [
+        {<<"mysql">>, fun(Conf) -> emqx_omp:on_health_check(mysql, Conf) end},
+        {<<"redis">>, fun emqx_offline_messages_redis:on_health_check/1},
+        {<<"postgresql">>, fun(Conf) -> emqx_omp:on_health_check(postgresql, Conf) end}
+    ],
+    Statuses = emqx_utils:pmap(
+        fun({Id, Check}) ->
+            Conf = maps:get(Id, Config, #{<<"enable">> => false}),
+            try
+                emqx_utils:nolink_apply(fun() -> Check(Conf) end, ?HEALTH_CHECK_TIMEOUT)
+            catch
+                exit:timeout -> {error, <<Id/binary, " health check timed out">>}
+            end
+        end,
+        Checks,
+        infinity
+    ),
+    Errors = lists:append([status_to_error_list(Status) || Status <- Statuses]),
+    case Errors of
+        [] ->
+            ok;
+        Errors ->
+            {error, iolist_to_binary(lists:join(",", Errors))}
+    end.
+
 %%--------------------------------------------------------------------
 %% EMQX Plugin callbacks
 %%--------------------------------------------------------------------
 
+-doc "Apply a changed plugin configuration. Return `ok` when the plugin is not running.".
+-spec on_config_changed(map(), map()) -> ok | {error, term()}.
 on_config_changed(OldConf, NewConf) ->
     try
         gen_server:call(
@@ -84,6 +141,8 @@ on_config_changed(OldConf, NewConf) ->
             ok
     end.
 
+-doc "Check the health of all enabled backends.".
+-spec on_health_check() -> ok | {error, term()}.
 on_health_check() ->
     try
         gen_server:call(?SERVER, #on_health_check{}, ?TIMEOUT)
@@ -96,7 +155,6 @@ on_health_check() ->
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
--spec init(map()) -> {ok, map()}.
 init([]) ->
     erlang:process_flag(trap_exit, true),
     ok = init_metrics(),
@@ -130,7 +188,7 @@ terminate(_Reason, _State) ->
     ok.
 
 %%--------------------------------------------------------------------
-%% Internal functions
+%% Private
 %%--------------------------------------------------------------------
 
 -spec handle_on_config_changed(map(), map()) -> ok | {error, term()}.
@@ -138,28 +196,6 @@ handle_on_config_changed(OldConf, NewConf) ->
     case validate_backends(NewConf) of
         ok -> apply_config_changed(OldConf, NewConf);
         {error, _} = Error -> Error
-    end.
-
--doc "Reject intersecting topic filters before changing any storage runtime.".
--spec validate_backends(map()) -> ok | {error, term()}.
-validate_backends(Config) ->
-    Enabled = [
-        {Id, maps:get(<<"topics">>, Raw, [])}
-     || Id <- [<<"postgresql">>, <<"mysql">>, <<"redis">>],
-        #{<<"enable">> := true} = Raw <- [maps:get(Id, Config, #{})]
-    ],
-    Overlaps = [
-        {Left, Right, A, B}
-     || {Left, FiltersA} <- Enabled,
-        {Right, FiltersB} <- Enabled,
-        Left < Right,
-        A <- FiltersA,
-        B <- FiltersB,
-        emqx_topic:intersection(A, B) =/= false
-    ],
-    case Overlaps of
-        [] -> ok;
-        _ -> {error, {overlapping_backend_topics, Overlaps}}
     end.
 
 apply_config_changed(OldConf, NewConf) ->
@@ -185,39 +221,8 @@ apply_config_changed(OldConf, NewConf) ->
 handle_on_health_check() ->
     health_check(current_config()).
 
--doc "Check the backends in parallel. Each check fails after `HEALTH_CHECK_TIMEOUT`.".
--spec health_check(map()) -> ok | {error, binary()}.
-health_check(Config) ->
-    Checks = [
-        {<<"mysql">>, fun(Conf) -> emqx_omp:on_health_check(mysql, Conf) end},
-        {<<"redis">>, fun emqx_offline_messages_redis:on_health_check/1},
-        {<<"postgresql">>, fun(Conf) -> emqx_omp:on_health_check(postgresql, Conf) end}
-    ],
-    Statuses = emqx_utils:pmap(
-        fun({Id, Check}) ->
-            Conf = maps:get(Id, Config, #{<<"enable">> => false}),
-            try
-                emqx_utils:nolink_apply(fun() -> Check(Conf) end, ?HEALTH_CHECK_TIMEOUT)
-            catch
-                exit:timeout -> {error, <<Id/binary, " health check timed out">>}
-            end
-        end,
-        Checks,
-        infinity
-    ),
-    Errors = lists:append([status_to_error_list(Status) || Status <- Statuses]),
-    case Errors of
-        [] ->
-            ok;
-        Errors ->
-            {error, iolist_to_binary(lists:join(",", Errors))}
-    end.
-
 status_to_error_list(ok) -> [];
 status_to_error_list({error, Error}) -> [Error].
-
-current_config() ->
-    emqx_plugins:get_config(name_vsn(), #{}).
 
 name_vsn() ->
     {ok, Vsn} = application:get_key(?PLUGIN_NAME, vsn),

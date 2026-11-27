@@ -27,8 +27,12 @@ start(_StartType, _StartArgs) ->
 stop(_State) ->
     ok.
 
+-doc "Apply a changed plugin configuration.".
+-spec on_config_changed(map(), map()) -> ok | {error, term()}.
 on_config_changed(OldConf, NewConf) ->
     emqx_offline_messages:on_config_changed(OldConf, NewConf).
 
+-doc "Check the health of all enabled backends.".
+-spec on_health_check(map()) -> ok | {error, term()}.
 on_health_check(_Options) ->
     emqx_offline_messages:on_health_check().

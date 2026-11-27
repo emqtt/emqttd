@@ -223,6 +223,7 @@ t_redis_replacement_guard(_Config) ->
     end,
     ?assertMatch({ok, _, _}, emqx_broker:publish2(Msg)).
 
+-doc "Deliver a stored message after a reconnect once, and keep delivering new messages to the restored subscription.".
 t_subscription_persistence(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -252,6 +253,7 @@ t_subscription_persistence(_Config) ->
     ok = emqtt:stop(ClientPub),
     ok = emqtt:stop(ClientSub2).
 
+-doc "Deliver a stored message only once to a subscription restored on connect.".
 t_restored_subscription_replay_is_not_duplicated(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -272,6 +274,7 @@ t_restored_subscription_replay_is_not_duplicated(_Config) ->
     ok = emqtt:stop(ClientPub),
     ok = emqtt:stop(ClientSub1).
 
+-doc "Replay 200 stored messages to a new subscriber exactly once and in publish order.".
 t_message_order(_Config) ->
     Topic = unique_topic(),
     ClientPub = emqtt_connect(),
@@ -328,6 +331,7 @@ t_mysql_table_cleanup(_Config) ->
         [#{<<"COUNT(*)">> => 0}], mysql_query(<<"SELECT COUNT(*) FROM mqtt_omp_subscription">>)
     ).
 
+-doc "Remove the Redis message and subscription keys after delivery and unsubscribe.".
 t_redis_table_cleanup(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),

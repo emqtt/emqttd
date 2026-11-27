@@ -49,6 +49,7 @@
 %% API
 %%--------------------------------------------------------------------
 
+-doc "Check the Redis resource of an enabled configuration.".
 -spec on_health_check(map()) -> ok | {error, binary()}.
 on_health_check(#{<<"enable">> := false}) ->
     ok;
@@ -59,11 +60,13 @@ on_health_check(#{<<"enable">> := true}) ->
 %% start/stop
 %%--------------------------------------------------------------------
 
+-doc "Remove the hooks and stop the Redis resource.".
 -spec stop() -> ok.
 stop() ->
     unhook(),
     ok = stop_resource().
 
+-doc "Start the Redis resource and install the hooks.".
 -spec start(config()) -> ok.
 start(#{redis_config := RedisConfig, resource_opts := ResourceOpts, context := Context}) ->
     ?SLOG(info, #{msg => offline_messages_redis_start, context => Context}),
@@ -97,6 +100,8 @@ parse(ConfigRaw) ->
 %% Callbacks
 %%--------------------------------------------------------------------
 
+-doc "Restore the subscriptions that Redis stores for the connected client.".
+-spec on_client_connected(emqx_types:clientinfo(), emqx_types:conninfo(), context()) -> ok.
 on_client_connected(
     #{clientid := ClientId} = _ClientInfo,
     _ConnInfo,
@@ -119,6 +124,10 @@ on_client_connected(
         end,
     ok.
 
+-doc "Store the subscription and deliver the stored messages of a new or restored subscription.".
+-spec on_session_subscribed(
+    emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts(), context()
+) -> ok.
 on_session_subscribed(
     #{clientid := ClientId} = _ClientInfo,
     Topic,
@@ -131,14 +140,100 @@ on_session_subscribed(
         topic => Topic,
         subopts => SubOpts
     }),
-    ShouldReplay = should_replay_messages(Topic, SubOpts),
+    NeedReplay = need_replay_messages(Topic, SubOpts),
     ok = insert_subscription(ClientId, Topic, SubOpts, Context),
-    case ShouldReplay of
+    case NeedReplay of
         true -> fetch_and_deliver_messages(Topic, Context);
         false -> ok
     end.
 
-should_replay_messages(Topic, SubOpts) ->
+-doc "Delete the stored subscription of the client.".
+-spec on_session_unsubscribed(
+    emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts(), context()
+) -> ok.
+on_session_unsubscribed(#{clientid := ClientId}, Topic, Opts, Context) ->
+    ?SLOG(info, #{
+        msg => offline_messages_redis_session_unsubscribed,
+        clientid => ClientId,
+        topic => Topic,
+        opts => Opts
+    }),
+    ok = delete_subscription(ClientId, Topic, Context).
+
+-doc "Store publishes to managed topics in Redis.".
+-spec on_message_publish(emqx_types:message(), context()) -> {ok, emqx_types:message()}.
+on_message_publish(Message = #message{topic = <<"$SYS/", _/binary>>}, _Context) ->
+    {ok, Message};
+on_message_publish(Message, #{message_ttl := TTL, topic_filters := TopicFilters} = Context) ->
+    _ =
+        case emqx_offline_messages_utils:need_persist_message(Message, TopicFilters) of
+            false ->
+                ?SLOG(debug, #{
+                    msg => offline_messages_redis_message_publish_qos0,
+                    message => Message
+                });
+            true ->
+                Topic = emqx_message:topic(Message),
+                MsgId = emqx_message:id(Message),
+                Now =
+                    erlang:system_time(native) /
+                        erlang:convert_time_unit(1, millisecond, native),
+                Deadline = Now - erlang:convert_time_unit(TTL, second, millisecond),
+                MsgIDb62 = to_b62(MsgId),
+                Cmds = [
+                    [<<"HMSET">>, msg_table(Context, MsgIDb62)] ++ message_to_hash(Message),
+                    [<<"ZADD">>, msg_table(Context, Topic), float_to_binary(Now), MsgIDb62],
+                    [<<"EXPIRE">>, msg_table(Context, MsgIDb62), TTL],
+                    [
+                        <<"ZREMRANGEBYSCORE">>,
+                        msg_table(Context, Topic),
+                        <<"-inf">>,
+                        float_to_binary(Deadline)
+                    ]
+                ],
+                case sync_cmds(Cmds) of
+                    {ok, _} ->
+                        ok;
+                    {error, Reason} ->
+                        ?SLOG(error, #{
+                            msg => "offline_messages_redis_message_publish_error",
+                            reason => Reason
+                        })
+                end
+        end,
+    {ok, Message}.
+
+-doc "Delete an acknowledged message from Redis.".
+-spec on_message_acked(emqx_types:clientinfo(), emqx_types:message(), context()) -> ok.
+on_message_acked(
+    _ClientInfo,
+    #message{id = MsgId} = Message,
+    Context
+) ->
+    Topic = emqx_message:topic(Message),
+    MsgId = emqx_message:id(Message),
+    MsgIDb62 = to_b62(MsgId),
+    Cmds = [
+        [<<"DEL">>, msg_table(Context, MsgIDb62)],
+        [<<"ZREM">>, msg_table(Context, Topic), MsgIDb62]
+    ],
+    case sync_cmds(Cmds) of
+        {ok, _} ->
+            emqx_metrics_worker:inc(?METRICS_WORKER, message_acked, success);
+        {error, Reason} ->
+            emqx_metrics_worker:inc(?METRICS_WORKER, message_acked, fail),
+            ?SLOG(error, #{
+                msg => "offline_messages_redis_message_puback_error",
+                reason => Reason
+            })
+    end,
+    ok.
+
+%%--------------------------------------------------------------------
+%% Private
+%%--------------------------------------------------------------------
+
+need_replay_messages(Topic, SubOpts) ->
     emqx_offline_messages_utils:consume_restored_subscription(Topic) orelse
         maps:get(is_new, SubOpts, true).
 
@@ -252,15 +347,6 @@ append_results([{error, Reason} | Results], Acc) ->
     }),
     append_results(Results, Acc).
 
-on_session_unsubscribed(#{clientid := ClientId}, Topic, Opts, Context) ->
-    ?SLOG(info, #{
-        msg => offline_messages_redis_session_unsubscribed,
-        clientid => ClientId,
-        topic => Topic,
-        opts => Opts
-    }),
-    ok = delete_subscription(ClientId, Topic, Context).
-
 delete_subscription(ClientId, Topic, Context) ->
     Cmd = [<<"HDEL">>, sub_table(Context, ClientId), Topic],
     case sync_cmd(Cmd) of
@@ -274,75 +360,6 @@ delete_subscription(ClientId, Topic, Context) ->
             }),
             ok
     end.
-
-on_message_publish(Message = #message{topic = <<"$SYS/", _/binary>>}, _Context) ->
-    {ok, Message};
-on_message_publish(Message, #{message_ttl := TTL, topic_filters := TopicFilters} = Context) ->
-    _ =
-        case emqx_offline_messages_utils:need_persist_message(Message, TopicFilters) of
-            false ->
-                ?SLOG(debug, #{
-                    msg => offline_messages_redis_message_publish_qos0,
-                    message => Message
-                });
-            true ->
-                Topic = emqx_message:topic(Message),
-                MsgId = emqx_message:id(Message),
-                Now =
-                    erlang:system_time(native) /
-                        erlang:convert_time_unit(1, millisecond, native),
-                Deadline = Now - erlang:convert_time_unit(TTL, second, millisecond),
-                MsgIDb62 = to_b62(MsgId),
-                Cmds = [
-                    [<<"HMSET">>, msg_table(Context, MsgIDb62)] ++ message_to_hash(Message),
-                    [<<"ZADD">>, msg_table(Context, Topic), float_to_binary(Now), MsgIDb62],
-                    [<<"EXPIRE">>, msg_table(Context, MsgIDb62), TTL],
-                    [
-                        <<"ZREMRANGEBYSCORE">>,
-                        msg_table(Context, Topic),
-                        <<"-inf">>,
-                        float_to_binary(Deadline)
-                    ]
-                ],
-                case sync_cmds(Cmds) of
-                    {ok, _} ->
-                        ok;
-                    {error, Reason} ->
-                        ?SLOG(error, #{
-                            msg => "offline_messages_redis_message_publish_error",
-                            reason => Reason
-                        })
-                end
-        end,
-    {ok, Message}.
-
-on_message_acked(
-    _ClientInfo,
-    #message{id = MsgId} = Message,
-    Context
-) ->
-    Topic = emqx_message:topic(Message),
-    MsgId = emqx_message:id(Message),
-    MsgIDb62 = to_b62(MsgId),
-    Cmds = [
-        [<<"DEL">>, msg_table(Context, MsgIDb62)],
-        [<<"ZREM">>, msg_table(Context, Topic), MsgIDb62]
-    ],
-    case sync_cmds(Cmds) of
-        {ok, _} ->
-            emqx_metrics_worker:inc(?METRICS_WORKER, message_acked, success);
-        {error, Reason} ->
-            emqx_metrics_worker:inc(?METRICS_WORKER, message_acked, fail),
-            ?SLOG(error, #{
-                msg => "offline_messages_redis_message_puback_error",
-                reason => Reason
-            })
-    end,
-    ok.
-
-%%--------------------------------------------------------------------
-%% Internal functions
-%%--------------------------------------------------------------------
 
 %% Message helpers
 

@@ -21,6 +21,12 @@
 
 -define(RESTORED_SUBSCRIPTIONS, {?MODULE, restored_subscriptions}).
 
+%%------------------------------------------------------------------------------
+%% API
+%%------------------------------------------------------------------------------
+
+-doc "Drop empty TLS file settings and disable TLS when it is not configured.".
+-spec fix_ssl_config(map()) -> map().
 fix_ssl_config(#{<<"ssl">> := SslConfig0} = RawConfig) ->
     SslConfig = maps:filter(
         fun
@@ -35,6 +41,8 @@ fix_ssl_config(#{<<"ssl">> := SslConfig0} = RawConfig) ->
 fix_ssl_config(RawConfig) ->
     RawConfig#{<<"ssl">> => #{<<"enable">> => false}}.
 
+-doc "Build the resource options of the Redis connector from the raw configuration.".
+-spec make_resource_opts(map()) -> map().
 make_resource_opts(RawConfig) ->
     #{
         start_after_created => true,
@@ -53,6 +61,8 @@ make_resource_opts(RawConfig) ->
         owner_id => <<"omp">>
     }.
 
+-doc "Check a raw configuration against a schema module. Fail on an invalid configuration.".
+-spec check_config(module(), map()) -> map().
 check_config(Schema, ConfigRaw) ->
     case
         emqx_hocon:check(
@@ -67,6 +77,8 @@ check_config(Schema, ConfigRaw) ->
             error({invalid_config, Reason})
     end.
 
+-doc "Send stored messages to the calling channel for delivery on `Topic`.".
+-spec deliver_messages(emqx_types:topic(), [emqx_types:message()]) -> ok.
 deliver_messages(Topic, Messages) ->
     lists:foreach(
         fun(Message) ->
@@ -75,12 +87,16 @@ deliver_messages(Topic, Messages) ->
         Messages
     ).
 
+-doc "Ask the calling channel to subscribe to the restored topics.".
+-spec induce_subscriptions([{emqx_types:topic(), emqx_types:subopts()}]) -> ok.
 induce_subscriptions([]) ->
     ok;
 induce_subscriptions(Subscriptions) ->
     erlang:send(self(), {subscribe, Subscriptions}),
     ok.
 
+-doc "Remember restored topics so that their subscribe hook replays stored messages.".
+-spec mark_restored_subscriptions([{emqx_types:topic(), emqx_types:subopts()}]) -> ok.
 mark_restored_subscriptions(Subscriptions) ->
     Topics = maps:from_list([{Topic, true} || {Topic, _SubOpts} <- Subscriptions]),
     case map_size(Topics) of
@@ -92,6 +108,8 @@ mark_restored_subscriptions(Subscriptions) ->
             ok
     end.
 
+-doc "Forget a restored topic and tell whether it was restored.".
+-spec consume_restored_subscription(emqx_types:topic()) -> boolean().
 consume_restored_subscription(Topic) ->
     Restored = to_map(erlang:get(?RESTORED_SUBSCRIPTIONS)),
     case maps:take(Topic, Restored) of
@@ -102,22 +120,14 @@ consume_restored_subscription(Topic) ->
             false
     end.
 
-to_map(Map) when is_map(Map) ->
-    Map;
-to_map(_Other) ->
-    #{}.
-
-store_restored_subscriptions(Restored) when map_size(Restored) =:= 0 ->
-    erlang:erase(?RESTORED_SUBSCRIPTIONS),
-    ok;
-store_restored_subscriptions(Restored) ->
-    erlang:put(?RESTORED_SUBSCRIPTIONS, Restored),
-    ok.
-
+-doc "Return the configured topic filters as word lists.".
+-spec topic_filters(map()) -> [emqx_types:words()].
 topic_filters(ConfigRaw) ->
     TopicFiltersRaw = maps:get(<<"topics">>, ConfigRaw, []),
     [emqx_topic:words(TopicFilterRaw) || TopicFilterRaw <- TopicFiltersRaw].
 
+-doc "Tell whether a QoS 1/2 message matches one of the topic filters.".
+-spec need_persist_message(emqx_types:message(), [emqx_types:words()]) -> boolean().
 need_persist_message(Message, TopicFilters) ->
     ?SLOG(debug, #{
         msg => offline_messages_utils_need_persist_message,
@@ -125,15 +135,10 @@ need_persist_message(Message, TopicFilters) ->
         topic_filters => TopicFilters,
         topic => emqx_message:topic(Message)
     }),
-    is_message_qos_nonzero(Message) andalso does_message_topic_match(Message, TopicFilters).
+    is_message_qos_nonzero(Message) andalso is_message_topic_matched(Message, TopicFilters).
 
-is_message_qos_nonzero(Message) ->
-    emqx_message:qos(Message) =/= 0.
-
-does_message_topic_match(Message, TopicFilters) ->
-    Topic = emqx_message:topic(Message),
-    lists:any(fun(Filter) -> emqx_topic:match(Topic, Filter) end, TopicFilters).
-
+-doc "Return `ok` when the resource is connected, or an error text for the health check.".
+-spec resource_health_status(binary(), binary()) -> ok | {error, binary()}.
 resource_health_status(Name, ResourceId) ->
     case emqx_resource:health_check(ResourceId) of
         {ok, connected} ->
@@ -149,6 +154,29 @@ resource_health_status(Name, ResourceId) ->
                     io_lib:format("Resource ~s health check failed: ~p", [Name, Reason])
                 )}
     end.
+
+%%------------------------------------------------------------------------------
+%% Private
+%%------------------------------------------------------------------------------
+
+to_map(Map) when is_map(Map) ->
+    Map;
+to_map(_Other) ->
+    #{}.
+
+store_restored_subscriptions(Restored) when map_size(Restored) =:= 0 ->
+    erlang:erase(?RESTORED_SUBSCRIPTIONS),
+    ok;
+store_restored_subscriptions(Restored) ->
+    erlang:put(?RESTORED_SUBSCRIPTIONS, Restored),
+    ok.
+
+is_message_qos_nonzero(Message) ->
+    emqx_message:qos(Message) =/= 0.
+
+is_message_topic_matched(Message, TopicFilters) ->
+    Topic = emqx_message:topic(Message),
+    lists:any(fun(Filter) -> emqx_topic:match(Topic, Filter) end, TopicFilters).
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").

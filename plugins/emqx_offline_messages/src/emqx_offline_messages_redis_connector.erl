@@ -33,6 +33,7 @@ on_stop(InstId, State) ->
 on_query(InstId, Query, State) ->
     emqx_redis:on_query(InstId, Query, State).
 
+-doc "Run the commands of a query batch as one Redis pipeline.".
 on_batch_query(InstId, Batch, State) ->
     Cmds = lists:flatmap(
         fun(Query) ->
