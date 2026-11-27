@@ -41,8 +41,11 @@ CREATE TABLE IF NOT EXISTS mqtt_omp_message (
 );
 
 -- One row per client and topic with the last acknowledged offset.
+-- A subscription created again after an unsubscribe gets a new subscription_id, so a late
+-- checkpoint of the old subscription changes nothing.
 -- Checkpoints change only unindexed columns, so the free page space lets them run as HOT updates.
 CREATE TABLE IF NOT EXISTS mqtt_omp_subscription (
+    subscription_id bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
     namespace text NOT NULL,
     client_id text NOT NULL,
     topic_id bigint NOT NULL REFERENCES mqtt_omp_topic,

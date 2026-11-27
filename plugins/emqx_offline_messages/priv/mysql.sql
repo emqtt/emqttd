@@ -41,14 +41,17 @@ CREATE TABLE IF NOT EXISTS mqtt_omp_message (
 ) ENGINE=InnoDB;
 
 -- One row per client and topic with the last acknowledged offset.
--- An explicit UNSUBSCRIBE deletes the row.
+-- An explicit UNSUBSCRIBE deletes the row. A subscription created again gets a new
+-- subscription_id, so a late checkpoint of the old subscription changes nothing.
 CREATE TABLE IF NOT EXISTS mqtt_omp_subscription (
+    subscription_id BIGINT NOT NULL AUTO_INCREMENT,
     namespace VARBINARY(256) NOT NULL,
     client_id VARBINARY(2048) NOT NULL,
     topic_id BIGINT NOT NULL,
     subopts BLOB NOT NULL,
     ack_offset BIGINT NOT NULL,
     PRIMARY KEY (namespace, client_id, topic_id),
+    UNIQUE KEY subscription_id (subscription_id),
     KEY subscription_topic (topic_id)
 ) ENGINE=InnoDB;
 

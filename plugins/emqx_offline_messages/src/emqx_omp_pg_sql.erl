@@ -55,6 +55,8 @@ SELECT topic_id, first_offset FROM t
 -type namespace() :: emqx_omp_backend:namespace().
 -type topic_id() :: emqx_omp_backend:topic_id().
 -type topic_ref() :: emqx_omp_backend:topic_ref().
+-type subscription_id() :: emqx_omp_backend:subscription_id().
+-type subscription() :: emqx_omp_backend:subscription().
 -type offset() :: emqx_omp_backend:offset().
 -type start_position() :: emqx_omp_backend:start_position().
 -type timestamp_ms() :: integer().
@@ -144,7 +146,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
     emqx_types:topic(),
     emqx_types:subopts(),
     start_position()
-) -> {ok, #{topic_id := topic_id(), cursor := offset()}}.
+) -> {ok, subscription()}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     {Id, Next} = ensure_topic(Conn, Namespace, Topic),
     Ack =
@@ -152,29 +154,31 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
             earliest -> 0;
             latest -> Next - 1
         end,
-    {ok, [{Cursor}]} = query(Conn, """
+    {ok, [{SubscriptionId, Cursor}]} = query(Conn, """
     INSERT INTO mqtt_omp_subscription(namespace, client_id, topic_id, subopts, ack_offset)
     VALUES ($1, $2, $3, $4::jsonb, $5)
     ON CONFLICT (namespace, client_id, topic_id) DO UPDATE
     SET subopts = EXCLUDED.subopts
-    RETURNING ack_offset
+    RETURNING subscription_id, ack_offset
     """, [Namespace, ClientId, Id, emqx_utils_json:encode(SubOpts), Ack]),
-    {ok, #{topic_id => Id, cursor => Cursor}}.
+    {ok, #{subscription_id => SubscriptionId, topic_id => Id, cursor => Cursor}}.
 
 -doc "Read the stored replay cursor without changing the subscription.".
 -spec subscription_cursor(
     epgsql:connection(), namespace(), emqx_types:clientid(), emqx_types:topic()
 ) ->
-    {ok, #{topic_id := topic_id(), cursor := offset()} | not_found}.
+    {ok, subscription() | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     Result = query(Conn, """
-    SELECT t.topic_id, s.ack_offset FROM mqtt_omp_subscription s
+    SELECT s.subscription_id, t.topic_id, s.ack_offset FROM mqtt_omp_subscription s
     JOIN mqtt_omp_topic t USING (topic_id)
     WHERE s.namespace = $1 AND s.client_id = $2 AND t.namespace = $1 AND t.topic = $3
     """, [Namespace, ClientId, Topic]),
     case Result of
-        {ok, [{Id, Cursor}]} -> {ok, #{topic_id => Id, cursor => Cursor}};
-        {ok, []} -> {ok, not_found}
+        {ok, [{SubscriptionId, Id, Cursor}]} ->
+            {ok, #{subscription_id => SubscriptionId, topic_id => Id, cursor => Cursor}};
+        {ok, []} ->
+            {ok, not_found}
     end.
 
 -doc "Return the client's subscriptions with their topics and options.".
@@ -196,14 +200,14 @@ unsubscribe(Conn, Namespace, ClientId, Topic) ->
       AND t.namespace = $1 AND t.topic = $3
     """, [Namespace, ClientId, Topic]).
 
--doc "Save acknowledged progress. Progress never moves backwards.".
--spec checkpoint(epgsql:connection(), emqx_types:clientid(), topic_ref(), offset()) ->
+-doc "Save acknowledged progress of a subscription. Progress never moves backwards.".
+-spec checkpoint(epgsql:connection(), topic_ref(), subscription_id(), offset()) ->
     {ok, non_neg_integer()}.
-checkpoint(Conn, ClientId, {Namespace, _Topic, TopicId}, Offset) ->
+checkpoint(Conn, _TopicRef, SubscriptionId, Offset) ->
     query(Conn, """
-    UPDATE mqtt_omp_subscription SET ack_offset = GREATEST(ack_offset, $4)
-    WHERE namespace = $1 AND client_id = $2 AND topic_id = $3
-    """, [Namespace, ClientId, TopicId, Offset]).
+    UPDATE mqtt_omp_subscription SET ack_offset = GREATEST(ack_offset, $2)
+    WHERE subscription_id = $1
+    """, [SubscriptionId, Offset]).
 
 -doc """
 Return up to `Count` rows after `Cursor` with the topic tip in every row.

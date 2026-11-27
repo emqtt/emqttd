@@ -28,6 +28,7 @@
     topic,
     clientid,
     topic_id,
+    subscription_id,
     %% Last offset passed to ExtSub or skipped.
     offset_cursor = 0,
     %% Latest acknowledged offset. A negative acknowledgement or a session drop also counts.
@@ -191,12 +192,17 @@ info(Handler, _Context, _Info) ->
 -doc "Apply a database result, release consecutive buffered copies and schedule more reads.".
 result(Handler, initialize, {ok, not_found}) ->
     {destroy, Handler};
-result(Handler, initialize, {ok, #{topic_id := Id, cursor := Cursor}}) ->
+result(
+    Handler,
+    initialize,
+    {ok, #{subscription_id := SubscriptionId, topic_id := Id, cursor := Cursor}}
+) ->
     #h{config = #{read := #{idle_poll_interval := Interval}}} = Handler,
     Init = Handler#h{
         %% Spread the polls of handlers that start together after a mass reconnect.
         idle_jitter = rand:uniform(max(1, Interval div 2)) - 1,
         topic_id = Id,
+        subscription_id = SubscriptionId,
         offset_cursor = Cursor,
         offset_acked = Cursor,
         offset_sent_to_commit = Cursor,
@@ -452,8 +458,11 @@ ensure_idle_timer(
 -doc "Send acknowledged progress to the client's database worker without blocking delivery.".
 checkpoint(#h{topic_id = undefined} = Handler) ->
     Handler;
-checkpoint(#h{config = Config, clientid = ClientId, offset_acked = Acked} = Handler) ->
-    ok = emqx_omp_store:checkpoint(ClientId, topic_ref(Handler), Acked, Config),
+checkpoint(
+    #h{config = Config, clientid = ClientId, subscription_id = SubscriptionId, offset_acked = Acked} =
+        Handler
+) ->
+    ok = emqx_omp_store:checkpoint(ClientId, topic_ref(Handler), SubscriptionId, Acked, Config),
     Handler#h{offset_sent_to_commit = Acked}.
 
 topic_ref(#h{config = #{namespace := Namespace}, topic = Topic, topic_id = Id}) ->

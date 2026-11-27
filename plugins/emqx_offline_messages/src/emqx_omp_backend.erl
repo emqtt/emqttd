@@ -9,6 +9,8 @@
     namespace/0,
     topic_id/0,
     topic_ref/0,
+    subscription_id/0,
+    subscription/0,
     offset/0,
     start_position/0,
     encoded_message/0,
@@ -73,6 +75,11 @@
 %% A topic with the ID of its current stream. SQL backends address the topic by the ID, other
 %% backends by the namespace and topic.
 -type topic_ref() :: {namespace(), emqx_types:topic(), topic_id()}.
+%% Identifies one subscription. Subscribing again after an unsubscribe creates a new ID.
+-type subscription_id() :: pos_integer().
+-type subscription() :: #{
+    subscription_id := subscription_id(), topic_id := topic_id(), cursor := offset()
+}.
 -type offset() :: non_neg_integer().
 -type start_position() :: earliest | latest.
 -type encoded_message() :: #{
@@ -122,14 +129,14 @@
     emqx_types:topic(),
     emqx_types:subopts(),
     start_position()
-) -> result(#{topic_id := topic_id(), cursor := offset()}).
+) -> result(subscription()).
 -callback subscription_cursor(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
-    result(#{topic_id := topic_id(), cursor := offset()} | not_found).
+    result(subscription() | not_found).
 -callback restore(connection(), namespace(), emqx_types:clientid()) -> result([subscription_row()]).
 -callback unsubscribe(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     result(non_neg_integer()).
-%% Checkpoints never move progress backwards.
--callback checkpoint(connection(), emqx_types:clientid(), topic_ref(), offset()) ->
+%% Checkpoints never move progress backwards, and change nothing after the subscription is gone.
+-callback checkpoint(connection(), topic_ref(), subscription_id(), offset()) ->
     result(non_neg_integer()).
 -callback page(connection(), topic_ref(), offset(), pos_integer()) -> result([page_row()]).
 %% Returns the topics after `After` with their next offsets and whether they may be dropped.

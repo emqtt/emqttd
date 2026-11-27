@@ -34,6 +34,8 @@
 -type namespace() :: emqx_omp_backend:namespace().
 -type topic_id() :: emqx_omp_backend:topic_id().
 -type topic_ref() :: emqx_omp_backend:topic_ref().
+-type subscription_id() :: emqx_omp_backend:subscription_id().
+-type subscription() :: emqx_omp_backend:subscription().
 -type offset() :: emqx_omp_backend:offset().
 -type connection() :: mysql:connection().
 
@@ -129,7 +131,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
     emqx_types:subopts(),
     emqx_omp_backend:start_position()
 ) ->
-    {ok, #{topic_id := topic_id(), cursor := offset()}}.
+    {ok, subscription()}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     {Id, Next} = ensure_topic(Conn, Namespace, Topic),
     Ack =
@@ -144,24 +146,26 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     VALUES (?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE subopts = ?
     """, [Namespace, ClientId, Id, Options, Ack, Options]),
-    {ok, [{Cursor}]} = query(Conn, """
-    SELECT ack_offset FROM mqtt_omp_subscription
+    {ok, [{SubscriptionId, Cursor}]} = query(Conn, """
+    SELECT subscription_id, ack_offset FROM mqtt_omp_subscription
     WHERE namespace = ? AND client_id = ? AND topic_id = ?
     """, [Namespace, ClientId, Id]),
-    {ok, #{topic_id => Id, cursor => Cursor}}.
+    {ok, #{subscription_id => SubscriptionId, topic_id => Id, cursor => Cursor}}.
 
 -doc "Read the stored replay cursor without changing the subscription.".
 -spec subscription_cursor(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
-    {ok, #{topic_id := topic_id(), cursor := offset()} | not_found}.
+    {ok, subscription() | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     Result = query(Conn, """
-    SELECT t.topic_id, s.ack_offset FROM mqtt_omp_subscription s
+    SELECT s.subscription_id, t.topic_id, s.ack_offset FROM mqtt_omp_subscription s
     JOIN mqtt_omp_topic t USING (topic_id)
     WHERE s.namespace = ? AND s.client_id = ? AND t.namespace = ? AND t.topic = ?
     """, [Namespace, ClientId, Namespace, Topic]),
     case Result of
-        {ok, [{Id, Cursor}]} -> {ok, #{topic_id => Id, cursor => Cursor}};
-        {ok, []} -> {ok, not_found}
+        {ok, [{SubscriptionId, Id, Cursor}]} ->
+            {ok, #{subscription_id => SubscriptionId, topic_id => Id, cursor => Cursor}};
+        {ok, []} ->
+            {ok, not_found}
     end.
 
 -doc "Return a client's subscriptions with their topics and options.".
@@ -182,15 +186,14 @@ unsubscribe(Conn, Namespace, ClientId, Topic) ->
     WHERE s.namespace = ? AND s.client_id = ? AND t.namespace = ? AND t.topic = ?
     """, [Namespace, ClientId, Namespace, Topic]).
 
--doc "Save progress without moving it backwards.".
--spec checkpoint(connection(), emqx_types:clientid(), topic_ref(), offset()) ->
+-doc "Save progress of a subscription without moving it backwards.".
+-spec checkpoint(connection(), topic_ref(), subscription_id(), offset()) ->
     {ok, non_neg_integer()}.
-checkpoint(Conn, ClientId, {Namespace, _Topic, TopicId}, Offset) ->
+checkpoint(Conn, _TopicRef, SubscriptionId, Offset) ->
     query(Conn, """
-    UPDATE mqtt_omp_subscription
-    SET ack_offset = GREATEST(ack_offset, ?)
-    WHERE namespace = ? AND client_id = ? AND topic_id = ?
-    """, [Offset, Namespace, ClientId, TopicId]).
+    UPDATE mqtt_omp_subscription SET ack_offset = GREATEST(ack_offset, ?)
+    WHERE subscription_id = ?
+    """, [Offset, SubscriptionId]).
 
 -doc "Read an ordered page and its tip from one statement snapshot.".
 -spec page(connection(), topic_ref(), offset(), pos_integer()) ->

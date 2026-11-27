@@ -26,7 +26,7 @@ The backend uses three pools:
     append_batch/4,
     restore/3,
     unsubscribe/4,
-    checkpoint/4,
+    checkpoint/5,
     subscribe/6,
     subscription_cursor_async/5,
     page_async/6
@@ -122,9 +122,12 @@ unsubscribe(Namespace, ClientId, Topic, Config) ->
     call(?SUBSCRIPTION_META_POOL, ClientId, unsubscribe, [Namespace, ClientId, Topic], Config).
 
 -doc "Save acknowledged progress without waiting for the result.".
--spec checkpoint(emqx_types:clientid(), topic_ref(), offset(), config()) -> ok.
-checkpoint(ClientId, TopicRef, Offset, Config) ->
-    cast(?SUBSCRIPTION_META_POOL, ClientId, checkpoint, [ClientId, TopicRef, Offset], Config).
+-spec checkpoint(
+    emqx_types:clientid(), topic_ref(), emqx_omp_backend:subscription_id(), offset(), config()
+) -> ok.
+checkpoint(ClientId, TopicRef, SubscriptionId, Offset, Config) ->
+    Args = [TopicRef, SubscriptionId, Offset],
+    cast(?SUBSCRIPTION_META_POOL, ClientId, checkpoint, Args, Config).
 
 -doc "Create or update a subscription before the subscribe hook returns.".
 -spec subscribe(
@@ -134,7 +137,7 @@ checkpoint(ClientId, TopicRef, Offset, Config) ->
     emqx_types:subopts(),
     emqx_omp_backend:start_position(),
     config()
-) -> {ok, #{topic_id := topic_id(), cursor := offset()}} | error().
+) -> {ok, emqx_omp_backend:subscription()} | error().
 subscribe(Namespace, ClientId, Topic, SubOpts, Start, Config) ->
     call(
         ?SUBSCRIPTION_META_POOL,

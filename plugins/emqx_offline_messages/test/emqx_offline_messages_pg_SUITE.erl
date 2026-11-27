@@ -251,10 +251,10 @@ t_storage(Config) ->
         emqx_omp_pg_sql:subscribe(Conn, Namespace, <<"earliest">>, Topic, #{qos => 1}, earliest)
     ),
     ?assertEqual(
-        [{<<"mqtt_omp_subscription_topic">>}],
+        [{<<"mqtt_omp_subscription_subscription_id_key">>}, {<<"mqtt_omp_subscription_topic">>}],
         sql(
             Conn,
-            "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_omp_subscription' AND indexname <> 'mqtt_omp_subscription_pkey'",
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_omp_subscription' AND indexname <> 'mqtt_omp_subscription_pkey' ORDER BY 1",
             []
         )
     ),

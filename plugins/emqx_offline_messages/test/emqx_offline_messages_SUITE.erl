@@ -155,7 +155,7 @@ t_storage_contract(Config) ->
     Conn = ?config(db, Config),
     #{namespace := Namespace} = ?config(parsed, Config),
     Topic = <<"contract/storage">>,
-    {ok, #{topic_id := Id, cursor := 0}} = Backend:subscribe(
+    {ok, #{subscription_id := SubA, topic_id := Id, cursor := 0}} = Backend:subscribe(
         Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
     ),
     ?assertMatch(
@@ -183,8 +183,8 @@ t_storage_contract(Config) ->
     {ok, [Row1]} = Backend:page(Conn, {Namespace, Topic, Id}, 2, 2),
     ?assertEqual(3, ?PAGE_ROW_OFFSET(Row1)),
     {ok, #{cursor := 3}} = Backend:subscribe(Conn, Namespace, <<"b">>, Topic, #{qos => 1}, latest),
-    {ok, _} = Backend:checkpoint(Conn, <<"a">>, {Namespace, Topic, Id}, 2),
-    {ok, _} = Backend:checkpoint(Conn, <<"a">>, {Namespace, Topic, Id}, 1),
+    {ok, _} = Backend:checkpoint(Conn, {Namespace, Topic, Id}, SubA, 2),
+    {ok, _} = Backend:checkpoint(Conn, {Namespace, Topic, Id}, SubA, 1),
     {ok, #{cursor := 2}} = Backend:subscribe(Conn, Namespace, <<"a">>, Topic, #{qos => 1}, latest),
     ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, {Namespace, Topic, Id}, 4)),
     {ok, [{Topic, _}]} = Backend:restore(Conn, Namespace, <<"a">>),
@@ -195,6 +195,25 @@ t_storage_contract(Config) ->
     ?assertNotEqual(Id, OtherId),
     {ok, {OtherNamespaceId, 1}} = Backend:append(Conn, <<Namespace/binary, " ">>, Topic, [Encoded]),
     ?assertNotEqual(Id, OtherNamespaceId).
+
+-doc "Ignore a late checkpoint of a removed subscription after the client subscribes again.".
+t_stale_checkpoint(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"contract/stale-checkpoint">>,
+    {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, encoded(Topic, [1, 2, 3])),
+    %% Subscribe, unsubscribe and subscribe again from the start.
+    {ok, #{subscription_id := Sub0}} = Backend:subscribe(
+        Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
+    ),
+    {ok, 1} = Backend:unsubscribe(Conn, Namespace, <<"a">>, Topic),
+    {ok, #{cursor := 0}} = Backend:subscribe(
+        Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
+    ),
+    %% The checkpoint of the removed subscription arrives late and changes nothing.
+    {ok, _} = Backend:checkpoint(Conn, {Namespace, Topic, Id}, Sub0, 3),
+    ?assertEqual(0, cursor(Config, <<"a">>, Topic)).
 
 -doc "Round-trip a maximum-length MQTT correlation value through encoded properties.".
 t_large_properties(Config) ->
@@ -369,8 +388,10 @@ t_retention(Config) ->
     {ok, {OtherId, 1}} = Backend:append(Conn, <<Namespace/binary, "-other">>, Topic, [Msg]),
     Ref = {Namespace, Topic, Id},
     ?assertEqual({ok, 2}, Backend:age_cutoff(Conn, Ref, 4, Now - 5000)),
-    {ok, _} = Backend:subscribe(Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest),
-    {ok, _} = Backend:checkpoint(Conn, <<"a">>, Ref, 2),
+    {ok, #{subscription_id := Sub}} = Backend:subscribe(
+        Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
+    ),
+    {ok, _} = Backend:checkpoint(Conn, Ref, Sub, 2),
     ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, Ref, 4)),
     ?assertEqual({ok, 2}, Backend:trim(Conn, Ref, 3, 1)),
     {ok, [Row]} = Backend:page(Conn, Ref, 0, 10),
@@ -582,11 +603,15 @@ t_consumed_cleanup(Config) ->
     #{backend_id := Id, namespace := Namespace} = ?config(parsed, Config),
     Topic = <<"contract/consumed">>,
     {ok, {TopicId, 1}} = Backend:append(Conn, Namespace, Topic, encoded(Topic, [1, 2, 3])),
-    {ok, _} = Backend:subscribe(Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest),
-    {ok, _} = Backend:subscribe(Conn, Namespace, <<"b">>, Topic, #{qos => 1}, earliest),
+    {ok, #{subscription_id := SubA}} = Backend:subscribe(
+        Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
+    ),
+    {ok, #{subscription_id := SubB}} = Backend:subscribe(
+        Conn, Namespace, <<"b">>, Topic, #{qos => 1}, earliest
+    ),
     Ref = {Namespace, Topic, TopicId},
-    {ok, _} = Backend:checkpoint(Conn, <<"a">>, Ref, 3),
-    {ok, _} = Backend:checkpoint(Conn, <<"b">>, Ref, 1),
+    {ok, _} = Backend:checkpoint(Conn, Ref, SubA, 3),
+    {ok, _} = Backend:checkpoint(Conn, Ref, SubB, 1),
     Retention = #{<<"interval">> => 100},
     %% With `earliest`, acknowledged messages within retention stay readable.
     ok = emqx_omp:start(parse(Id, Raw#{<<"retention">> => Retention})),
@@ -2121,15 +2146,15 @@ t_consumed_cleanup_reload(Config) ->
     Namespace = ?config(namespace, Config),
     Topic = <<"offline/consumed">>,
     {ok, {Id, 1}} = store_append(Conn, Config, Topic, [<<"1">>, <<"2">>, <<"3">>]),
-    {ok, _} = Backend:subscribe(
+    {ok, #{subscription_id := SubA}} = Backend:subscribe(
         Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
     ),
-    {ok, _} = Backend:subscribe(
+    {ok, #{subscription_id := SubB}} = Backend:subscribe(
         Conn, Namespace, <<"b">>, Topic, #{qos => 1}, earliest
     ),
     Ref = {Namespace, Topic, Id},
-    {ok, _} = Backend:checkpoint(Conn, <<"a">>, Ref, 3),
-    {ok, _} = Backend:checkpoint(Conn, <<"b">>, Ref, 1),
+    {ok, _} = Backend:checkpoint(Conn, Ref, SubA, 3),
+    {ok, _} = Backend:checkpoint(Conn, Ref, SubB, 1),
     Raw = ?config(raw, Config),
     Retention = #{<<"interval">> => 100},
     %% With `earliest`, acknowledged messages within retention stay readable.
