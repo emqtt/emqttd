@@ -16,6 +16,10 @@ The worker uses its own connection, so cleanup never waits behind appends.
 -define(TOPIC_BATCH, 100).
 -define(DELETE_BATCH, 1000).
 
+%%------------------------------------------------------------------------------
+%% API
+%%------------------------------------------------------------------------------
+
 -doc "Start the cleanup worker.".
 -spec start_link(emqx_omp_backend:config()) -> gen_server:start_ret().
 start_link(Config) -> gen_server:start_link(?MODULE, Config, []).

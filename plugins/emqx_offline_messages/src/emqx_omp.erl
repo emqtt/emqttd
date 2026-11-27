@@ -211,6 +211,7 @@ count(Name, N, #{backend_id := BackendId}) ->
 %%------------------------------------------------------------------------------
 
 -doc "Reject Redis-managed publishes while its runtime is being replaced or failed to start.".
+-spec guard_publish(emqx_types:message()) -> {ok | stop, emqx_types:message()}.
 guard_publish(Msg) ->
     case config(redis) of
         #{runtime_ready := true} ->
@@ -227,6 +228,7 @@ guard_publish(Msg) ->
     end.
 
 -doc "Pass committed wildcard batches to normal session delivery with their matching filter.".
+-spec on_info(emqx_types:clientinfo(), term(), map()) -> {ok, map()}.
 on_info(
     _ClientInfo,
     #dispatch_info{topic = Filter, info = #omp_live{messages = Batch}},
@@ -269,23 +271,14 @@ on_publish(#message{topic = Topic} = Msg) ->
             publish_result(Result, Msg, Config)
     end.
 
--doc "Suppress regular dispatch after admission or commit, or reject a failed publish.".
-publish_result(ok, Msg, _Config) ->
-    {stop, persisted(Msg)};
-publish_result({error, Reason}, Msg, #{backend_id := BackendId} = Config) ->
-    count(write_failed, 1, Config),
-    ?SLOG_THROTTLE(error, #{
-        msg => offline_messages_write_failed, backend => BackendId, reason => Reason
-    }),
-    {stop, emqx_message:set_headers(#{allow_publish => false, omp_publish_failed => true}, Msg)}.
-
+-doc "Return an error reason code to the publisher of a message that could not be stored.".
+-spec on_publish_ack(
+    emqx_types:packet_id(), emqx_types:message(), term(), emqx_types:reason_code()
+) -> {ok | stop, emqx_types:reason_code()}.
 on_publish_ack(_PacketId, #message{headers = #{omp_publish_failed := true}}, _PubRes, _RC) ->
     {stop, ?RC_IMPLEMENTATION_SPECIFIC_ERROR};
 on_publish_ack(_PacketId, _Msg, _PubRes, RC) ->
     {ok, RC}.
-
-persisted(Msg) ->
-    emqx_message:set_headers(#{allow_publish => false, message_persisted => true}, Msg).
 
 -doc "Remember the session implementation for the authorization and connect hooks.".
 -spec on_session(emqx_types:clientinfo(), #{impl := module(), _ => _}) -> ok.
@@ -304,6 +297,8 @@ on_connected(#{clientid := ClientId, protocol := mqtt} = ClientInfo, _ConnInfo) 
 on_connected(_ClientInfo, _ConnInfo) ->
     ok.
 
+-doc "Store the subscription of an in-memory session in each backend that manages the topic.".
+-spec on_subscribed(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) -> ok.
 on_subscribed(ClientInfo, Topic, Options) ->
     #{clientid := ClientId} = ClientInfo,
     SubOpts = maps:with([qos, nl, rap, rh, subid], Options),
@@ -330,6 +325,8 @@ on_subscribed(ClientInfo, Topic, Options) ->
         subscription_backends(ClientInfo, Topic)
     ).
 
+-doc "Delete the subscription of an in-memory session from each backend that manages the topic.".
+-spec on_unsubscribed(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) -> ok.
 on_unsubscribed(#{clientid := ClientId} = ClientInfo, Topic, _Options) ->
     lists:foreach(
         fun(#{namespace := Namespace} = Config) ->
@@ -339,6 +336,42 @@ on_unsubscribed(#{clientid := ClientId} = ClientInfo, Topic, _Options) ->
         end,
         subscription_backends(ClientInfo, Topic)
     ).
+
+-doc "Deny unsupported subscriptions to managed topics.".
+-spec on_authorize(
+    emqx_types:clientinfo(), emqx_types:pubsub(), emqx_types:topic(), map()
+) -> {ok, map()} | {stop, map()}.
+on_authorize(ClientInfo, #{action_type := subscribe} = Action, Topic0, Result) ->
+    Topic = authz_topic(ClientInfo, Topic0),
+    Denied = lists:any(
+        fun(Config) ->
+            is_overlapping(Topic, Config) andalso is_unsupported(ClientInfo, Action, Topic, Config)
+        end,
+        configs()
+    ),
+    case Denied of
+        true -> {stop, #{result => deny, from => ?MODULE, is_cacheable => false}};
+        false -> {ok, Result}
+    end;
+on_authorize(_ClientInfo, _Action, _Topic, Result) ->
+    {ok, Result}.
+
+%%------------------------------------------------------------------------------
+%% Private
+%%------------------------------------------------------------------------------
+
+-doc "Suppress regular dispatch after admission or commit, or reject a failed publish.".
+publish_result(ok, Msg, _Config) ->
+    {stop, persisted(Msg)};
+publish_result({error, Reason}, Msg, #{backend_id := BackendId} = Config) ->
+    count(write_failed, 1, Config),
+    ?SLOG_THROTTLE(error, #{
+        msg => offline_messages_write_failed, backend => BackendId, reason => Reason
+    }),
+    {stop, emqx_message:set_headers(#{allow_publish => false, omp_publish_failed => true}, Msg)}.
+
+persisted(Msg) ->
+    emqx_message:set_headers(#{allow_publish => false, message_persisted => true}, Msg).
 
 subscription_backends(#{clientid := ClientId, protocol := mqtt}, Topic) when is_binary(Topic) ->
     case get(omp_session_impl) of
@@ -399,29 +432,6 @@ is_restorable(Topic, Config) ->
         false -> is_managed(Topic, Config)
     end.
 
--doc "Deny unsupported subscriptions to managed topics.".
--spec on_authorize(
-    emqx_types:clientinfo(), emqx_types:pubsub(), emqx_types:topic(), map()
-) -> {ok, map()} | {stop, map()}.
-on_authorize(ClientInfo, #{action_type := subscribe} = Action, Topic0, Result) ->
-    Topic = authz_topic(ClientInfo, Topic0),
-    Denied = lists:any(
-        fun(Config) ->
-            is_overlapping(Topic, Config) andalso is_unsupported(ClientInfo, Action, Topic, Config)
-        end,
-        configs()
-    ),
-    case Denied of
-        true -> {stop, #{result => deny, from => ?MODULE, is_cacheable => false}};
-        false -> {ok, Result}
-    end;
-on_authorize(_ClientInfo, _Action, _Topic, Result) ->
-    {ok, Result}.
-
-%%------------------------------------------------------------------------------
-%% Private
-%%------------------------------------------------------------------------------
-
 parse_enabled(Parser, #{<<"enable">> := true} = New) -> Parser:parse(New);
 parse_enabled(_Parser, _New) -> undefined.
 
@@ -456,7 +466,8 @@ stop_runtime(redis) ->
         undefined ->
             ok;
         #{} = Config ->
-            persistent_term:put(?MODULE, (configs_map())#{redis := Config#{runtime_ready => false}}),
+            Configs = configs_map(),
+            persistent_term:put(?MODULE, Configs#{redis := Config#{runtime_ready => false}}),
             emqx_offline_messages_redis:stop()
     end;
 stop_runtime(BackendId) ->
@@ -483,7 +494,8 @@ start_runtime(#{backend_id := BackendId} = Config) ->
 -doc "Install the schema when requested and check the started database pools.".
 do_start_runtime(#{backend_id := redis} = Config) ->
     ok = emqx_offline_messages_redis:start(Config),
-    persistent_term:put(?MODULE, (configs_map())#{redis := Config#{runtime_ready => true}});
+    Configs = configs_map(),
+    persistent_term:put(?MODULE, Configs#{redis := Config#{runtime_ready => true}});
 do_start_runtime(#{init_default_schema := Install} = Config) ->
     case Install of
         true -> ok = emqx_omp_store:install(Config);

@@ -8,6 +8,10 @@
 -include_lib("hocon/include/hoconsc.hrl").
 -export([namespace/0, roots/0, fields/1, desc/1, parse/1]).
 
+%%------------------------------------------------------------------------------
+%% API
+%%------------------------------------------------------------------------------
+
 namespace() -> omp_pg.
 roots() -> [config].
 desc(_) -> undefined.
@@ -23,8 +27,6 @@ fields(config) ->
         {ssl, hoconsc:mk(hoconsc:ref(emqx_schema, "ssl_client_opts"), #{})},
         {set_statement_timeout, mk(boolean(), true)}
     ] ++ emqx_omp_config:fields(config).
-
-mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).
 
 -doc "Validate limits and build the database connection options with secure TLS defaults.".
 -spec parse(map()) -> emqx_omp_backend:config().
@@ -68,3 +70,9 @@ parse(Raw) ->
         backend => emqx_omp_pg_sql,
         backend_id => postgresql
     }.
+
+%%------------------------------------------------------------------------------
+%% Private
+%%------------------------------------------------------------------------------
+
+mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).

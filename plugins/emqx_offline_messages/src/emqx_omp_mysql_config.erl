@@ -8,6 +8,10 @@
 -include_lib("hocon/include/hoconsc.hrl").
 -export([namespace/0, roots/0, fields/1, desc/1, parse/1]).
 
+%%------------------------------------------------------------------------------
+%% API
+%%------------------------------------------------------------------------------
+
 %% Time for a statement to finish its work and reply after its row-lock wait ends.
 -define(REPLY_MARGIN, 5000).
 
@@ -25,8 +29,6 @@ fields(config) ->
         {password, hoconsc:mk(binary(), #{default => <<"public">>, sensitive => true})},
         {ssl, hoconsc:mk(hoconsc:ref(emqx_schema, "ssl_client_opts"), #{})}
     ] ++ emqx_omp_config:fields(config).
-
-mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).
 
 -doc "Validate MySQL configuration and build driver options with secure TLS defaults.".
 -spec parse(map()) -> emqx_omp_backend:config().
@@ -78,3 +80,9 @@ parse(Raw) ->
         backend_id => mysql,
         instance => make_ref()
     }.
+
+%%------------------------------------------------------------------------------
+%% Private
+%%------------------------------------------------------------------------------
+
+mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).

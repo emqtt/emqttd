@@ -980,15 +980,16 @@ t_restore_and_unsubscribe(Config) ->
 
 -doc "Check that a failed or empty append rolls back the counter and message rows.".
 t_append_failure(Config) ->
+    Backend = ?config(backend, Config),
     %% Fail appends with invalid QoS and an empty batch.
     Conn = ?config(db, Config),
     Namespace = ?config(namespace, Config),
     Topic = <<"offline/invalid">>,
     Message = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, Topic, <<"data">>)),
     ?assertException(
-        error, _, (?config(backend, Config)):append(Conn, Namespace, Topic, [Message#{qos := 3}])
+        error, _, Backend:append(Conn, Namespace, Topic, [Message#{qos := 3}])
     ),
-    ?assertException(error, _, (?config(backend, Config)):append(Conn, Namespace, Topic, [])),
+    ?assertException(error, _, Backend:append(Conn, Namespace, Topic, [])),
     %% Check that rollback leaves the first offset available for a valid append.
     ?assertEqual([], messages(Config, Topic)),
     ?assertMatch({ok, {_, 1}}, store_append(Conn, Config, Topic, [<<"valid">>])).
@@ -1050,6 +1051,7 @@ t_delivery_qos(Config) ->
 
 -doc "Check that no-local, expired, malformed and rejected messages do not block later deliveries.".
 t_settlement(Config) ->
+    Backend = ?config(backend, Config),
     %% Store no-local, expired, malformed and deliverable messages in one sequence.
     Topic = <<"offline/settlement">>,
     Conn = ?config(db, Config),
@@ -1060,7 +1062,7 @@ t_settlement(Config) ->
         timestamp = Now - 5000,
         headers = #{properties => #{'Message-Expiry-Interval' => 1}}
     },
-    {ok, {_, 1}} = (?config(backend, Config)):append(Conn, ?config(namespace, Config), Topic, [
+    {ok, {_, 1}} = Backend:append(Conn, ?config(namespace, Config), Topic, [
         emqx_omp_store:encode(Msg)
      || Msg <- [Own, Expired]
     ]),
@@ -1086,16 +1088,17 @@ t_settlement(Config) ->
 
 -doc "Check that replay skips rows deleted by count retention or by hand.".
 t_retention_and_gaps(Config) ->
+    Backend = ?config(backend, Config),
     %% Create stored history and remove rows through retention and a manual deletion.
     Topic = <<"offline/gaps">>,
     Conn = ?config(db, Config),
-    {ok, _} = (?config(backend, Config)):subscribe(
+    {ok, _} = Backend:subscribe(
         Conn, ?config(namespace, Config), <<"gaps">>, Topic, #{qos => 1}, earliest
     ),
     {ok, {Id, 1}} = store_append(
         Conn, Config, Topic, [integer_to_binary(N) || N <- lists:seq(1, 5)]
     ),
-    ?assertEqual({ok, 2}, (?config(backend, Config)):trim(Conn, Id, 3, 1000)),
+    ?assertEqual({ok, 2}, Backend:trim(Conn, Id, 3, 1000)),
     ?assertEqual([{3, <<"3">>}, {4, <<"4">>}, {5, <<"5">>}], messages(Config, Topic)),
     sql(
         Config,
@@ -1111,13 +1114,14 @@ t_retention_and_gaps(Config) ->
 
 -doc "Check that a `latest` subscription skips history and receives only later messages.".
 t_latest_start(Config) ->
+    Backend = ?config(backend, Config),
     %% Create a latest subscription after an existing message.
     Topic = <<"offline/latest">>,
     Conn = ?config(db, Config),
     Namespace = ?config(namespace, Config),
     append(Config, Topic, [<<"old">>]),
     {ok, #{cursor := 1}} =
-        (?config(backend, Config)):subscribe(
+        Backend:subscribe(
             Conn, Namespace, <<"latest">>, Topic, #{qos => 1}, latest
         ),
     Sub = client(Config, <<"latest">>, []),
@@ -1161,6 +1165,7 @@ t_subscription_rejections(Config) ->
 
 -doc "Check that binary correlation data and duplicate user properties survive SQL encoding.".
 t_properties(Config) ->
+    Backend = ?config(backend, Config),
     %% Store binary payload data and MQTT properties through the SQL encoding.
     Topic = <<"offline/properties">>,
     Props = #{
@@ -1171,7 +1176,7 @@ t_properties(Config) ->
     Msg = emqx_message:set_header(
         properties, Props, emqx_message:make(<<"p">>, 1, Topic, <<0, 255>>)
     ),
-    {ok, {_, 1}} = (?config(backend, Config)):append(
+    {ok, {_, 1}} = Backend:append(
         ?config(db, Config), ?config(namespace, Config), Topic, [
             emqx_omp_store:encode(Msg)
         ]
@@ -1574,6 +1579,7 @@ t_retention_batches(Config) ->
 
 -doc "Check that age retention removes the expired prefix and stops at the first recent row.".
 t_age_retention(Config) ->
+    Backend = ?config(backend, Config),
     %% Store recent and expired rows with publish times out of offset order.
     Conn = ?config(db, Config),
     Namespace = ?config(namespace, Config),
@@ -1585,13 +1591,13 @@ t_age_retention(Config) ->
         )
      || {N, T} <- [{1, Now - 10000}, {2, Now}, {3, Now - 10000}, {4, Now}]
     ],
-    {ok, {Id, 1}} = (?config(backend, Config)):append(Conn, Namespace, Topic, Messages),
+    {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, Messages),
     %% Remove only the expired prefix and stop at the first recent row.
-    {ok, Cutoff} = (?config(backend, Config)):age_cutoff(Conn, Id, 5, Now - 5000),
+    {ok, Cutoff} = Backend:age_cutoff(Conn, Id, 5, Now - 5000),
     ?assertEqual(2, Cutoff),
-    {ok, 1} = (?config(backend, Config)):trim(Conn, Id, Cutoff, 1000),
+    {ok, 1} = Backend:trim(Conn, Id, Cutoff, 1000),
     ?assertEqual([2, 3, 4], [N || {N, _} <- messages(Config, Topic)]),
-    ?assertEqual({ok, 5}, (?config(backend, Config)):age_cutoff(Conn, Id, 5, Now + 5000)).
+    ?assertEqual({ok, 5}, Backend:age_cutoff(Conn, Id, 5, Now + 5000)).
 
 published_at(Msg, Timestamp) ->
     Msg#message{timestamp = Timestamp}.
@@ -1646,6 +1652,7 @@ t_rate_backpressure(Config) ->
 
 -doc "Check that cleanup does not remove another namespace's messages or subscriptions.".
 t_retention_namespace(Config) ->
+    Backend = ?config(backend, Config),
     %% Store independent history and a subscription in another namespace.
     Conn = ?config(db, Config),
     Namespace = ?config(namespace, Config),
@@ -1654,12 +1661,12 @@ t_retention_namespace(Config) ->
     OtherConfig = [{namespace, OtherNamespace} | Config],
     append(Config, Topic, [<<"one">>, <<"two">>]),
     append(OtherConfig, Topic, [<<"other-one">>, <<"other-two">>]),
-    {ok, _} = (?config(backend, Config)):subscribe(
+    {ok, _} = Backend:subscribe(
         Conn, OtherNamespace, <<"other">>, Topic, #{qos => 1}, earliest
     ),
     %% Clean the current namespace and check that the other namespace is unaffected.
-    {ok, [{Id, 3, false}]} = (?config(backend, Config)):topics(Conn, Namespace, 0, 100),
-    {ok, 1} = (?config(backend, Config)):trim(Conn, Id, 2, 1000),
+    {ok, [{Id, 3, false}]} = Backend:topics(Conn, Namespace, 0, 100),
+    {ok, 1} = Backend:trim(Conn, Id, 2, 1000),
     ?assertEqual([{2, <<"two">>}], messages(Config, Topic)),
     ?assertEqual([{1, <<"other-one">>}, {2, <<"other-two">>}], messages(OtherConfig, Topic)),
     ?assertEqual(0, cursor(OtherConfig, <<"other">>, Topic)).
@@ -1884,11 +1891,12 @@ append(Config, Topic, Payloads) ->
     ok.
 
 store_append(Conn, Config, Topic, Payloads) ->
+    Backend = ?config(backend, Config),
     Messages = [
         emqx_omp_store:encode(emqx_message:make(<<"publisher">>, 1, Topic, Payload))
      || Payload <- Payloads
     ],
-    (?config(backend, Config)):append(Conn, ?config(namespace, Config), Topic, Messages).
+    Backend:append(Conn, ?config(namespace, Config), Topic, Messages).
 
 receive_messages(0) ->
     [];
@@ -1920,7 +1928,8 @@ subscribe_caught_up(Client, ClientId, Topic) ->
 
 -doc "Store a subscription from the earliest offset, which the client restores on connect.".
 subscribe_earliest(Config, ClientId, Topic) ->
-    {ok, _} = (?config(backend, Config)):subscribe(
+    Backend = ?config(backend, Config),
+    {ok, _} = Backend:subscribe(
         ?config(db, Config), ?config(namespace, Config), ClientId, Topic, #{qos => 1}, earliest
     ),
     ok.
@@ -2097,19 +2106,20 @@ t_cluster_apply_changes(Config) ->
 
 -doc "Check that cleanup keeps acknowledged history with `earliest` and removes it with `latest`.".
 t_consumed_cleanup_reload(Config) ->
+    Backend = ?config(backend, Config),
     %% Give two subscriptions different acknowledged offsets in the same topic.
     Conn = ?config(db, Config),
     Namespace = ?config(namespace, Config),
     Topic = <<"offline/consumed">>,
     {ok, {Id, 1}} = store_append(Conn, Config, Topic, [<<"1">>, <<"2">>, <<"3">>]),
-    {ok, _} = (?config(backend, Config)):subscribe(
+    {ok, _} = Backend:subscribe(
         Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest
     ),
-    {ok, _} = (?config(backend, Config)):subscribe(
+    {ok, _} = Backend:subscribe(
         Conn, Namespace, <<"b">>, Topic, #{qos => 1}, earliest
     ),
-    {ok, _} = (?config(backend, Config)):checkpoint(Conn, Namespace, <<"a">>, Id, 3),
-    {ok, _} = (?config(backend, Config)):checkpoint(Conn, Namespace, <<"b">>, Id, 1),
+    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 3),
+    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"b">>, Id, 1),
     Raw = ?config(raw, Config),
     Retention = #{<<"interval">> => 100},
     %% With `earliest`, acknowledged messages within retention stay readable.
@@ -2134,4 +2144,4 @@ t_consumed_cleanup_reload(Config) ->
     %% A topic without subscriptions keeps no messages with `latest`.
     delete_subscriptions(Config),
     ?retry(50, 100, ?assertEqual([], messages(Config, Topic))),
-    ?assertEqual({ok, 4}, (?config(backend, Config)):consumed_cutoff(Conn, Id, 4)).
+    ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, Id, 4)).

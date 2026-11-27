@@ -217,7 +217,8 @@ t_concurrent_install(Config) ->
     {ok, _} = SQL("DROP DATABASE IF EXISTS omp_install_race"),
     {ok, _} = SQL("CREATE DATABASE omp_install_race"),
     emqx_common_test_helpers:on_exit(fun() -> SQL("DROP DATABASE omp_install_race") end),
-    Parsed = parse(mysql, (?config(raw, Config))#{<<"database">> => <<"omp_install_race">>}),
+    Raw = ?config(raw, Config),
+    Parsed = parse(mysql, Raw#{<<"database">> => <<"omp_install_race">>}),
     Results = emqx_utils:pmap(
         fun(_) -> catch emqx_omp_mysql_sql:install(Parsed) end, lists:seq(1, 8), 30000
     ),

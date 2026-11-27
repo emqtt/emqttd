@@ -65,6 +65,7 @@ SELECT topic_id, first_offset FROM t
 %%------------------------------------------------------------------------------
 
 -doc "Open a PostgreSQL connection with the configured statement timeout.".
+-spec connect(emqx_omp_backend:config()) -> {ok, epgsql:connection()} | {error, term()}.
 connect(#{connection := Options} = Config) ->
     case epgsql:connect(Options) of
         {ok, Conn} ->
@@ -84,11 +85,13 @@ connect(#{connection := Options} = Config) ->
     end.
 
 -doc "Close a PostgreSQL connection.".
+-spec close(epgsql:connection()) -> ok.
 close(Conn) ->
     unlink(Conn),
     epgsql:close(Conn).
 
 -doc "Install the packaged PostgreSQL schema.".
+-spec install(emqx_omp_backend:config()) -> ok.
 install(Config) ->
     {ok, Conn} = connect(Config),
     try
@@ -153,6 +156,10 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     {ok, #{topic_id => Id, cursor => Cursor}}.
 
 -doc "Read the stored replay cursor without changing the subscription.".
+-spec subscription_cursor(
+    epgsql:connection(), namespace(), emqx_types:clientid(), emqx_types:topic()
+) ->
+    {ok, #{topic_id := topic_id(), cursor := offset()} | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     Result = query(Conn, """
     SELECT t.topic_id, s.ack_offset FROM mqtt_omp_subscription s

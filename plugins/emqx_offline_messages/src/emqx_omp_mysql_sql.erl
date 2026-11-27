@@ -145,6 +145,8 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     {ok, #{topic_id => Id, cursor => Cursor}}.
 
 -doc "Read the stored replay cursor without changing the subscription.".
+-spec subscription_cursor(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
+    {ok, #{topic_id := topic_id(), cursor := offset()} | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     Result = query(Conn, """
     SELECT t.topic_id, s.ack_offset FROM mqtt_omp_subscription s

@@ -7,6 +7,10 @@
 -include_lib("hocon/include/hoconsc.hrl").
 -export([fields/1, desc/1, parse/2]).
 
+%%------------------------------------------------------------------------------
+%% API
+%%------------------------------------------------------------------------------
+
 desc(_) -> undefined.
 
 fields(config) ->
@@ -51,8 +55,6 @@ fields(retention) ->
         {interval, mk(pos_integer(), 60000)}
     ].
 
-mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).
-
 -doc "Validate shared limits and use peer and hostname verification by default.".
 -spec parse(module(), map()) -> map().
 parse(Schema, Raw) ->
@@ -70,3 +72,9 @@ parse(Schema, Raw) ->
     true = Min =< Max,
     lists:foreach(fun(Topic) -> true = emqx_topic:validate(filter, Topic) end, Topics),
     Config.
+
+%%------------------------------------------------------------------------------
+%% Private
+%%------------------------------------------------------------------------------
+
+mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).
