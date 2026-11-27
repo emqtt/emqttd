@@ -7,16 +7,21 @@
 -moduledoc """
 Redis storage of the offline message backend, for single, Sentinel and Cluster deployments.
 
-All keys of one topic share the hash tag `{base62(Namespace).base62(Topic)}`, so every topic
+Each topic belongs to one of `SLABS` slabs of its namespace, chosen by a CRC32 of the namespace
+and topic. All keys of a slab share the hash tag `{base62(Namespace).Slab}`, so every topic
 operation is one script in one Redis Cluster slot:
 
-- `meta`: hash with the topic ID, the next offset and the `indexed` flag,
-- `log`: stream with one entry per message, entry ID `<offset>-0`,
-- `subs`: hash from client ID to subscription ID,
-- `acks`: sorted set from subscription ID to acknowledged offset.
+- `meta`: hash per slab with the fields `id:<topic>` (topic ID) and `next:<topic>` (next offset)
+  of each topic, which cleanup walks to find the topics,
+- `log:<topic>`: stream with one entry per message, entry ID `<offset>-0`,
+- `subs:<topic>`: hash from client ID to subscription ID,
+- `opts:<topic>`: hash from client ID to subscription options,
+- `acks:<topic>`: sorted set from subscription ID to acknowledged offset.
 
-Two more keys live in other slots: the client index `{base62(Namespace).base62(ClientId)}:client`
-for restore, and the topic index `{base62(Namespace)}:topics` for cleanup.
+The client hash `{base62(Namespace).base62(ClientId)}:client` maps topics to subscription options
+for restore. It lives in another slot and is written after the slab, so a failure between the
+two writes can leave a subscription that restore does not return. The slab keys hold everything
+needed to rebuild the client hashes by hand.
 A failed command, including a cluster redirection, fails the operation.
 
 Each pool worker opens its own connection: one `eredis` client for a single server or Sentinel,
@@ -51,61 +56,67 @@ or a private `eredis_cluster` pool with one connection per master.
 -define(SCRIPT_KEY(Name), {?MODULE, script, Name}).
 %% Seconds before a cluster node pool reconnects.
 -define(RECONNECT_INTERVAL, 2).
+%% Number of slabs of a namespace. Changing it moves topics to other slabs.
+-define(SLABS, 64).
 %% Entries that one age cutoff call reads at most.
 -define(AGE_SCAN_LIMIT, 1000).
 
 %% Creates the topic when missing and appends the messages at consecutive offsets.
-%% KEYS: meta, log. ARGV: new topic ID, message count, then 8 fields per message.
+%% KEYS: meta, log. ARGV: topic, new topic ID, message count, then 8 fields per message.
 -define(APPEND,
     ~"""
-local id = redis.call('HGET', KEYS[1], 'id')
+local id_field, next_field = 'id:' .. ARGV[1], 'next:' .. ARGV[1]
+local id = redis.call('HGET', KEYS[1], id_field)
 if not id then
-  id = ARGV[1]
-  redis.call('HSET', KEYS[1], 'id', id, 'next', 1)
+  id = ARGV[2]
+  redis.call('HSET', KEYS[1], id_field, id, next_field, 1)
 end
-local n = tonumber(ARGV[2])
-local first = redis.call('HINCRBY', KEYS[1], 'next', n) - n
+local n = tonumber(ARGV[3])
+local first = redis.call('HINCRBY', KEYS[1], next_field, n) - n
 for i = 0, n - 1 do
-  local b = 3 + i * 8
+  local b = 4 + i * 8
   redis.call('XADD', KEYS[2], string.format('%d-0', first + i),
     'mid', ARGV[b], 'snd', ARGV[b + 1], 'qos', ARGV[b + 2], 'ret', ARGV[b + 3],
     'pay', ARGV[b + 4], 'prp', ARGV[b + 5], 'pub', ARGV[b + 6], 'exp', ARGV[b + 7])
 end
-return {id, first, redis.call('HEXISTS', KEYS[1], 'indexed')}
+return {id, first}
 """
 ).
 
-%% Creates the topic when missing, then the subscription when missing.
-%% KEYS: meta, subs, acks. ARGV: new topic ID, client ID, new subscription ID, start.
+%% Creates the topic when missing, then the subscription when missing, and stores its options.
+%% KEYS: meta, subs, opts, acks.
+%% ARGV: topic, new topic ID, client ID, new subscription ID, start, options.
 -define(SUBSCRIBE,
     ~"""
-local id = redis.call('HGET', KEYS[1], 'id')
+local id_field, next_field = 'id:' .. ARGV[1], 'next:' .. ARGV[1]
+local id = redis.call('HGET', KEYS[1], id_field)
 if not id then
-  id = ARGV[1]
-  redis.call('HSET', KEYS[1], 'id', id, 'next', 1)
+  id = ARGV[2]
+  redis.call('HSET', KEYS[1], id_field, id, next_field, 1)
 end
-local sub = redis.call('HGET', KEYS[2], ARGV[2])
+local sub = redis.call('HGET', KEYS[2], ARGV[3])
 local cursor
 if sub then
-  cursor = redis.call('ZSCORE', KEYS[3], sub)
+  cursor = redis.call('ZSCORE', KEYS[4], sub)
 else
-  sub = ARGV[3]
+  sub = ARGV[4]
   cursor = 0
-  if ARGV[4] == 'latest' then
-    cursor = redis.call('HGET', KEYS[1], 'next') - 1
+  if ARGV[5] == 'latest' then
+    cursor = redis.call('HGET', KEYS[1], next_field) - 1
   end
-  redis.call('HSET', KEYS[2], ARGV[2], sub)
-  redis.call('ZADD', KEYS[3], cursor, sub)
+  redis.call('HSET', KEYS[2], ARGV[3], sub)
+  redis.call('ZADD', KEYS[4], cursor, sub)
 end
-return {id, sub, cursor, redis.call('HEXISTS', KEYS[1], 'indexed')}
+redis.call('HSET', KEYS[3], ARGV[3], ARGV[6])
+return {id, sub, cursor}
 """
 ).
 
-%% KEYS: meta, subs, acks. ARGV: client ID.
+%% KEYS: meta, subs, acks. ARGV: topic, client ID.
 -define(SUBSCRIPTION_CURSOR,
     ~"""
-local id = redis.call('HGET', KEYS[1], 'id')
-local sub = redis.call('HGET', KEYS[2], ARGV[1])
+local id = redis.call('HGET', KEYS[1], 'id:' .. ARGV[1])
+local sub = redis.call('HGET', KEYS[2], ARGV[2])
 if not id or not sub then
   return false
 end
@@ -113,7 +124,7 @@ return {id, sub, redis.call('ZSCORE', KEYS[3], sub)}
 """
 ).
 
-%% KEYS: subs, acks. ARGV: client ID.
+%% KEYS: subs, opts, acks. ARGV: client ID.
 -define(UNSUBSCRIBE,
     ~"""
 local sub = redis.call('HGET', KEYS[1], ARGV[1])
@@ -121,20 +132,21 @@ if not sub then
   return 0
 end
 redis.call('HDEL', KEYS[1], ARGV[1])
-redis.call('ZREM', KEYS[2], sub)
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[3], sub)
 return 1
 """
 ).
 
 %% Returns the tip and the entries after the cursor, or nothing when the topic ID changed.
-%% KEYS: meta, log. ARGV: topic ID, cursor, count.
+%% KEYS: meta, log. ARGV: topic, topic ID, cursor, count.
 -define(PAGE,
     ~"""
-local meta = redis.call('HMGET', KEYS[1], 'id', 'next')
-if meta[1] ~= ARGV[1] then
+local meta = redis.call('HMGET', KEYS[1], 'id:' .. ARGV[1], 'next:' .. ARGV[1])
+if meta[1] ~= ARGV[2] then
   return {}
 end
-return {meta[2] - 1, redis.call('XRANGE', KEYS[2], '(' .. ARGV[2] .. '-0', '+', 'COUNT', ARGV[3])}
+return {meta[2] - 1, redis.call('XRANGE', KEYS[2], '(' .. ARGV[3] .. '-0', '+', 'COUNT', ARGV[4])}
 """
 ).
 
@@ -156,27 +168,16 @@ return {0, rows[#rows][1]}
 """
 ).
 
-%% Deletes an unused topic. A used topic loses its `indexed` flag, so that the next append or
-%% subscribe adds it to the topic index again.
-%% KEYS: meta, log, subs, acks.
+%% Deletes the keys and the slab fields of a topic without messages and subscriptions.
+%% KEYS: meta, log, subs, opts, acks. ARGV: topic.
 -define(DROP_TOPIC,
     ~"""
-if redis.call('HLEN', KEYS[3]) == 0 and redis.call('XLEN', KEYS[2]) == 0 then
-  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
-  return 1
+if redis.call('HLEN', KEYS[3]) > 0 or redis.call('XLEN', KEYS[2]) > 0 then
+  return 0
 end
-redis.call('HDEL', KEYS[1], 'indexed')
-return 0
-"""
-).
-
-%% KEYS: meta.
--define(MARK_INDEXED,
-    ~"""
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('HSET', KEYS[1], 'indexed', 1)
-end
-return 0
+redis.call('DEL', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
+redis.call('HDEL', KEYS[1], 'id:' .. ARGV[1], 'next:' .. ARGV[1])
+return 1
 """
 ).
 
@@ -276,14 +277,16 @@ health(Pid) ->
 ]) ->
     {ok, {topic_id(), offset()}}.
 append(Conn, Namespace, Topic, [_ | _] = Messages) ->
-    Keys = [topic_key(Namespace, Topic, meta), topic_key(Namespace, Topic, log)],
+    Keys = [meta_key(Namespace, Topic), topic_key(Namespace, Topic, log)],
     %% An invalid message fails here, before anything is written.
-    Args = [new_id(), length(Messages) | lists:flatmap(fun message_fields/1, Messages)],
-    [Id, First, Indexed] = eval(Conn, append, Keys, Args),
-    ok = ensure_indexed(Conn, Namespace, Topic, Indexed),
+    Fields = lists:flatmap(fun message_fields/1, Messages),
+    [Id, First] = eval(Conn, append, Keys, [Topic, new_id(), length(Messages) | Fields]),
     {ok, {to_int(Id), to_int(First)}}.
 
--doc "Create a subscription, or keep the progress of an existing one, and return its cursor.".
+-doc """
+Create a subscription, or keep the progress of an existing one, and return its cursor.
+The slab is written first, then the client hash.
+""".
 -spec subscribe(
     connection(),
     namespace(),
@@ -293,11 +296,12 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
     emqx_omp_backend:start_position()
 ) -> {ok, subscription()}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
-    Keys = [topic_key(Namespace, Topic, Suffix) || Suffix <- [meta, subs, acks]],
-    Args = [new_id(), ClientId, new_id(), atom_to_binary(Start)],
-    [Id, SubscriptionId, Cursor, Indexed] = eval(Conn, subscribe, Keys, Args),
-    ok = ensure_indexed(Conn, Namespace, Topic, Indexed),
     Options = emqx_utils_json:encode(SubOpts),
+    Keys = [
+        meta_key(Namespace, Topic) | [topic_key(Namespace, Topic, S) || S <- [subs, opts, acks]]
+    ],
+    Args = [Topic, new_id(), ClientId, new_id(), atom_to_binary(Start), Options],
+    [Id, SubscriptionId, Cursor] = eval(Conn, subscribe, Keys, Args),
     {ok, _} = query(Conn, [<<"HSET">>, client_key(Namespace, ClientId), Topic, Options]),
     {ok, #{
         subscription_id => to_int(SubscriptionId), topic_id => to_int(Id), cursor => to_int(Cursor)
@@ -307,8 +311,8 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
 -spec subscription_cursor(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     {ok, subscription() | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
-    Keys = [topic_key(Namespace, Topic, Suffix) || Suffix <- [meta, subs, acks]],
-    case eval(Conn, subscription_cursor, Keys, [ClientId]) of
+    Keys = [meta_key(Namespace, Topic) | [topic_key(Namespace, Topic, S) || S <- [subs, acks]]],
+    case eval(Conn, subscription_cursor, Keys, [Topic, ClientId]) of
         [Id, SubscriptionId, Cursor] ->
             {ok, #{
                 subscription_id => to_int(SubscriptionId),
@@ -326,13 +330,14 @@ restore(Conn, Namespace, ClientId) ->
     {ok, Fields} = query(Conn, [<<"HGETALL">>, client_key(Namespace, ClientId)]),
     {ok, pairs(Fields)}.
 
--doc "Delete the subscription of a client to a topic, first from the client index.".
+-doc "Delete the subscription of a client to a topic, first from the slab, then from the client hash.".
 -spec unsubscribe(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     {ok, non_neg_integer()}.
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
+    Keys = [topic_key(Namespace, Topic, S) || S <- [subs, opts, acks]],
+    Removed = to_int(eval(Conn, unsubscribe, Keys, [ClientId])),
     {ok, _} = query(Conn, [<<"HDEL">>, client_key(Namespace, ClientId), Topic]),
-    Keys = [topic_key(Namespace, Topic, subs), topic_key(Namespace, Topic, acks)],
-    {ok, to_int(eval(Conn, unsubscribe, Keys, [ClientId]))}.
+    {ok, Removed}.
 
 -doc "Save progress of an existing subscription without moving it backwards.".
 -spec checkpoint(connection(), topic_ref(), subscription_id(), offset()) ->
@@ -352,8 +357,8 @@ topic was dropped or created again with another ID.
 -spec page(connection(), topic_ref(), offset(), pos_integer()) ->
     {ok, [emqx_omp_backend:page_row()]}.
 page(Conn, {Namespace, Topic, Id}, Cursor, Count) ->
-    Keys = [topic_key(Namespace, Topic, meta), topic_key(Namespace, Topic, log)],
-    case eval(Conn, page, Keys, [Id, Cursor, Count]) of
+    Keys = [meta_key(Namespace, Topic), topic_key(Namespace, Topic, log)],
+    case eval(Conn, page, Keys, [Topic, Id, Cursor, Count]) of
         [] ->
             {ok, []};
         [Tip0, []] ->
@@ -364,31 +369,48 @@ page(Conn, {Namespace, Topic, Id}, Cursor, Count) ->
     end.
 
 -doc """
-Return up to `Limit` topics of a namespace after `After` in byte order of the topic names.
+Return the topics of the namespace from the cursor `{Slab, ScanCursor}` on, about `Limit` at a
+time, and the next cursor. Cleanup walks the slabs one after another.
 Every topic may be dropped: the drop script checks that it is unused.
-Index members without topic keys are removed from the index instead.
 """.
--spec topics(connection(), namespace(), topic_ref() | undefined, pos_integer()) ->
-    {ok, [{topic_ref(), offset(), true}]}.
-topics(Conn, Namespace, After, Limit) ->
-    Min =
-        case After of
-            undefined -> <<"-">>;
-            {_, AfterTopic, _} -> <<"(", AfterTopic/binary>>
-        end,
-    {ok, Topics} = query(Conn, [
-        <<"ZRANGEBYLEX">>, index_key(Namespace), Min, <<"+">>, <<"LIMIT">>, 0, Limit
+-spec topics(connection(), namespace(), {0..?SLABS, binary()} | undefined, pos_integer()) ->
+    {ok, {[{topic_ref(), offset(), true}], {0..?SLABS, binary()} | done}}.
+topics(Conn, Namespace, undefined, Limit) ->
+    topics(Conn, Namespace, {0, <<"0">>}, Limit);
+topics(Conn, Namespace, {Slab, ScanCursor}, Limit) ->
+    Key = slab_key(Namespace, Slab, <<"meta">>),
+    {ok, [NextScan, Fields]} = query(Conn, [
+        <<"HSCAN">>, Key, ScanCursor, <<"MATCH">>, <<"id:*">>, <<"COUNT">>, Limit
     ]),
-    {ok, lists:filtermap(fun(Topic) -> topic(Conn, Namespace, Topic) end, Topics)}.
+    Ids = [{Topic, Id} || {<<"id:", Topic/binary>>, Id} <- pairs(Fields)],
+    Topics =
+        case Ids of
+            [] ->
+                [];
+            _ ->
+                NextFields = [<<"next:", Topic/binary>> || {Topic, _} <- Ids],
+                {ok, Nexts} = query(Conn, [<<"HMGET">>, Key | NextFields]),
+                [
+                    {{Namespace, Topic, to_int(Id)}, to_int(Next), true}
+                 || {{Topic, Id}, Next} <- lists:zip(Ids, Nexts), is_binary(Next)
+                ]
+        end,
+    Next =
+        case NextScan of
+            <<"0">> when Slab + 1 =:= ?SLABS -> done;
+            <<"0">> -> {Slab + 1, <<"0">>};
+            _ -> {Slab, NextScan}
+        end,
+    {ok, {Topics, Next}}.
 
--doc """
-Delete the topic keys when the topic has no messages and no subscriptions.
-The topic leaves the index first. A topic that is still used goes back to the index, and loses
-its `indexed` flag, so that the next append or subscribe repairs a missed return.
-""".
+-doc "Delete the keys and slab fields of a topic that has no messages and no subscriptions.".
 -spec drop_topic(connection(), topic_ref()) -> {ok, non_neg_integer()}.
 drop_topic(Conn, {Namespace, Topic, _Id}) ->
-    do_drop_topic(Conn, Namespace, Topic).
+    Keys = [
+        meta_key(Namespace, Topic)
+        | [topic_key(Namespace, Topic, S) || S <- [log, subs, opts, acks]]
+    ],
+    {ok, to_int(eval(Conn, drop_topic, Keys, [Topic]))}.
 
 -doc """
 Return the first offset that is not older than `Oldest`, or `Next` when all are older.
@@ -473,8 +495,7 @@ scripts() ->
         {unsubscribe, ?UNSUBSCRIBE},
         {page, ?PAGE},
         {age_cutoff, ?AGE_CUTOFF},
-        {drop_topic, ?DROP_TOPIC},
-        {mark_indexed, ?MARK_INDEXED}
+        {drop_topic, ?DROP_TOPIC}
     ].
 
 command({cluster, Name}, Command) -> eredis_cluster:q(Name, Command);
@@ -495,35 +516,6 @@ eval(Conn, Name, Keys, Args) ->
             Result;
         {error, Reason} ->
             error({redis, Reason})
-    end.
-
--doc "Add a new topic to the namespace index and mark it, unless it is already marked.".
-ensure_indexed(_Conn, _Namespace, _Topic, <<"1">>) ->
-    ok;
-ensure_indexed(Conn, Namespace, Topic, <<"0">>) ->
-    {ok, _} = query(Conn, [<<"ZADD">>, index_key(Namespace), 0, Topic]),
-    _ = eval(Conn, mark_indexed, [topic_key(Namespace, Topic, meta)], []),
-    ok.
-
-do_drop_topic(Conn, Namespace, Topic) ->
-    {ok, _} = query(Conn, [<<"ZREM">>, index_key(Namespace), Topic]),
-    Keys = [topic_key(Namespace, Topic, Suffix) || Suffix <- [meta, log, subs, acks]],
-    case to_int(eval(Conn, drop_topic, Keys, [])) of
-        1 ->
-            {ok, 1};
-        0 ->
-            ok = ensure_indexed(Conn, Namespace, Topic, <<"0">>),
-            {ok, 0}
-    end.
-
--doc "Return the topic reference and next offset, or drop an index member without keys.".
-topic(Conn, Namespace, Topic) ->
-    case query(Conn, [<<"HMGET">>, topic_key(Namespace, Topic, meta), <<"id">>, <<"next">>]) of
-        {ok, [Id, Next]} when is_binary(Id), is_binary(Next) ->
-            {true, {{Namespace, Topic, to_int(Id)}, to_int(Next), true}};
-        {ok, _} ->
-            {ok, _} = do_drop_topic(Conn, Namespace, Topic),
-            false
     end.
 
 message_fields(#{
@@ -609,15 +601,24 @@ new_id() ->
     <<_:2, Id:62>> = crypto:strong_rand_bytes(8),
     max(1, Id).
 
+-doc "Return a key of a topic in its slab, such as `omp:{Tag}:log:<topic>`.".
 topic_key(Namespace, Topic, Suffix) ->
-    key([emqx_base62:encode(Namespace), $., emqx_base62:encode(Topic)], atom_to_binary(Suffix)).
+    slab_key(Namespace, slab(Namespace, Topic), [atom_to_binary(Suffix), $:, Topic]).
+
+meta_key(Namespace, Topic) ->
+    slab_key(Namespace, slab(Namespace, Topic), <<"meta">>).
+
+slab(Namespace, Topic) ->
+    erlang:crc32([Namespace, 0, Topic]) rem ?SLABS.
+
+-doc """
+Build a key with the hash tag of a slab. The base62 alphabet has no braces, colons or dots, and
+the topic follows the tag, so a topic cannot change the slot of its keys.
+""".
+slab_key(Namespace, Slab, Suffix) ->
+    Tag = [emqx_base62:encode(Namespace), $., integer_to_binary(Slab)],
+    iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix]).
 
 client_key(Namespace, ClientId) ->
-    key([emqx_base62:encode(Namespace), $., emqx_base62:encode(ClientId)], <<"client">>).
-
-index_key(Namespace) ->
-    key(emqx_base62:encode(Namespace), <<"topics">>).
-
--doc "Build a key with a hash tag. The base62 alphabet has no braces, colons or dots.".
-key(Tag, Suffix) ->
-    iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix]).
+    Tag = [emqx_base62:encode(Namespace), $., emqx_base62:encode(ClientId)],
+    iolist_to_binary([<<"omp:{">>, Tag, <<"}:client">>]).

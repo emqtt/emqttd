@@ -136,9 +136,10 @@
 -callback checkpoint(connection(), topic_ref(), subscription_id(), offset()) ->
     result(non_neg_integer()).
 -callback page(connection(), topic_ref(), offset(), pos_integer()) -> result([page_row()]).
-%% Returns the topics after `After` with their next offsets and whether they may be dropped.
--callback topics(connection(), namespace(), After :: topic_ref() | undefined, pos_integer()) ->
-    result([{topic_ref(), offset(), IsExpired :: boolean()}]).
+%% Returns up to about `Limit` topics from `Cursor` on, with their next offsets and whether they
+%% may be dropped, and the cursor of the next call or `done`. The first call passes `undefined`.
+-callback topics(connection(), namespace(), Cursor :: term() | undefined, Limit :: pos_integer()) ->
+    result({[{topic_ref(), offset(), IsExpired :: boolean()}], Next :: term() | done}).
 %% Deletes the topic if it may be dropped and has no messages and no subscriptions.
 -callback drop_topic(connection(), topic_ref()) -> result(non_neg_integer()).
 -callback age_cutoff(connection(), topic_ref(), offset(), integer()) -> result(offset()).

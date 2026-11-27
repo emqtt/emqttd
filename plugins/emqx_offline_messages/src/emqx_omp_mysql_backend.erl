@@ -210,17 +210,18 @@ page(Conn, {_Namespace, _Topic, TopicId}, Cursor, Count) ->
     {ok, [normalize_row(Row) || Row <- Rows]}.
 
 -doc "Enumerate the namespace's topics in topic ID order and tell whether their lease ended.".
--spec topics(connection(), namespace(), topic_ref() | undefined, pos_integer()) ->
-    {ok, [{topic_ref(), offset(), boolean()}]}.
-topics(Conn, Namespace, After, Limit) ->
+-spec topics(connection(), namespace(), topic_id() | undefined, pos_integer()) ->
+    {ok, {[{topic_ref(), offset(), boolean()}], topic_id() | done}}.
+topics(Conn, Namespace, Cursor, Limit) ->
     {ok, Rows} = query(Conn, """
     SELECT topic, topic_id, next_offset, deadline < UNIX_TIMESTAMP() FROM mqtt_omp_topic
     WHERE namespace = ? AND topic_id > ? ORDER BY topic_id LIMIT ?
-    """, [Namespace, after_id(After), Limit]),
-    {ok, [
+    """, [Namespace, after_id(Cursor), Limit]),
+    Topics = [
         {{Namespace, Topic, Id}, Next, IsExpired =:= 1}
      || {Topic, Id, Next, IsExpired} <- Rows
-    ]}.
+    ],
+    {ok, {Topics, next_cursor(Rows, Limit)}}.
 
 -doc "Delete the topic row if its lease ended and it has no messages and no subscriptions.".
 -spec drop_topic(connection(), topic_ref()) -> {ok, non_neg_integer()}.
@@ -356,7 +357,11 @@ literal needs no escaping in any `sql_mode` or connection character set.
 sql_bin(Bin) when is_binary(Bin) -> ["FROM_BASE64('", base64:encode(Bin), "')"].
 
 after_id(undefined) -> 0;
-after_id({_Namespace, _Topic, Id}) -> Id.
+after_id(Id) when is_integer(Id) -> Id.
+
+-doc "Return the topic ID to continue after, or `done` after a short batch.".
+next_cursor(Rows, Limit) when length(Rows) < Limit -> done;
+next_cursor(Rows, _Limit) -> element(2, lists:last(Rows)).
 
 retain_value(true) -> 1;
 retain_value(false) -> 0.

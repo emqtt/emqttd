@@ -76,7 +76,7 @@ t_legacy_conversion(Config) ->
         (calendar:datetime_to_gregorian_seconds({{2026, 11, 6}, {0, 0, 0}}) - 62167219200) * 1000,
     %% The exact topic has two messages. The wildcard filter's topic row has none.
     TopicRef = fun(Namespace) ->
-        {ok, Topics} = emqx_omp_mysql_backend:topics(Conn, Namespace, undefined, 10),
+        {ok, {Topics, done}} = emqx_omp_mysql_backend:topics(Conn, Namespace, undefined, 10),
         [Ref] = [Ref || {Ref, 3, _} <- Topics],
         Ref
     end,

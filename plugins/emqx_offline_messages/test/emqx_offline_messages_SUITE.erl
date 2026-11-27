@@ -103,10 +103,24 @@ connect(#{backend := Backend} = Parsed) ->
         {ok, Conn, #{supervisees := _}} -> Conn
     end.
 
--doc "Return a key of the Redis backend, built the same way as the backend builds it.".
-redis_key(Config, Name, Suffix) ->
-    Tag = [emqx_base62:encode(?config(namespace, Config)), $., emqx_base62:encode(Name)],
-    iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix]).
+-doc "Return a topic key of the Redis backend, built the same way as the backend builds it.".
+redis_key(Config, Topic, Suffix) ->
+    Namespace = ?config(namespace, Config),
+    Slab = erlang:crc32([Namespace, 0, Topic]) rem 64,
+    Tag = [emqx_base62:encode(Namespace), $., integer_to_binary(Slab)],
+    iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix, $:, Topic]).
+
+-doc "Return all topics of a namespace, following the cursor of `topics/4` to the end.".
+all_topics(Config, Namespace) ->
+    all_topics(Config, Namespace, undefined, []).
+
+all_topics(Config, Namespace, Cursor, Acc) ->
+    Backend = ?config(backend, Config),
+    {ok, {Topics, Next}} = Backend:topics(?config(db, Config), Namespace, Cursor, 100),
+    case Next of
+        done -> lists:append(lists:reverse([Topics | Acc]));
+        _ -> all_topics(Config, Namespace, Next, [Topics | Acc])
+    end.
 
 redis(Config, Command) ->
     {ok, Result} = emqx_omp_redis_backend:query(?config(db, Config), Command),
@@ -545,7 +559,7 @@ t_topic_lease(Config) ->
     LeasedRef = {Namespace, <<"offline/leased">>, Leased},
     {ok, 1} = Backend:trim(Conn, LeasedRef, 2, 10),
     expire_topics(Config, [<<"offline/unused">>, <<"offline/message">>, <<"offline/subscribed">>]),
-    {ok, Topics0} = Backend:topics(Conn, Namespace, undefined, 100),
+    Topics0 = all_topics(Config, Namespace),
     ?assertEqual(
         [{Unused, true}, {WithMessage, true}, {Subscribed, true}, {Leased, false}],
         [{Id, IsExpired} || {{_, _, Id}, _Next, IsExpired} <- Topics0]
@@ -563,7 +577,7 @@ t_topic_lease(Config) ->
         Conn, Namespace, <<"c">>, <<"offline/subscribed">>, #{qos => 1}, earliest
     ),
     {ok, {WithMessage, 2}} = Backend:append(Conn, Namespace, <<"offline/message">>, [Msg]),
-    {ok, Topics1} = Backend:topics(Conn, Namespace, undefined, 100),
+    Topics1 = all_topics(Config, Namespace),
     ?assertEqual(
         [{WithMessage, false}, {Subscribed, false}],
         [
@@ -584,7 +598,7 @@ t_topic_cleanup(Config) ->
     expire_topics(Config, [Topic]),
     %% Run the cleanup job often and wait until it deletes the row.
     restart_with(Config, #{<<"retention">> => #{<<"interval">> => 100}}),
-    ?retry(100, 50, ?assertEqual({ok, []}, Backend:topics(Conn, Namespace, undefined, 100))).
+    ?retry(100, 50, ?assertEqual([], all_topics(Config, Namespace))).
 
 -doc "End the topic leases by moving their deadlines to the past.".
 expire_topics(Config, Topics) ->
@@ -1830,9 +1844,7 @@ t_retention_namespace(Config) ->
         Conn, OtherNamespace, <<"other">>, Topic, #{qos => 1}, earliest
     ),
     %% Clean the current namespace and check that the other namespace is unaffected.
-    {ok, [{{Namespace, Topic, _} = Ref, 3, _IsExpired}]} = Backend:topics(
-        Conn, Namespace, undefined, 100
-    ),
+    [{{Namespace, Topic, _} = Ref, 3, _IsExpired}] = all_topics(Config, Namespace),
     {ok, 1} = Backend:trim(Conn, Ref, 2, 1000),
     ?assertEqual([{2, <<"two">>}], messages(Config, Topic)),
     ?assertEqual([{1, <<"other-one">>}, {2, <<"other-two">>}], messages(OtherConfig, Topic)),

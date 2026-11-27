@@ -226,18 +226,19 @@ page(Conn, {_Namespace, _Topic, TopicId}, Cursor, Count) ->
     """, [TopicId, Cursor, Count]).
 
 -doc """
-Return up to `Limit` topics of a namespace after `After` in topic ID order, with their next
-offsets and whether their lease ended.
+Return up to `Limit` topics of a namespace after the topic ID `Cursor`, in topic ID order, with
+their next offsets and whether their lease ended, and the topic ID to continue after.
 """.
--spec topics(epgsql:connection(), namespace(), topic_ref() | undefined, pos_integer()) ->
-    {ok, [{topic_ref(), Next :: offset(), IsExpired :: boolean()}]}.
-topics(Conn, Namespace, After, Limit) ->
+-spec topics(epgsql:connection(), namespace(), topic_id() | undefined, pos_integer()) ->
+    {ok, {[{topic_ref(), Next :: offset(), IsExpired :: boolean()}], topic_id() | done}}.
+topics(Conn, Namespace, Cursor, Limit) ->
     {ok, Rows} = query(Conn, """
     SELECT topic, topic_id, next_offset, deadline < extract(epoch FROM now())::bigint
     FROM mqtt_omp_topic
     WHERE namespace = $1 AND topic_id > $2 ORDER BY topic_id LIMIT $3
-    """, [Namespace, after_id(After), Limit]),
-    {ok, [{{Namespace, Topic, Id}, Next, IsExpired} || {Topic, Id, Next, IsExpired} <- Rows]}.
+    """, [Namespace, after_id(Cursor), Limit]),
+    Topics = [{{Namespace, Topic, Id}, Next, IsExpired} || {Topic, Id, Next, IsExpired} <- Rows],
+    {ok, {Topics, next_cursor(Rows, Limit)}}.
 
 -doc "Delete the topic row if its lease ended and it has no messages and no subscriptions.".
 -spec drop_topic(epgsql:connection(), topic_ref()) -> {ok, non_neg_integer()}.
@@ -328,7 +329,11 @@ ensure_topic(Conn, Namespace, Topic) ->
     end.
 
 after_id(undefined) -> 0;
-after_id({_Namespace, _Topic, Id}) -> Id.
+after_id(Id) when is_integer(Id) -> Id.
+
+-doc "Return the topic ID to continue after, or `done` after a short batch.".
+next_cursor(Rows, Limit) when length(Rows) < Limit -> done;
+next_cursor(Rows, _Limit) -> element(2, lists:last(Rows)).
 
 -doc "Delete a retained prefix in bounded offset ranges and count the removed rows.".
 trim_range(_Conn, _TopicId, Min, Max, _Batch, Removed) when Min > Max ->

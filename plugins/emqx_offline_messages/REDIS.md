@@ -49,21 +49,41 @@ Set `cacertfile`, or configure `node.trusted_certs`.
 
 ## Storage
 
-All keys of one topic share the hash tag `{<namespace>.<topic>}`, where both names are encoded in
-base62. Every operation on a topic runs as one Lua script on one Redis Cluster slot.
+Each topic belongs to one of 64 slabs of its namespace, chosen by the CRC32 of the namespace,
+a zero byte and the topic. All keys of a slab share the hash tag `{<namespace>.<slab>}`, with
+the namespace encoded in base62. Every operation on a topic runs as one Lua script on one
+Redis Cluster slot. Scripts are run by their SHA-1 hash and sent again when a node does not
+have them.
 
 | Key | Type | Content |
 | --- | --- | --- |
-| `omp:{<namespace>.<topic>}:meta` | Hash | Topic ID and next offset |
-| `omp:{<namespace>.<topic>}:log` | Stream | One entry per message, with the entry ID `<offset>-0` |
-| `omp:{<namespace>.<topic>}:subs` | Hash | Subscription ID of each client |
-| `omp:{<namespace>.<topic>}:acks` | Sorted set | Acknowledged offset of each subscription |
-| `omp:{<namespace>.<client ID>}:client` | Hash | Subscribed topics and options of a client |
-| `omp:{<namespace>}:topics` | Sorted set | Topics of the namespace, for cleanup |
+| `omp:{<namespace>.<slab>}:meta` | Hash | `id:<topic>` (topic ID) and `next:<topic>` (next offset) of each topic in the slab |
+| `omp:{<namespace>.<slab>}:log:<topic>` | Stream | One entry per message, with the entry ID `<offset>-0` |
+| `omp:{<namespace>.<slab>}:subs:<topic>` | Hash | Subscription ID of each client |
+| `omp:{<namespace>.<slab>}:opts:<topic>` | Hash | Subscription options of each client |
+| `omp:{<namespace>.<slab>}:acks:<topic>` | Sorted set | Acknowledged offset of each subscription |
+| `omp:{<namespace>.<client ID>}:client` | Hash | Subscription options of each topic of a client, for restore on connect |
 
-Subscribe and unsubscribe write the topic keys and the client key in two steps. Cleanup lists
-the topics of the namespace, trims their streams and deletes topics without messages and
-subscriptions. A topic that is created again gets a new topic ID and starts at offset 1.
+Cleanup walks the `meta` hashes of the 64 slabs, trims the streams and deletes topics without
+messages and subscriptions. A topic that is created again gets a new topic ID and starts at
+offset 1.
+
+Subscribe and unsubscribe write the slab first and the client hash second. A failure between
+the two writes leaves a subscription in the slab that restore does not return, and that keeps
+the topic from being deleted until the client unsubscribes from it again.
+
+### Rebuilding the client hashes
+
+The slabs hold every subscription with its options. To rebuild the client hashes of a namespace
+after a data loss or a failed write, for each slab `0..63` of the namespace:
+
+1. List the topics of the slab: `HSCAN omp:{<namespace>.<slab>}:meta 0 MATCH id:*`, until the
+   cursor returns to `0`. Each field `id:<topic>` names a topic.
+2. Read the options of the topic's subscriptions: `HGETALL omp:{<namespace>.<slab>}:opts:<topic>`.
+3. For each client ID and options, write
+   `HSET omp:{<namespace>.<base62(client ID)>}:client <topic> <options>`.
+
+The plugin does not run this procedure.
 
 ## Failures
 
