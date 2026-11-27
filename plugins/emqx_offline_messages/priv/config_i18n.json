@@ -251,64 +251,11 @@
         "zh": "要持久化的主题"
     },
     "$redis_topics_desc": {
-        "en": "Topic filters for topics to persist, separated by commas",
-        "zh": "要持久化的主题过滤器，用逗号分隔"
+        "en": "Topic filters of the QoS 1/2 messages to store",
+        "zh": "要存储的 QoS 1/2 消息的主题过滤器"
     },
-    "$redis_pool_size_label": {
-        "en": "Redis Pool Size",
-        "zh": "Redis 连接池大小"
-    },
-    "$redis_pool_size_desc": {
-        "en": "Redis connection pool size",
-        "zh": "Redis 连接池大小"
-    },
-    "$redis_message_key_prefix_label": {
-        "en": "Redis Message Key Prefix",
-        "zh": "Redis 消息键前缀"
-    },
-    "$redis_message_key_prefix_desc": {
-        "en": "Prefix for message keys in Redis",
-        "zh": "Redis 中消息键的前缀"
-    },
-    "$redis_subscription_key_prefix_label": {
-        "en": "Redis Subscription Key Prefix",
-        "zh": "Redis 订阅键前缀"
-    },
-    "$redis_subscription_key_prefix_desc": {
-        "en": "Prefix for subscription keys in Redis",
-        "zh": "Redis 中订阅键的前缀"
-    },
-    "$redis_message_ttl_label": {
-        "en": "Redis Message TTL",
-        "zh": "Redis 消息存活时间"
-    },
-    "$redis_message_ttl_desc": {
-        "en": "Time to live for messages in seconds",
-        "zh": "消息的存活时间（秒）"
-    },
-    "$redis_batch_size_label": {
-        "en": "Redis Batch Size",
-        "zh": "Redis 批量大小"
-    },
-    "$redis_batch_size_desc": {
-        "en": "Number of messages to batch before writing",
-        "zh": "写入前批量处理的消息数量"
-    },
-    "$redis_batch_time_label": {
-        "en": "Redis Batch Time",
-        "zh": "Redis 批量时间"
-    },
-    "$redis_batch_time_desc": {
-        "en": "Maximum time in milliseconds to wait before writing a batch",
-        "zh": "写入批量数据前等待的最大时间（毫秒）"
-    },
-    "$redis_query_mode_label": {
-        "en": "Redis Query Mode",
-        "zh": "Redis 查询模式"
-    },
-    "$redis_query_mode_desc": {
-        "en": "Query mode (Sync/Async)",
-        "zh": "查询模式 (同步/异步)"
+    "$redis_async_batched_desc": {
+        "en": "Acknowledge QoS 1/2 publishes after buffer admission, before Redis stores them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
     },
     "$redis_ssl_enable_label": {
         "en": "Redis SSL Enable",

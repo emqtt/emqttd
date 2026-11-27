@@ -354,18 +354,6 @@
             }
           },
           {
-            "name": "pool_size",
-            "type": "int",
-            "default": 8,
-            "$ui": {
-              "component": "input-number",
-              "required": true,
-              "label": "$redis_pool_size_label",
-              "description": "$redis_pool_size_desc",
-              "importance": "low"
-            }
-          },
-          {
             "name": "username",
             "type": "string",
             "default": "",
@@ -387,64 +375,69 @@
               "description": "$redis_password_desc"
             }
           },
-          {
-            "name": "message_key_prefix",
-            "type": "string",
-            "default": "mqtt:msg",
-            "$ui": {
-              "component": "input",
-              "required": true,
-              "label": "$redis_message_key_prefix_label",
-              "description": "$redis_message_key_prefix_desc",
-              "importance": "low"
-            }
-          },
-          {
-            "name": "subscription_key_prefix",
-            "type": "string",
-            "default": "mqtt:sub",
-            "$ui": {
-              "component": "input",
-              "required": true,
-              "label": "$redis_subscription_key_prefix_label",
-              "description": "$redis_subscription_key_prefix_desc",
-              "importance": "low"
-            }
-          },
-          {
-            "name": "message_ttl",
-            "type": "int",
-            "default": 7200,
-            "$ui": {
-              "component": "input-number",
-              "required": true,
-              "label": "$redis_message_ttl_label",
-              "description": "$redis_message_ttl_desc"
-            }
-          },
-          {
-            "name": "batch_size",
-            "type": "int",
-            "default": 1,
-            "$ui": {
-              "component": "input-number",
-              "required": true,
-              "label": "$redis_batch_size_label",
-              "description": "$redis_batch_size_desc"
-            }
-          },
-          {
-            "name": "batch_time",
-            "type": "int",
-            "default": 100,
-            "$ui": {
-              "component": "input-number",
-              "required": true,
-              "label": "$redis_batch_time_label",
-              "description": "$redis_batch_time_desc",
-              "importance": "low"
-            }
-          },
+          {"name": "namespace", "type": "string", "default": "",
+           "$ui": {"component": "input", "label": "$postgresql_namespace_label"}},
+          {"name": "async_batched", "type": "boolean", "default": false,
+           "$ui": {"component": "switch", "label": "$postgresql_async_batched_label", "description": "$redis_async_batched_desc"}},
+          {"name": "max_topic_length", "type": "int", "default": 1024,
+           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label"}},
+          {"name": "new_subscription_start", "type": "string", "default": "earliest",
+           "$ui": {"component": "select", "label": "$postgresql_new_subscription_start_label",
+                   "options": [{"label": "earliest", "value": "earliest"}, {"label": "latest", "value": "latest"}]}},
+          {"name": "query_timeout", "type": "int", "default": 5000,
+           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label"}},
+          {"name": "message_publish_pool_size", "type": "int", "default": 8,
+           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label"}},
+          {"name": "message_read_pool_size", "type": "int", "default": 8,
+           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label"}},
+          {"name": "subscription_meta_pool_size", "type": "int", "default": 8,
+           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label"}},
+          {"name": "writer", "default": {}, "$ui": {"label": "$postgresql_writer_label"}, "type": {
+            "type": "record", "name": "RedisWriterRecord", "fields": [
+              {"name": "pool_size", "type": "int", "default": 4,
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label"}},
+              {"name": "min_flush_timeout", "type": "int", "default": 5,
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label"}},
+              {"name": "max_flush_timeout", "type": "int", "default": 50,
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label"}},
+              {"name": "flush_max_messages", "type": "int", "default": 1000,
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label"}},
+              {"name": "flush_max_bytes", "type": "int", "default": 1048576,
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
+              {"name": "call_timeout", "type": "int", "default": 5000,
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label"}}
+            ]
+          }},
+          {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {
+            "type": "record", "name": "RedisReadRecord", "fields": [
+              {"name": "page_max_messages", "type": "int", "default": 100,
+               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label"}},
+              {"name": "reorder_max_distance", "type": "int", "default": 32,
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label"}},
+              {"name": "reorder_timeout", "type": "int", "default": 50,
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label"}},
+              {"name": "idle_poll_interval", "type": "int", "default": 30000,
+               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label"}}
+            ]
+          }},
+          {"name": "checkpoint", "default": {}, "$ui": {"label": "$postgresql_checkpoint_label"}, "type": {
+            "type": "record", "name": "RedisCheckpointRecord", "fields": [
+              {"name": "interval", "type": "int", "default": 5000,
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label"}},
+              {"name": "max_pending", "type": "int", "default": 100,
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label"}}
+            ]
+          }},
+          {"name": "retention", "default": {}, "$ui": {"label": "$postgresql_retention_label"}, "type": {
+            "type": "record", "name": "RedisRetentionRecord", "fields": [
+              {"name": "max_age", "type": "long", "default": 604800000,
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label"}},
+              {"name": "max_messages", "type": "long", "default": 1000000,
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label"}},
+              {"name": "interval", "type": "int", "default": 60000,
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label"}}
+            ]
+          }},
           {
             "name": "ssl",
             "type": {
@@ -509,7 +502,7 @@
                 {
                   "name": "verify",
                   "type": "string",
-                  "default": "verify_none",
+                  "default": "verify_peer",
                   "$ui": {
                     "component": "select",
                     "required": false,

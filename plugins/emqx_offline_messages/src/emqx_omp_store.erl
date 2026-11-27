@@ -68,11 +68,16 @@ pool_specs(
         pool_spec(?SUBSCRIPTION_META_POOL, Meta, Config)
     ].
 
--doc "Open a backend connection. The pools call this to start workers.".
+-doc """
+Open a backend connection. The pools call this to start workers, and add `pool_worker`,
+which names the worker, to the configuration.
+""".
 -spec connect(config() | [{config, config()} | term()]) ->
     {ok, connection()} | {ok, connection(), #{supervisees := [pid()]}} | error().
 connect(Options) when is_list(Options) ->
-    connect(proplists:get_value(config, Options));
+    Config = proplists:get_value(config, Options),
+    Worker = {proplists:get_value(pool, Options), proplists:get_value(ecpool_worker_id, Options)},
+    connect(Config#{pool_worker => Worker});
 connect(#{backend := Backend} = Config) ->
     Backend:connect(Config).
 
@@ -267,7 +272,9 @@ decode(
 
 pool_spec(Role, Size, Config) ->
     Pool = pool(Role, Config),
-    Options = [{pool_size, Size}, {pool_type, hash}, {auto_reconnect, 1}, {config, Config}],
+    Options = [
+        {pool_size, Size}, {pool_type, hash}, {auto_reconnect, 1}, {pool, Pool}, {config, Config}
+    ],
     ecpool:pool_spec(Pool, Pool, ?MODULE, Options).
 
 -doc "Run a statement on the pool worker selected by `Key` and wait for the result.".

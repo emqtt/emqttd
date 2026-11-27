@@ -1,14 +1,14 @@
 # Offline Messages
 
 This plugin stores messages in an external database and replays them to subscribers.
-MySQL and PostgreSQL store matching QoS 1/2 publishes and track independent progress for each client.
-Redis stores selected QoS 1/2 messages for offline replay.
+All backends store matching QoS 1/2 publishes, deliver them in per-topic order, and track
+independent progress for each client.
 
 Supported backends:
 
-- [MySQL](MYSQL.md), with ordered live delivery and replay, and independent progress for each client
-- Redis
-- [PostgreSQL](POSTGRESQL.md), with ordered live delivery and replay, and independent progress for each client
+- [MySQL](MYSQL.md)
+- [PostgreSQL](POSTGRESQL.md)
+- [Redis](REDIS.md), as a single server, with Sentinel, or as a Redis Cluster
 
 ## Configuration
 
@@ -49,8 +49,4 @@ See [MySQL](MYSQL.md) for requirements and conversion from the legacy tables.
 
 ### Redis
 
-Redis uses hashes and sorted sets under the `mqtt:sub:*` and `mqtt:msg:*` key spaces.
-
-- Subscription state is stored in hashes keyed by client ID.
-- Message payloads are stored in hashes keyed by message ID.
-- Topic indexes are stored in sorted sets keyed by topic.
+Redis needs no schema. The keys are under `omp:*`. See [Redis](REDIS.md).

@@ -102,7 +102,7 @@ validate_backends(Config) ->
 health_check(Config) ->
     Checks = [
         {<<"mysql">>, fun(Conf) -> emqx_omp:on_health_check(mysql, Conf) end},
-        {<<"redis">>, fun emqx_offline_messages_redis:on_health_check/1},
+        {<<"redis">>, fun(Conf) -> emqx_omp:on_health_check(redis, Conf) end},
         {<<"postgresql">>, fun(Conf) -> emqx_omp:on_health_check(postgresql, Conf) end}
     ],
     Statuses = emqx_utils:pmap(
@@ -157,7 +157,6 @@ on_health_check() ->
 
 init([]) ->
     erlang:process_flag(trap_exit, true),
-    ok = init_metrics(),
     ok = handle_on_config_changed(#{}, current_config()),
     {ok, #state{}}.
 
@@ -213,7 +212,7 @@ apply_config_changed(OldConf, NewConf) ->
      || {Id, Module} <- [
             {mysql, emqx_omp_mysql_config},
             {postgresql, emqx_omp_pg_config},
-            {redis, emqx_offline_messages_redis}
+            {redis, emqx_omp_redis_config}
         ]
     ],
     emqx_omp:apply_changes(Changes).
@@ -227,12 +226,6 @@ status_to_error_list({error, Error}) -> [Error].
 name_vsn() ->
     {ok, Vsn} = application:get_key(?PLUGIN_NAME, vsn),
     iolist_to_binary([atom_to_binary(?PLUGIN_NAME), <<"-">>, Vsn]).
-
-init_metrics() ->
-    ?SLOG(info, #{msg => "offline_messages_init_metrics"}),
-    Specs = [{counter, success}, {counter, fail}],
-    ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, message_acked, Specs),
-    ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, session_subscribed, Specs).
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").

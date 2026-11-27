@@ -4,8 +4,7 @@
 -module(emqx_omp).
 -moduledoc """
 Lifecycle and MQTT hooks of the offline message backends.
-The SQL backends share the delivery runtime. Redis keeps its own runtime, and this module
-starts and stops it, and rejects Redis-managed publishes while the runtime is not ready.
+PostgreSQL, MySQL and Redis share the delivery runtime.
 """.
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
@@ -37,17 +36,16 @@ starts and stops it, and rejects Redis-managed publishes while the runtime is no
     on_session/2,
     on_authorize/4,
     on_info/3,
-    guard_publish/1,
     on_subscribed/3,
     on_unsubscribed/3
 ]).
 
 -export_type([backend_id/0, config/0, update/0]).
 
--define(SQL_BACKENDS, [postgresql, mysql]).
+-define(BACKENDS, [postgresql, mysql, redis]).
 
 -type backend_id() :: postgresql | mysql | redis.
--type config() :: emqx_omp_backend:config() | emqx_offline_messages_redis:config().
+-type config() :: emqx_omp_backend:config().
 %% A changed backend with its new configuration, or `undefined` when it is disabled.
 -type update() :: {backend_id(), config() | undefined}.
 
@@ -122,7 +120,7 @@ start_changes(Updates) ->
 
 -doc """
 Start or restart the backend for a parsed `Config`.
-For SQL backends, the config and hooks are active before the runtime starts. Managed QoS 1/2
+The config and hooks are active before the runtime starts. Managed QoS 1/2
 publishes fail until the runtime is running, and they keep failing when the start fails.
 """.
 -spec start(config()) -> ok | {error, {atom(), term()}}.
@@ -140,7 +138,7 @@ stop(BackendId) ->
     [] = start_changes(Updates),
     ok.
 
--doc "Report an unavailable database or an incompatible schema as a failed health check.".
+-doc "Report unavailable storage or an incompatible schema as a failed health check.".
 -spec on_health_check(atom(), map()) -> ok | {error, binary()}.
 on_health_check(BackendId, #{<<"enable">> := true}) ->
     Healthy =
@@ -165,11 +163,11 @@ config(BackendId) ->
         #{} -> undefined
     end.
 
--doc "Return the SQL delivery configurations from one consistent snapshot.".
+-doc "Return the backend configurations from one consistent snapshot.".
 -spec configs() -> [emqx_omp_backend:config()].
 configs() ->
     Configs = configs_map(),
-    [Config || Id <- ?SQL_BACKENDS, #{Id := Config} <- [Configs]].
+    [Config || Id <- ?BACKENDS, #{Id := Config} <- [Configs]].
 
 -doc "Find the backend that owns an exact topic.".
 -spec find(emqx_types:topic()) -> emqx_omp_backend:config() | undefined.
@@ -209,23 +207,6 @@ count(Name, N, #{backend_id := BackendId}) ->
 %%------------------------------------------------------------------------------
 %% Hooks
 %%------------------------------------------------------------------------------
-
--doc "Reject Redis-managed publishes while its runtime is being replaced or failed to start.".
--spec guard_publish(emqx_types:message()) -> {ok | stop, emqx_types:message()}.
-guard_publish(Msg) ->
-    case config(redis) of
-        #{runtime_ready := true} ->
-            {ok, Msg};
-        #{context := #{topic_filters := Filters}} = Config ->
-            case emqx_offline_messages_utils:need_persist_message(Msg, Filters) of
-                true ->
-                    publish_result({error, unavailable}, Msg, Config);
-                false ->
-                    {ok, Msg}
-            end;
-        undefined ->
-            {ok, Msg}
-    end.
 
 -doc "Pass committed wildcard batches to normal session delivery with their matching filter.".
 -spec on_info(emqx_types:clientinfo(), term(), map()) -> {ok, map()}.
@@ -436,7 +417,6 @@ parse_enabled(Parser, #{<<"enable">> := true} = New) -> Parser:parse(New);
 parse_enabled(_Parser, _New) -> undefined.
 
 update_config({BackendId, undefined}, Configs) -> maps:remove(BackendId, Configs);
-update_config({redis, Config}, Configs) -> Configs#{redis => Config#{runtime_ready => false}};
 update_config({BackendId, Config}, Configs) -> Configs#{BackendId => Config}.
 
 configs_map() -> persistent_term:get(?MODULE, #{}).
@@ -461,15 +441,6 @@ update_hooks(_Configs) ->
         hooks()
     ).
 
-stop_runtime(redis) ->
-    case config(redis) of
-        undefined ->
-            ok;
-        #{} = Config ->
-            Configs = configs_map(),
-            persistent_term:put(?MODULE, Configs#{redis := Config#{runtime_ready => false}}),
-            emqx_offline_messages_redis:stop()
-    end;
 stop_runtime(BackendId) ->
     case whereis(emqx_omp_sup) of
         undefined -> ok;
@@ -491,11 +462,7 @@ start_runtime(#{backend_id := BackendId} = Config) ->
             {error, {Class, Reason}}
     end.
 
--doc "Install the schema when requested and check the started database pools.".
-do_start_runtime(#{backend_id := redis} = Config) ->
-    ok = emqx_offline_messages_redis:start(Config),
-    Configs = configs_map(),
-    persistent_term:put(?MODULE, Configs#{redis := Config#{runtime_ready => true}});
+-doc "Install the schema when requested and check the started storage pools.".
 do_start_runtime(#{init_default_schema := Install} = Config) ->
     case Install of
         true -> ok = emqx_omp_store:install(Config);
@@ -506,7 +473,6 @@ do_start_runtime(#{init_default_schema := Install} = Config) ->
 
 hooks() ->
     [
-        {'message.publish', guard_publish, ?HP_HIGHEST + 1},
         {'message.publish', on_publish, ?HP_LOWEST - 1},
         {'message.puback', on_publish_ack, ?HP_LOWEST},
         {'message.pubrec', on_publish_ack, ?HP_LOWEST},

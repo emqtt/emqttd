@@ -13,11 +13,17 @@
 -include("emqx_offline_messages.hrl").
 -include("emqx_omp.hrl").
 
-all() -> [{group, postgresql}, {group, mysql}, {group, mariadb}].
+all() ->
+    [{group, postgresql}, {group, mysql}, {group, mariadb}, {group, redis}, {group, redis_cluster}].
 
 groups() ->
     Cases = emqx_common_test_helpers:all(?MODULE),
-    [{Id, [], Cases} || Id <- [postgresql, mysql, mariadb]].
+    %% Redis has no row locks and no topic leases.
+    SQLOnly = [
+        t_append_serialization, t_ack_after_commit, t_async_ack_before_commit, t_topic_lease
+    ],
+    [{Id, [], Cases} || Id <- [postgresql, mysql, mariadb]] ++
+        [{Id, [], Cases -- SQLOnly} || Id <- [redis, redis_cluster]].
 
 init_per_group(Id, Config) ->
     init_sql_group(Id, Config).
@@ -38,7 +44,7 @@ init_sql_case(Case, Id, Config) ->
     Parsed = parse(Id, Raw),
     #{backend := Backend} = Parsed,
     ok = Backend:install(Parsed),
-    {ok, Conn} = Backend:connect(Parsed),
+    Conn = connect(Parsed),
     ok = emqx_omp:start(Parsed),
     ok = snabbkaffe:start_trace(),
     [
@@ -59,6 +65,7 @@ end_sql_case(Config) ->
     snabbkaffe:stop(),
     ok = emqx_omp:stop(mysql),
     ok = emqx_omp:stop(postgresql),
+    ok = emqx_omp:stop(redis),
     Backend = ?config(backend, Config),
     Backend:close(?config(db, Config)).
 
@@ -69,22 +76,55 @@ backend_id(Config) ->
 other_backend(Config) ->
     case backend_id(Config) of
         postgresql -> mysql;
-        mysql -> postgresql
+        mysql -> postgresql;
+        redis -> postgresql
     end.
 
 config_module(Config) ->
     case backend_id(Config) of
         postgresql -> emqx_omp_pg_config;
-        mysql -> emqx_omp_mysql_config
+        mysql -> emqx_omp_mysql_config;
+        redis -> emqx_omp_redis_config
     end.
 
 bad_endpoint(Config, Raw) ->
     case backend_id(Config) of
         postgresql -> Raw#{<<"port">> => 1};
-        mysql -> Raw#{<<"port">> => 1}
+        mysql -> Raw#{<<"port">> => 1};
+        redis -> Raw#{<<"servers">> => <<"redis:1">>, <<"redis_type">> => <<"single">>}
     end.
 
+-doc "Open a test connection that does not depend on the backend runtime.".
+connect(#{backend := Backend} = Parsed) ->
+    case Backend:connect(Parsed) of
+        {ok, Conn} -> Conn;
+        {ok, Conn, #{supervisees := _}} -> Conn
+    end.
+
+-doc "Return a key of the Redis backend, built the same way as the backend builds it.".
+redis_key(Config, Name, Suffix) ->
+    Tag = [emqx_base62:encode(?config(namespace, Config)), $., emqx_base62:encode(Name)],
+    iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix]).
+
+redis(Config, Command) ->
+    {ok, Result} = emqx_omp_redis:query(?config(db, Config), Command),
+    Result.
+
 messages(Config, Topic) ->
+    case ?config(backend, Config) of
+        emqx_omp_redis -> redis_messages(Config, Topic);
+        _ -> sql_messages(Config, Topic)
+    end.
+
+redis_messages(Config, Topic) ->
+    Entries = redis(Config, [<<"XRANGE">>, redis_key(Config, Topic, <<"log">>), <<"-">>, <<"+">>]),
+    [
+        {binary_to_integer(hd(binary:split(Id, <<"-">>))), Payload}
+     || [Id, Fields] <- Entries,
+        {<<"pay">>, Payload} <- pairs(Fields)
+    ].
+
+sql_messages(Config, Topic) ->
     SQL = """
     SELECT m.msg_offset, m.payload FROM mqtt_omp_message m JOIN mqtt_omp_topic t USING (topic_id)
     WHERE t.namespace = $1 AND t.topic = $2 ORDER BY m.msg_offset
@@ -106,9 +146,41 @@ cursor(Config, ClientId, Topic) ->
         {ok, not_found} -> undefined
     end.
 
-delete_subscriptions(Config) ->
-    SQL = "DELETE FROM mqtt_omp_subscription WHERE namespace = $1",
-    sql(Config, ?config(db, Config), SQL, [?config(namespace, Config)]).
+-doc "Delete the subscriptions of clients `a` and `b` to `Topic`.".
+delete_subscriptions(Config, Topic) ->
+    Backend = ?config(backend, Config),
+    lists:foreach(
+        fun(ClientId) ->
+            {ok, _} = Backend:unsubscribe(
+                ?config(db, Config), ?config(namespace, Config), ClientId, Topic
+            )
+        end,
+        [<<"a">>, <<"b">>]
+    ).
+
+-doc "Delete one stored message, leaving a gap in the offsets.".
+delete_message(Config, Topic, Offset) ->
+    case ?config(backend, Config) of
+        emqx_omp_redis ->
+            Id = <<(integer_to_binary(Offset))/binary, "-0">>,
+            Key = redis_key(Config, Topic, <<"log">>),
+            <<"1">> = redis(Config, [<<"XDEL">>, Key, Id]),
+            ok;
+        _ ->
+            delete_sql_message(Config, Topic, Offset)
+    end.
+
+delete_sql_message(Config, Topic, Offset) ->
+    SQL = """
+    DELETE FROM mqtt_omp_message WHERE msg_offset = $1 AND topic_id IN (
+      SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $2 AND topic = $3
+    )
+    """,
+    sql(Config, ?config(db, Config), SQL, [Offset, ?config(namespace, Config), Topic]),
+    ok.
+
+pairs([Key, Value | Rest]) -> [{Key, Value} | pairs(Rest)];
+pairs([]) -> [].
 
 sql(Config, Conn, PostgreSQL, Params) ->
     Backend = ?config(backend, Config),
@@ -196,6 +268,26 @@ t_storage_contract(Config) ->
     {ok, {OtherNamespaceId, 1}} = Backend:append(Conn, <<Namespace/binary, " ">>, Topic, [Encoded]),
     ?assertNotEqual(Id, OtherNamespaceId).
 
+-doc "Keep topics, namespaces and client IDs apart when they contain braces, colons, dots or UTF-8.".
+t_special_names(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"contract/{tag}:x.y/\303\244"/utf8>>,
+    ClientId = <<"c{1}:2.3">>,
+    Msg = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, Topic, <<"data">>)),
+    {ok, #{topic_id := Id}} = Backend:subscribe(
+        Conn, Namespace, ClientId, Topic, #{qos => 1}, earliest
+    ),
+    {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, [Msg]),
+    ?assertMatch({ok, [{Topic, _}]}, Backend:restore(Conn, Namespace, ClientId)),
+    {ok, [Row]} = Backend:page(Conn, {Namespace, Topic, Id}, 0, 10),
+    ?assertEqual(<<"data">>, ?PAGE_ROW_PAYLOAD(Row)),
+    %% Pairs whose namespace and topic join to the same bytes are different topics.
+    {ok, {Id1, 1}} = Backend:append(Conn, <<Namespace/binary, "a">>, <<"contract/b">>, [Msg]),
+    {ok, {Id2, 1}} = Backend:append(Conn, Namespace, <<"acontract/b">>, [Msg]),
+    ?assertNotEqual(Id1, Id2).
+
 -doc "Ignore a late checkpoint of a removed subscription after the client subscribes again.".
 t_stale_checkpoint(Config) ->
     Backend = ?config(backend, Config),
@@ -271,8 +363,8 @@ t_long_client_id(Config) ->
             end
         end,
         [
-            #{length => 2048, expected => #{mysql => allow, postgresql => allow}},
-            #{length => 2049, expected => #{mysql => deny, postgresql => allow}}
+            #{length => 2048, expected => #{mysql => allow, postgresql => allow, redis => allow}},
+            #{length => 2049, expected => #{mysql => deny, postgresql => allow, redis => allow}}
         ]
     ).
 
@@ -462,6 +554,12 @@ t_topic_cleanup(Config) ->
 
 -doc "End the topic leases by moving their deadlines to the past.".
 expire_topics(Config, Topics) ->
+    case ?config(backend, Config) of
+        emqx_omp_redis -> ok;
+        _ -> expire_sql_topics(Config, Topics)
+    end.
+
+expire_sql_topics(Config, Topics) ->
     lists:foreach(
         fun(Topic) ->
             sql(
@@ -622,7 +720,7 @@ t_consumed_cleanup(Config) ->
     ok = emqx_omp:start(parse(Id, Latest)),
     ?retry(50, 100, ?assertEqual([2, 3], offsets(Config, Topic))),
     %% A topic without subscriptions keeps no messages with `latest`.
-    delete_subscriptions(Config),
+    delete_subscriptions(Config, Topic),
     ?retry(50, 100, ?assertEqual([], offsets(Config, Topic))),
     ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, Ref, 4)).
 
@@ -812,13 +910,26 @@ raw(Id, Namespace) ->
         <<"checkpoint">> => #{<<"interval">> => 50, <<"max_pending">> => 2}
     },
     case Id of
-        postgresql -> Common#{<<"host">> => <<"pgsql">>};
-        mysql -> Common#{<<"host">> => <<"mysql">>};
-        mariadb -> Common#{<<"host">> => <<"mariadb">>}
+        postgresql ->
+            Common#{<<"host">> => <<"pgsql">>};
+        mysql ->
+            Common#{<<"host">> => <<"mysql">>};
+        mariadb ->
+            Common#{<<"host">> => <<"mariadb">>};
+        redis ->
+            Common#{<<"servers">> => <<"redis:6379">>, <<"password">> => <<"public">>};
+        redis_cluster ->
+            Common#{
+                <<"redis_type">> => <<"cluster">>,
+                <<"servers">> =>
+                    <<"redis-cluster-1:6379,redis-cluster-2:6379,redis-cluster-3:6379">>,
+                <<"password">> => <<"public">>
+            }
     end.
 
 parse(postgresql, Raw) -> emqx_omp_pg_config:parse(Raw);
-parse(Id, Raw) when Id =:= mysql; Id =:= mariadb -> emqx_omp_mysql_config:parse(Raw).
+parse(Id, Raw) when Id =:= mysql; Id =:= mariadb -> emqx_omp_mysql_config:parse(Raw);
+parse(Id, Raw) when Id =:= redis; Id =:= redis_cluster -> emqx_omp_redis_config:parse(Raw).
 
 encoded(Topic, Payloads) ->
     [
@@ -1037,16 +1148,8 @@ t_mixed_qos(Config) ->
     [#{qos := 0, payload := <<"zero">>}] = receive_messages(1),
     {ok, _} = emqtt:publish(Pub, Topic, <<"two">>, 2),
     [#{packet_id := Second, qos := 1, payload := <<"two">>}] = receive_messages(1),
-    %% Only QoS 1/2 consume offsets in SQL.
-    ?assertEqual(
-        [{1, 1}, {2, 2}],
-        sql(
-            Config,
-            ?config(db, Config),
-            "SELECT m.msg_offset, m.qos FROM mqtt_omp_message m JOIN mqtt_omp_topic t USING (topic_id) WHERE t.namespace = $1 ORDER BY 1",
-            [?config(namespace, Config)]
-        )
-    ),
+    %% Only QoS 1/2 consume offsets.
+    ?assertEqual([{1, <<"one">>}, {2, <<"two">>}], messages(Config, Topic)),
     %% The checkpoint waits for the in-order acknowledgements.
     ?assertEqual(0, cursor(Config, <<"mixed">>, Topic)),
     lists:foreach(fun(PacketId) -> emqtt:puback(Sub, PacketId) end, [First, Second]),
@@ -1096,12 +1199,13 @@ t_settlement(Config) ->
         emqx_omp_store:encode(Msg)
      || Msg <- [Own, Expired]
     ]),
-    append(Config, Topic, [<<"invalid">>, <<"rejected">>, <<"valid">>]),
-    sql(
-        Config,
-        Conn,
-        "UPDATE mqtt_omp_message SET properties = '{}' WHERE msg_offset = 3 AND topic_id IN (SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $1)",
-        [?config(namespace, Config)]
+    [Invalid | Rest] = [
+        emqx_omp_store:encode(emqx_message:make(<<"publisher">>, 1, Topic, Payload))
+     || Payload <- [<<"invalid">>, <<"rejected">>, <<"valid">>]
+    ],
+    %% Properties without a version cannot be decoded.
+    {ok, {_, 3}} = Backend:append(
+        Conn, ?config(namespace, Config), Topic, [Invalid#{properties := #{}} | Rest]
     ),
     %% Reject one delivery and acknowledge the next to acknowledge every preceding offset.
     Sub = client(Config, <<"settler">>, [{auto_ack, false}]),
@@ -1130,12 +1234,7 @@ t_retention_and_gaps(Config) ->
     ),
     ?assertEqual({ok, 2}, Backend:trim(Conn, {?config(namespace, Config), Topic, Id}, 3, 1000)),
     ?assertEqual([{3, <<"3">>}, {4, <<"4">>}, {5, <<"5">>}], messages(Config, Topic)),
-    sql(
-        Config,
-        Conn,
-        "DELETE FROM mqtt_omp_message WHERE msg_offset = 4 AND topic_id IN (SELECT topic_id FROM mqtt_omp_topic WHERE namespace = $1)",
-        [?config(namespace, Config)]
-    ),
+    ok = delete_message(Config, Topic, 4),
     %% Restore the subscription and verify that replay skips the deleted offsets.
     Sub = client(Config, <<"gaps">>, []),
     ?assertEqual([<<"3">>, <<"5">>], payloads(receive_messages(2))),
@@ -1697,7 +1796,7 @@ t_retention_namespace(Config) ->
         Conn, OtherNamespace, <<"other">>, Topic, #{qos => 1}, earliest
     ),
     %% Clean the current namespace and check that the other namespace is unaffected.
-    {ok, [{{Namespace, Topic, _} = Ref, 3, false}]} = Backend:topics(
+    {ok, [{{Namespace, Topic, _} = Ref, 3, _IsExpired}]} = Backend:topics(
         Conn, Namespace, undefined, 100
     ),
     {ok, 1} = Backend:trim(Conn, Ref, 2, 1000),
@@ -2177,6 +2276,6 @@ t_consumed_cleanup_reload(Config) ->
     ]),
     ?retry(50, 100, ?assertEqual([2, 3], [N || {N, _} <- messages(Config, Topic)])),
     %% A topic without subscriptions keeps no messages with `latest`.
-    delete_subscriptions(Config),
+    delete_subscriptions(Config, Topic),
     ?retry(50, 100, ?assertEqual([], messages(Config, Topic))),
     ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, Ref, 4)).

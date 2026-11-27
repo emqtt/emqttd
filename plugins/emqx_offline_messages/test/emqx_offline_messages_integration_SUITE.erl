@@ -99,19 +99,23 @@ init_per_group(mariadb_tcp, Config) ->
     set_backend(mariadb_tcp, Config);
 init_per_group(mysql_ssl, Config) ->
     set_backend(mysql_ssl, Config);
-init_per_group(Group, Config) when Group =:= mysql_cleanup; Group =:= mariadb_cleanup ->
+init_per_group(Group, Config) when
+    Group =:= mysql_cleanup; Group =:= mariadb_cleanup; Group =:= redis_cleanup
+->
     Server =
         case Group of
             mysql_cleanup -> mysql_tcp;
-            mariadb_cleanup -> mariadb_tcp
+            mariadb_cleanup -> mariadb_tcp;
+            redis_cleanup -> redis_tcp
         end,
     Config0 = set_backend(Server, Config),
+    Name = atom_to_binary(?config(backend, Config0)),
     PluginConfig0 = ?config(plugin_config, Config0),
     PluginConfig1 = emqx_utils_maps:deep_put(
-        [<<"mysql">>, <<"new_subscription_start">>], PluginConfig0, <<"latest">>
+        [Name, <<"new_subscription_start">>], PluginConfig0, <<"latest">>
     ),
     PluginConfig = emqx_utils_maps:deep_put(
-        [<<"mysql">>, <<"retention">>, <<"interval">>], PluginConfig1, 50
+        [Name, <<"retention">>, <<"interval">>], PluginConfig1, 50
     ),
     ?set_config(plugin_config, PluginConfig, Config0);
 init_per_group(redis_tcp, Config) ->
@@ -122,8 +126,6 @@ init_per_group(redis_sentinel, Config) ->
     set_backend(redis_sentinel, Config);
 init_per_group(redis_cluster, Config) ->
     set_backend(redis_cluster, Config);
-init_per_group(redis_cleanup, Config) ->
-    set_backend(redis_tcp, Config);
 init_per_group(redis_lifecycle, Config) ->
     set_backend(redis_tcp, Config);
 init_per_group(buffered, Config) ->
@@ -146,8 +148,8 @@ end_per_testcase(_Case, Config) ->
     PluginConfig = ?config(plugin_config, Config),
     ok = emqx_offline_messages:on_config_changed(PluginConfig, empty_plugin_config()).
 
--doc "Keep independent MySQL history while Redis removes acknowledged messages.".
-t_different_subscribers(Config) ->
+-doc "Replay stored history to every new subscriber, also after another one acknowledged it.".
+t_different_subscribers(_Config) ->
     Topic = unique_topic(),
     Payload = unique_payload(),
 
@@ -164,10 +166,7 @@ t_different_subscribers(Config) ->
 
     ClientSub1 = emqtt_connect(),
     {ok, _, [1]} = emqtt:subscribe(ClientSub1, Topic, 1),
-    case ?config(backend, Config) of
-        mysql -> ?assertReceive({publish, #{payload := Payload}}, 1000);
-        redis -> ?assertNotReceive({publish, #{payload := Payload}}, 1000)
-    end,
+    ?assertReceive({publish, #{payload := Payload}}, 1000),
     ok = emqtt:stop(ClientSub1).
 
 -doc "Keep Redis in the common config lifecycle across unchanged, updated and disabled configs.".
@@ -175,14 +174,12 @@ t_redis_lifecycle(Config) ->
     Old = ?config(plugin_config, Config),
     Parsed = emqx_omp:config(redis),
     ?assertMatch(#{backend_id := redis}, Parsed),
-    ?assertEqual([], emqx_omp:configs()),
+    ?assertEqual([Parsed], emqx_omp:configs()),
     ok = emqx_offline_messages:on_config_changed(Old, Old),
     ?assertEqual(Parsed, emqx_omp:config(redis)),
     New = emqx_utils_maps:deep_put([<<"redis">>, <<"topics">>], Old, [<<"changed/#">>]),
     ok = emqx_offline_messages:on_config_changed(Old, New),
-    ?assertMatch(
-        #{context := #{topic_filters := [[<<"changed">>, '#']]}}, emqx_omp:config(redis)
-    ),
+    ?assertMatch(#{topics := [<<"changed/#">>]}, emqx_omp:config(redis)),
     Pub = emqtt_connect(),
     {ok, _} = emqtt:publish(Pub, <<"changed/topic">>, <<"stored">>, 1),
     Sub = emqtt_connect(),
@@ -213,12 +210,15 @@ t_redis_replacement_guard(_Config) ->
         after
             emqtt:stop(Pub)
         end,
-        ok = meck:new(emqx_offline_messages_redis, [passthrough, no_link]),
-        ok = meck:expect(emqx_offline_messages_redis, start, fun(_) -> error(unavailable) end),
+        %% The Redis client fails to start, so the runtime does not start.
+        ok = meck:new(emqx_omp_redis, [passthrough, no_link]),
+        ok = meck:expect(emqx_omp_redis, child_specs, fun(_) ->
+            [#{id => redis_client, start => {erlang, error, [unavailable]}}]
+        end),
         ?assertMatch([{redis, {error, _}}], emqx_omp:start_changes(Updates)),
         ?assertMatch({error, blocked, _}, emqx_broker:publish2(Msg, PublishOpts))
     after
-        meck:unload(emqx_offline_messages_redis),
+        meck:unload(emqx_omp_redis),
         [{redis, ok}] = emqx_omp:start_changes(Updates)
     end,
     ?assertMatch({ok, _, _}, emqx_broker:publish2(Msg)).
@@ -331,7 +331,7 @@ t_mysql_table_cleanup(_Config) ->
         [#{<<"COUNT(*)">> => 0}], mysql_query(<<"SELECT COUNT(*) FROM mqtt_omp_subscription">>)
     ).
 
--doc "Remove the Redis message and subscription keys after delivery and unsubscribe.".
+-doc "Delete consumed Redis history in latest mode, the unused topic and the client index.".
 t_redis_table_cleanup(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -354,8 +354,8 @@ t_redis_table_cleanup(_Config) ->
     ct:sleep(500),
 
     {ok, Pid} = redis_client(),
-    ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"mqtt:msg:*">>])),
-    ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"mqtt:sub:*">>])).
+    ?retry(20, 100, ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"omp:*">>]))),
+    ok = eredis:stop(Pid).
 
 set_backend(Server, Config) when Server =:= mysql_tcp; Server =:= mariadb_tcp ->
     Host =
@@ -469,20 +469,14 @@ set_redis_ssl_enabled(Config0) ->
     ).
 
 set_batch_size(BatchSize, Config) ->
-    Backend = ?config(backend, Config),
+    Name = atom_to_binary(?config(backend, Config)),
     PluginConfig0 = ?config(plugin_config, Config),
-    PluginConfig =
-        case Backend of
-            mysql ->
-                PluginConfig1 = emqx_utils_maps:deep_put(
-                    [<<"mysql">>, <<"async_batched">>], PluginConfig0, BatchSize > 1
-                ),
-                emqx_utils_maps:deep_put(
-                    [<<"mysql">>, <<"writer">>, <<"flush_max_messages">>], PluginConfig1, BatchSize
-                );
-            redis ->
-                emqx_utils_maps:deep_put([<<"redis">>, <<"batch_size">>], PluginConfig0, BatchSize)
-        end,
+    PluginConfig1 = emqx_utils_maps:deep_put(
+        [Name, <<"async_batched">>], PluginConfig0, BatchSize > 1
+    ),
+    PluginConfig = emqx_utils_maps:deep_put(
+        [Name, <<"writer">>, <<"flush_max_messages">>], PluginConfig1, BatchSize
+    ),
     ?set_config(plugin_config, PluginConfig, Config).
 
 cleanup_backend(mysql) ->
@@ -528,17 +522,15 @@ plugin_config() ->
             <<"topics">> => [<<"t/#">>],
             <<"redis_type">> => <<"single">>,
             <<"sentinel">> => <<>>,
-            <<"pool_size">> => 8,
             <<"username">> => <<>>,
             <<"password">> => <<"public">>,
             <<"sentinel_username">> => <<>>,
             <<"sentinel_password">> => <<>>,
             <<"database">> => 0,
-            <<"message_key_prefix">> => <<"mqtt:msg">>,
-            <<"subscription_key_prefix">> => <<"mqtt:sub">>,
-            <<"message_ttl">> => 7200,
-            <<"batch_size">> => 1,
-            <<"batch_time">> => 50
+            <<"message_publish_pool_size">> => 2,
+            <<"message_read_pool_size">> => 2,
+            <<"subscription_meta_pool_size">> => 2,
+            <<"checkpoint">> => #{<<"interval">> => 50, <<"max_pending">> => 1}
         }
     }.
 

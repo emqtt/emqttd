@@ -36,15 +36,10 @@
 -type retention_config() :: #{
     max_age := pos_integer(), max_messages := pos_integer(), interval := pos_integer()
 }.
-%% Validated configuration of an SQL backend. `instance` changes on every parse and identifies
+%% Validated configuration of a backend. `instance` changes on every parse and identifies
 %% the running backend.
 -type config() :: #{
     enable := boolean(),
-    host := binary(),
-    port := inet:port_number(),
-    database := binary(),
-    username := binary(),
-    password := binary(),
     ssl := map(),
     namespace := namespace(),
     topics := [emqx_types:topic()],
@@ -65,10 +60,12 @@
     %% Driver connection options.
     connection := term(),
     backend := module(),
-    backend_id := postgresql | mysql,
+    backend_id := postgresql | mysql | redis,
     instance := reference(),
-    %% PostgreSQL only.
-    set_statement_timeout => boolean()
+    %% Set for the connection of a pool worker: the pool and the worker index.
+    pool_worker => {binary(), pos_integer()},
+    %% Fields of the selected backend, such as `host` and `port`.
+    _ => _
 }.
 -type namespace() :: binary().
 -type topic_id() :: pos_integer().
