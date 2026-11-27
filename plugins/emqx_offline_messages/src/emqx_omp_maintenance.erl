@@ -11,9 +11,9 @@ The worker uses its own connection, so cleanup never waits behind appends.
 -behaviour(gen_server).
 -include_lib("emqx/include/logger.hrl").
 -export([start_link/1, init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+-export([cleanup_batch_limit/0]).
 
 -define(NEXT_BATCH_DELAY, 10).
--define(TOPIC_BATCH, 100).
 -define(DELETE_BATCH, 1000).
 
 %%------------------------------------------------------------------------------
@@ -23,6 +23,10 @@ The worker uses its own connection, so cleanup never waits behind appends.
 -doc "Start the cleanup worker.".
 -spec start_link(emqx_omp_backend:config()) -> gen_server:start_ret().
 start_link(Config) -> gen_server:start_link(?MODULE, Config, []).
+
+-doc "Return how many topics one cleanup batch asks for.".
+-spec cleanup_batch_limit() -> pos_integer().
+cleanup_batch_limit() -> 100.
 
 init(#{retention := #{interval := Interval}} = Config) ->
     %% A connection failure must not stop the worker.
@@ -96,7 +100,7 @@ close(Conn, #{backend := Backend}) ->
 -doc "Process one topic batch and schedule the next batch or retention cycle.".
 cleanup(Conn, #{config := Config, cursor := Cursor} = State) ->
     #{namespace := Namespace, retention := #{interval := Interval}, backend := Backend} = Config,
-    {ok, {Topics, Next}} = Backend:topics(Conn, Namespace, Cursor, ?TOPIC_BATCH),
+    {ok, {Topics, Next}} = Backend:topics(Conn, Namespace, Cursor, ?MODULE:cleanup_batch_limit()),
     lists:foreach(fun(Topic) -> cleanup_topic(Conn, Topic, Config) end, Topics),
     case Next of
         done -> {Interval, State#{cursor := undefined}};

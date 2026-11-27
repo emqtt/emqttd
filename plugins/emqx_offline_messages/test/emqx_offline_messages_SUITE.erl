@@ -1755,6 +1755,22 @@ t_retention_batches(Config) ->
     ]),
     ?retry(50, 100, ?assertEqual([2099, 2100], [N || {N, _} <- messages(Config, Topic)])).
 
+-doc "Check that one cleanup cycle trims every topic when the topics take several batches.".
+t_cleanup_batches(Config) ->
+    %% Store two messages in each of five topics, and ask for two topics per cleanup batch.
+    Topics = [<<"offline/batch/", (integer_to_binary(N))/binary>> || N <- lists:seq(1, 5)],
+    lists:foreach(fun(Topic) -> append(Config, Topic, [<<"old">>, <<"new">>]) end, Topics),
+    ok = meck:new(emqx_omp_maintenance, [passthrough, no_link]),
+    ok = meck:expect(emqx_omp_maintenance, cleanup_batch_limit, fun() -> 2 end),
+    %% Keep one message per topic and run the cleanup often.
+    restart_with(Config, #{<<"retention">> => #{<<"max_messages">> => 1, <<"interval">> => 100}}),
+    lists:foreach(
+        fun(Topic) ->
+            ?retry(100, 50, ?assertEqual([{2, <<"new">>}], messages(Config, Topic)))
+        end,
+        Topics
+    ).
+
 -doc "Check that age retention removes the expired prefix and stops at the first recent row.".
 t_age_retention(Config) ->
     Backend = ?config(backend, Config),
