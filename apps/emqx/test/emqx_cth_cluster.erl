@@ -451,8 +451,20 @@ run_node_phase_cluster(Act, Spec = #{name := Node}) ->
 load_apps(Node, #{apps := Apps}) ->
     erpc:call(Node, emqx_cth_suite, load_apps, [Apps]).
 
-start_apps_clustering(Act, Node, #{apps := Apps} = Spec) ->
-    SuiteOpts = suite_opts(Act, Spec),
+start_apps_clustering(start, Node, #{apps := Apps} = Spec) ->
+    SuiteOpts = suite_opts(start, Spec),
+    %% Hold the boot of the nodes that will join a peer until they have
+    %% joined, so the applications start inside the cluster (see
+    %% `should_hold_boot/2'):
+    SuiteOpts1 =
+        case should_hold_boot(Node, Spec) of
+            true -> SuiteOpts#{hold_boot => true};
+            false -> SuiteOpts
+        end,
+    _Started = erpc:call(Node, emqx_cth_suite, start, [0, Apps, SuiteOpts1]),
+    ok;
+start_apps_clustering(restart, Node, #{apps := Apps} = Spec) ->
+    SuiteOpts = suite_opts(restart, Spec),
     _Started = erpc:call(Node, emqx_cth_suite, start, [0, Apps, SuiteOpts]),
     ok.
 
@@ -540,10 +552,36 @@ maybe_join_cluster(start, Node, Spec) ->
     case get_cluster_seeds(Spec) of
         [JoinTo | _] ->
             ok = join_cluster(Node, JoinTo),
+            %% The node was held below the boot run level while joining, so
+            %% that the applications start inside the cluster (see
+            %% `start_apps_clustering'): let it boot now.
+            ok = release_boot(Node),
             true;
         [] ->
             false
     end.
+
+%% Hold the boot of the nodes that will join a peer, so that business
+%% applications (re)start inside the cluster instead of standalone:
+%% * Joining a node that is still starting its applications restarts them
+%%   while mria is in the `stopping' state, which crashes e.g.
+%%   `emqx_conf_app' (`emqx_cluster_rpc:wait_for_tables/0' returns
+%%   `{error, stopping}') and deadlocks the run-level state machine, the
+%%   join and the node shutdown (`exit_loop' in `emqx_conf_app').
+%% * Joining a fully booted node can be refused with `nonempty_ds_site'
+%%   when the node already owns durable-storage shard replicas.
+%% The join target itself (the first seed) must boot normally: it has to
+%% reach the joinable run level to accept the join.
+should_hold_boot(_Node, #{join_to := undefined}) ->
+    false;
+should_hold_boot(Node, Spec) ->
+    case get_cluster_seeds(Spec) of
+        [JoinTo | _] -> JoinTo =/= Node;
+        [] -> false
+    end.
+
+release_boot(Node) ->
+    ok = erpc:call(Node, emqx_cth_suite, release_boot, []).
 
 join_cluster(Node, JoinTo) ->
     Result = ?tp_span(

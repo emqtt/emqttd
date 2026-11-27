@@ -57,6 +57,8 @@ Most of the time, you just need to:
 
 -export([start/2, start/3, stop/1]).
 
+-export([hold_boot/0, release_boot/0]).
+
 -export([work_dir/1, work_dir/2, clean_work_dir/1, maybe_clean_work_dir/2]).
 
 -export([load_apps/1]).
@@ -194,8 +196,40 @@ start(WaitStarted, Apps, SuiteOpts = #{work_dir := WorkDir}) ->
     ),
     % 7. Boot business apps:
     ok = classy:start_system(),
+    %% NOTE: the barrier must be set after `classy:start_system/0': the
+    %% boot server does not exist before that. The call is queued in the
+    %% mailbox of the boot server, so it is applied between the run level
+    %% transitions: in the worst case (the node has already entered the
+    %% boot run level) it drops the level back, stopping the applications
+    %% cleanly, before the caller joins the node to a cluster.
+    maybe_hold_boot(SuiteOpts),
     wait_business_apps(WaitStarted),
     SysApps.
+
+-doc """
+Hold the node below the boot run level, so that business applications are not
+started yet. The caller is responsible for calling `release_boot/0`.
+
+Used by `emqx_cth_cluster` to form the cluster before the applications start:
+joining a node that has already bootstrapped itself standalone would either
+restart the applications while mria is stopping, or be refused altogether when
+the node owns durable-storage shard replicas.
+""".
+-spec hold_boot() -> ok.
+hold_boot() ->
+    ok = classy_boot:set_barrier(?MODULE, ?emqx_rl_boot - 1, []).
+
+-doc """
+Allow the node to enter the boot run level after `hold_boot/0`.
+""".
+-spec release_boot() -> ok.
+release_boot() ->
+    ok = classy_boot:rm_barrier(?MODULE).
+
+maybe_hold_boot(#{hold_boot := true}) ->
+    ok = hold_boot();
+maybe_hold_boot(_SuiteOpts) ->
+    ok.
 
 on_run_level(RestSpecs) ->
     fun(Action, Level) ->
@@ -591,6 +625,8 @@ stop(SysApps) ->
     catch
         _:_ -> ok
     end,
+    %% The boot may still be on hold if the caller never released it:
+    _ = (catch release_boot()),
     stop_apps(SysApps),
     clean_suite_state().
 
