@@ -23,6 +23,8 @@ Each pool worker opens its own connection: one `eredis` client for a single serv
 or a private `eredis_cluster` pool with one connection per master.
 """.
 
+-on_load(init_scripts/0).
+
 -export([
     child_specs/1,
     connect/1,
@@ -45,6 +47,8 @@ or a private `eredis_cluster` pool with one connection per master.
     query/2
 ]).
 
+%% Persistent term with a script and its SHA-1 hash.
+-define(SCRIPT_KEY(Name), {?MODULE, script, Name}).
 %% Seconds before a cluster node pool reconnects.
 -define(RECONNECT_INTERVAL, 2).
 %% Entries that one age cutoff call reads at most.
@@ -275,7 +279,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
     Keys = [topic_key(Namespace, Topic, meta), topic_key(Namespace, Topic, log)],
     %% An invalid message fails here, before anything is written.
     Args = [new_id(), length(Messages) | lists:flatmap(fun message_fields/1, Messages)],
-    [Id, First, Indexed] = eval(Conn, ?APPEND, Keys, Args),
+    [Id, First, Indexed] = eval(Conn, append, Keys, Args),
     ok = ensure_indexed(Conn, Namespace, Topic, Indexed),
     {ok, {to_int(Id), to_int(First)}}.
 
@@ -291,7 +295,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     Keys = [topic_key(Namespace, Topic, Suffix) || Suffix <- [meta, subs, acks]],
     Args = [new_id(), ClientId, new_id(), atom_to_binary(Start)],
-    [Id, SubscriptionId, Cursor, Indexed] = eval(Conn, ?SUBSCRIBE, Keys, Args),
+    [Id, SubscriptionId, Cursor, Indexed] = eval(Conn, subscribe, Keys, Args),
     ok = ensure_indexed(Conn, Namespace, Topic, Indexed),
     Options = emqx_utils_json:encode(SubOpts),
     {ok, _} = query(Conn, [<<"HSET">>, client_key(Namespace, ClientId), Topic, Options]),
@@ -304,7 +308,7 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     {ok, subscription() | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
     Keys = [topic_key(Namespace, Topic, Suffix) || Suffix <- [meta, subs, acks]],
-    case eval(Conn, ?SUBSCRIPTION_CURSOR, Keys, [ClientId]) of
+    case eval(Conn, subscription_cursor, Keys, [ClientId]) of
         [Id, SubscriptionId, Cursor] ->
             {ok, #{
                 subscription_id => to_int(SubscriptionId),
@@ -328,7 +332,7 @@ restore(Conn, Namespace, ClientId) ->
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
     {ok, _} = query(Conn, [<<"HDEL">>, client_key(Namespace, ClientId), Topic]),
     Keys = [topic_key(Namespace, Topic, subs), topic_key(Namespace, Topic, acks)],
-    {ok, to_int(eval(Conn, ?UNSUBSCRIBE, Keys, [ClientId]))}.
+    {ok, to_int(eval(Conn, unsubscribe, Keys, [ClientId]))}.
 
 -doc "Save progress of an existing subscription without moving it backwards.".
 -spec checkpoint(connection(), topic_ref(), subscription_id(), offset()) ->
@@ -349,7 +353,7 @@ topic was dropped or created again with another ID.
     {ok, [emqx_omp_backend:page_row()]}.
 page(Conn, {Namespace, Topic, Id}, Cursor, Count) ->
     Keys = [topic_key(Namespace, Topic, meta), topic_key(Namespace, Topic, log)],
-    case eval(Conn, ?PAGE, Keys, [Id, Cursor, Count]) of
+    case eval(Conn, page, Keys, [Id, Cursor, Count]) of
         [] ->
             {ok, []};
         [Tip0, []] ->
@@ -394,7 +398,7 @@ after the last one, and the next cleanup cycle continues from there.
 -spec age_cutoff(connection(), topic_ref(), offset(), integer()) -> {ok, offset()}.
 age_cutoff(Conn, {Namespace, Topic, _Id}, Next, Oldest) ->
     Key = topic_key(Namespace, Topic, log),
-    case eval(Conn, ?AGE_CUTOFF, [Key], [Oldest, ?AGE_SCAN_LIMIT]) of
+    case eval(Conn, age_cutoff, [Key], [Oldest, ?AGE_SCAN_LIMIT]) of
         [<<"1">>, EntryId] -> {ok, entry_offset(EntryId)};
         [<<"0">>, undefined] -> {ok, Next};
         [<<"0">>, EntryId] -> {ok, entry_offset(EntryId) + 1}
@@ -423,12 +427,7 @@ max_client_id_length() -> infinity.
 -doc "Run one Redis command and raise an error when it fails.".
 -spec query(connection(), [iodata() | integer()]) -> {ok, term()}.
 query(Conn, Command) ->
-    Result =
-        case Conn of
-            {cluster, Name} -> eredis_cluster:q(Name, Command);
-            Pid -> eredis:q(Pid, Command)
-        end,
-    case Result of
+    case command(Conn, Command) of
         {ok, Value} -> {ok, Value};
         {error, Reason} -> error({redis, Reason})
     end.
@@ -456,22 +455,60 @@ sentinel_args(#{type := sentinel} = Connection, Options, #{backend_id := Backend
 sentinel_args(_Connection, Options, _Config) ->
     [{options, Options}].
 
-eval(Conn, Script, Keys, Args) ->
-    {ok, Result} = query(Conn, [<<"EVAL">>, Script, length(Keys)] ++ Keys ++ Args),
-    Result.
+-doc "Store every script with its hash when the module is loaded.".
+init_scripts() ->
+    lists:foreach(
+        fun({Name, Script}) ->
+            Hash = binary:encode_hex(crypto:hash(sha, Script), lowercase),
+            persistent_term:put(?SCRIPT_KEY(Name), {Script, Hash})
+        end,
+        scripts()
+    ).
+
+scripts() ->
+    [
+        {append, ?APPEND},
+        {subscribe, ?SUBSCRIBE},
+        {subscription_cursor, ?SUBSCRIPTION_CURSOR},
+        {unsubscribe, ?UNSUBSCRIBE},
+        {page, ?PAGE},
+        {age_cutoff, ?AGE_CUTOFF},
+        {drop_topic, ?DROP_TOPIC},
+        {mark_indexed, ?MARK_INDEXED}
+    ].
+
+command({cluster, Name}, Command) -> eredis_cluster:q(Name, Command);
+command(Pid, Command) -> eredis:q(Pid, Command).
+
+-doc """
+Run a script by its SHA-1 hash. When the Redis node does not have the script, for example after
+a restart or a failover, send the script itself, which also adds it to the node's cache.
+""".
+eval(Conn, Name, Keys, Args) ->
+    {Script, Hash} = persistent_term:get(?SCRIPT_KEY(Name)),
+    Tail = [length(Keys) | Keys ++ Args],
+    case command(Conn, [<<"EVALSHA">>, Hash | Tail]) of
+        {ok, Result} ->
+            Result;
+        {error, <<"NOSCRIPT", _/binary>>} ->
+            {ok, Result} = query(Conn, [<<"EVAL">>, Script | Tail]),
+            Result;
+        {error, Reason} ->
+            error({redis, Reason})
+    end.
 
 -doc "Add a new topic to the namespace index and mark it, unless it is already marked.".
 ensure_indexed(_Conn, _Namespace, _Topic, <<"1">>) ->
     ok;
 ensure_indexed(Conn, Namespace, Topic, <<"0">>) ->
     {ok, _} = query(Conn, [<<"ZADD">>, index_key(Namespace), 0, Topic]),
-    _ = eval(Conn, ?MARK_INDEXED, [topic_key(Namespace, Topic, meta)], []),
+    _ = eval(Conn, mark_indexed, [topic_key(Namespace, Topic, meta)], []),
     ok.
 
 do_drop_topic(Conn, Namespace, Topic) ->
     {ok, _} = query(Conn, [<<"ZREM">>, index_key(Namespace), Topic]),
     Keys = [topic_key(Namespace, Topic, Suffix) || Suffix <- [meta, log, subs, acks]],
-    case to_int(eval(Conn, ?DROP_TOPIC, Keys, [])) of
+    case to_int(eval(Conn, drop_topic, Keys, [])) of
         1 ->
             {ok, 1};
         0 ->

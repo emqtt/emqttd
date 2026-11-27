@@ -22,8 +22,10 @@ groups() ->
     SQLOnly = [
         t_append_serialization, t_ack_after_commit, t_async_ack_before_commit, t_topic_lease
     ],
-    [{Id, [], Cases} || Id <- [postgresql, mysql, mariadb]] ++
-        [{Id, [], Cases -- SQLOnly} || Id <- [redis, redis_cluster]].
+    %% Commands without keys, such as SCRIPT FLUSH, need a single Redis server.
+    RedisSingleOnly = [t_redis_script_cache],
+    [{Id, [], Cases -- RedisSingleOnly} || Id <- [postgresql, mysql, mariadb]] ++
+        [{redis, [], Cases -- SQLOnly}, {redis_cluster, [], Cases -- (SQLOnly ++ RedisSingleOnly)}].
 
 init_per_group(Id, Config) ->
     init_sql_group(Id, Config).
@@ -182,6 +184,22 @@ delete_sql_message(Config, Topic, Offset) ->
 pairs([Key, Value | Rest]) -> [{Key, Value} | pairs(Rest)];
 pairs([]) -> [].
 
+-doc "Return how often Redis ran EVAL and EVALSHA since the last CONFIG RESETSTAT.".
+script_calls(Config) ->
+    Info = redis(Config, [<<"INFO">>, <<"commandstats">>]),
+    maps:from_list([
+        {Command, Calls}
+     || Command <- [eval, evalsha],
+        Calls <- [command_calls(Info, Command)]
+    ]).
+
+command_calls(Info, Command) ->
+    Pattern = <<"cmdstat_", (atom_to_binary(Command))/binary, ":calls=([0-9]+)">>,
+    case re:run(Info, Pattern, [{capture, all_but_first, binary}]) of
+        {match, [Calls]} -> binary_to_integer(Calls);
+        nomatch -> 0
+    end.
+
 sql(Config, Conn, PostgreSQL, Params) ->
     Backend = ?config(backend, Config),
     SQL =
@@ -287,6 +305,22 @@ t_special_names(Config) ->
     {ok, {Id1, 1}} = Backend:append(Conn, <<Namespace/binary, "a">>, <<"contract/b">>, [Msg]),
     {ok, {Id2, 1}} = Backend:append(Conn, Namespace, <<"acontract/b">>, [Msg]),
     ?assertNotEqual(Id1, Id2).
+
+-doc "Run Redis scripts by hash, and send a script again after Redis lost its script cache.".
+t_redis_script_cache(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"contract/scripts">>,
+    Msg = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, Topic, <<"data">>)),
+    {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, [Msg]),
+    %% After Redis loses its script cache, the next append sends the script again.
+    <<"OK">> = redis(Config, [<<"SCRIPT">>, <<"FLUSH">>]),
+    {ok, {Id, 2}} = Backend:append(Conn, Namespace, Topic, [Msg]),
+    %% Then appends run the cached script by hash.
+    <<"OK">> = redis(Config, [<<"CONFIG">>, <<"RESETSTAT">>]),
+    {ok, {Id, 3}} = Backend:append(Conn, Namespace, Topic, [Msg]),
+    ?assertEqual(#{eval => 0, evalsha => 1}, script_calls(Config)).
 
 -doc "Ignore a late checkpoint of a removed subscription after the client subscribes again.".
 t_stale_checkpoint(Config) ->
