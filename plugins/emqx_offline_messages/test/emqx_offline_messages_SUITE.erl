@@ -407,12 +407,19 @@ t_topic_lease(Config) ->
     %% A deleted topic used again gets a new topic ID and starts at offset 1.
     {ok, {Recreated, 1}} = Backend:append(Conn, Namespace, <<"offline/unused">>, [Msg]),
     ?assertNotEqual(Unused, Recreated),
-    %% A subscription lookup renews an expired lease and keeps the topic ID.
+    %% A subscribe and a publish renew an expired lease and keep the topic ID.
     {ok, #{topic_id := Subscribed}} = Backend:subscribe(
         Conn, Namespace, <<"c">>, <<"offline/subscribed">>, #{qos => 1}, earliest
     ),
+    {ok, {WithMessage, 2}} = Backend:append(Conn, Namespace, <<"offline/message">>, [Msg]),
     {ok, Topics1} = Backend:topics(Conn, Namespace, 0, 100),
-    ?assertMatch([{Subscribed, _, false}], [T || {Id, _, _} = T <- Topics1, Id =:= Subscribed]).
+    ?assertEqual(
+        [{WithMessage, false}, {Subscribed, false}],
+        [
+            {Id, IsExpired}
+         || {Id, _, IsExpired} <- Topics1, lists:member(Id, [WithMessage, Subscribed])
+        ]
+    ).
 
 -doc "Check that the cleanup job deletes an unused topic row after its lease ends.".
 t_topic_cleanup(Config) ->

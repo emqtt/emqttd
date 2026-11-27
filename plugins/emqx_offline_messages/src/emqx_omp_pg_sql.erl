@@ -30,11 +30,12 @@ Each function runs on the given connection and raises an error when a statement 
     query/3
 ]).
 
-%% Inserts the JSON array `$4` of `$3` messages at consecutive offsets in array order.
-%% Returns no row when the topic row does not exist.
+%% Inserts the JSON array `$4` of `$3` messages at consecutive offsets in array order and
+%% renews the topic lease to `$5` seconds. Returns no row when the topic row does not exist.
 -define(APPEND, """
 WITH t AS (
-  UPDATE mqtt_omp_topic SET next_offset = next_offset + $3
+  UPDATE mqtt_omp_topic SET next_offset = next_offset + $3,
+    deadline = GREATEST(deadline, extract(epoch FROM now())::bigint + $5::bigint)
   WHERE namespace = $1 AND topic = $2
   RETURNING topic_id, next_offset - $3 AS first_offset
 ), m AS (
@@ -115,7 +116,7 @@ until it commits. A failed statement releases the reservation.
 -spec append(epgsql:connection(), namespace(), emqx_types:topic(), [encoded_message(), ...]) ->
     {ok, {topic_id(), offset()}}.
 append(Conn, Namespace, Topic, [_ | _] = Messages) ->
-    Params = [Namespace, Topic, length(Messages), emqx_utils_json:encode(Messages)],
+    Params = [Namespace, Topic, length(Messages), emqx_utils_json:encode(Messages), ?TOPIC_LEASE],
     case query(Conn, ?APPEND, Params) of
         {ok, [{Id, First}]} ->
             {ok, {Id, First}};
