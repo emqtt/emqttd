@@ -1,7 +1,7 @@
 %%--------------------------------------------------------------------
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
--module(emqx_omp_redis).
+-module(emqx_omp_redis_backend).
 -behaviour(emqx_omp_backend).
 -include("emqx_omp.hrl").
 -moduledoc """

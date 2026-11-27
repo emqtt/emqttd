@@ -38,7 +38,7 @@ parse(Raw) ->
     Config#{
         connection => connection(Config),
         request_timeout => Timeout,
-        backend => emqx_omp_redis,
+        backend => emqx_omp_redis_backend,
         backend_id => redis,
         instance => make_ref()
     }.

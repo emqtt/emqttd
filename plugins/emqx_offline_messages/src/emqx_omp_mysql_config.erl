@@ -76,7 +76,7 @@ parse(Raw) ->
     Config#{
         connection => Connection,
         request_timeout => RequestTimeout,
-        backend => emqx_omp_mysql_sql,
+        backend => emqx_omp_mysql_backend,
         backend_id => mysql,
         instance => make_ref()
     }.

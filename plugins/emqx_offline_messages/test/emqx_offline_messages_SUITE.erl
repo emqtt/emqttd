@@ -107,12 +107,12 @@ redis_key(Config, Name, Suffix) ->
     iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix]).
 
 redis(Config, Command) ->
-    {ok, Result} = emqx_omp_redis:query(?config(db, Config), Command),
+    {ok, Result} = emqx_omp_redis_backend:query(?config(db, Config), Command),
     Result.
 
 messages(Config, Topic) ->
     case ?config(backend, Config) of
-        emqx_omp_redis -> redis_messages(Config, Topic);
+        emqx_omp_redis_backend -> redis_messages(Config, Topic);
         _ -> sql_messages(Config, Topic)
     end.
 
@@ -161,7 +161,7 @@ delete_subscriptions(Config, Topic) ->
 -doc "Delete one stored message, leaving a gap in the offsets.".
 delete_message(Config, Topic, Offset) ->
     case ?config(backend, Config) of
-        emqx_omp_redis ->
+        emqx_omp_redis_backend ->
             Id = <<(integer_to_binary(Offset))/binary, "-0">>,
             Key = redis_key(Config, Topic, <<"log">>),
             <<"1">> = redis(Config, [<<"XDEL">>, Key, Id]),
@@ -186,9 +186,9 @@ sql(Config, Conn, PostgreSQL, Params) ->
     Backend = ?config(backend, Config),
     SQL =
         case Backend of
-            emqx_omp_pg_sql ->
+            emqx_omp_pg_backend ->
                 PostgreSQL;
-            emqx_omp_mysql_sql ->
+            emqx_omp_mysql_backend ->
                 %% The test SQL uses parameters in ascending order with no repeats.
                 Renamed = binary:replace(
                     iolist_to_binary(PostgreSQL), <<"mqtt_omp_">>, <<"mqtt_omp_">>, [global]
@@ -555,7 +555,7 @@ t_topic_cleanup(Config) ->
 -doc "End the topic leases by moving their deadlines to the past.".
 expire_topics(Config, Topics) ->
     case ?config(backend, Config) of
-        emqx_omp_redis -> ok;
+        emqx_omp_redis_backend -> ok;
         _ -> expire_sql_topics(Config, Topics)
     end.
 

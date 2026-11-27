@@ -1,7 +1,7 @@
 %%--------------------------------------------------------------------
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
--module(emqx_omp_mysql_sql).
+-module(emqx_omp_mysql_backend).
 -moduledoc "Fixed MySQL statements for ordered offline message storage.".
 -behaviour(emqx_omp_backend).
 -include("emqx_omp.hrl").

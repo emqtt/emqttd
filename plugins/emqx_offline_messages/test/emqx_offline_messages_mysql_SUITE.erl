@@ -45,7 +45,7 @@ end_per_testcase(Case, Config) ->
 -doc "Convert default legacy tables in ID order and preserve their binary payloads.".
 t_legacy_conversion(Config) ->
     Conn = ?config(db, Config),
-    SQL = fun(Query) -> emqx_omp_mysql_sql:query(Conn, Query, []) end,
+    SQL = fun(Query) -> emqx_omp_mysql_backend:query(Conn, Query, []) end,
     {ok, _} = SQL("DROP TABLE IF EXISTS mqtt_msg, mqtt_sub"),
     {ok, _} = SQL("""
     CREATE TABLE mqtt_msg(id BIGINT PRIMARY KEY, msgid VARCHAR(64), topic VARCHAR(180),
@@ -76,12 +76,12 @@ t_legacy_conversion(Config) ->
         (calendar:datetime_to_gregorian_seconds({{2026, 11, 6}, {0, 0, 0}}) - 62167219200) * 1000,
     %% The exact topic has two messages. The wildcard filter's topic row has none.
     TopicRef = fun(Namespace) ->
-        {ok, Topics} = emqx_omp_mysql_sql:topics(Conn, Namespace, undefined, 10),
+        {ok, Topics} = emqx_omp_mysql_backend:topics(Conn, Namespace, undefined, 10),
         [Ref] = [Ref || {Ref, 3, _} <- Topics],
         Ref
     end,
     PublishedAt = fun(Namespace) ->
-        {ok, PageRows} = emqx_omp_mysql_sql:page(Conn, TopicRef(Namespace), 0, 10),
+        {ok, PageRows} = emqx_omp_mysql_backend:page(Conn, TopicRef(Namespace), 0, 10),
         lists:usort([?PAGE_ROW_PUBLISHED_AT(Row) || Row <- PageRows])
     end,
     %% Read legacy values in the server's global time zone by default.
@@ -93,10 +93,10 @@ t_legacy_conversion(Config) ->
     {ok, _} = SQL("SET @omp_namespace = 'converted'"),
     Convert(),
     ?assertEqual([Midnight - 3 * 3600000], PublishedAt(<<"converted">>)),
-    {ok, Rows} = emqx_omp_mysql_sql:page(Conn, TopicRef(<<"converted">>), 0, 10),
+    {ok, Rows} = emqx_omp_mysql_backend:page(Conn, TopicRef(<<"converted">>), 0, 10),
     ?assertEqual([<<1, 2>>, <<0, 255>>], [?PAGE_ROW_PAYLOAD(Row) || Row <- Rows]),
     %% The exact subscription uses QoS 1, and the wildcard subscription keeps its QoS.
-    {ok, Subscriptions} = emqx_omp_mysql_sql:restore(Conn, <<"converted">>, <<"legacy">>),
+    {ok, Subscriptions} = emqx_omp_mysql_backend:restore(Conn, <<"converted">>, <<"legacy">>),
     ?assertEqual(
         [{<<"legacy/#">>, #{<<"qos">> => 0}}, {<<"legacy/topic">>, #{<<"qos">> => 1}}],
         lists:sort([{Topic, emqx_utils_json:decode(Options)} || {Topic, Options} <- Subscriptions])
@@ -111,7 +111,7 @@ t_legacy_conversion(Config) ->
 -doc "Fail self-provisioning without CREATE privileges and reject managed publishes afterward.".
 t_provision_failure(Config) ->
     Conn = ?config(db, Config),
-    SQL = fun(Query) -> emqx_omp_mysql_sql:query(Conn, Query, []) end,
+    SQL = fun(Query) -> emqx_omp_mysql_backend:query(Conn, Query, []) end,
     {ok, _} = SQL("DROP USER IF EXISTS 'omp_readonly'@'%'"),
     {ok, _} = SQL("CREATE USER 'omp_readonly'@'%' IDENTIFIED BY 'public'"),
     emqx_common_test_helpers:on_exit(fun() ->
@@ -142,14 +142,14 @@ t_missing_schema_version(Config) ->
     #{namespace := Namespace} = Parsed = ?config(parsed, Config),
     Topic = <<"contract/schema-version">>,
     Msg = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, Topic, <<"data">>)),
-    {ok, {Id, 1}} = emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg]),
+    {ok, {Id, 1}} = emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg]),
     %% A missing schema version fails the health check.
-    {ok, _} = emqx_omp_mysql_sql:query(Conn, "DELETE FROM mqtt_omp_schema", []),
-    ?assertException(error, _, emqx_omp_mysql_sql:health(Conn)),
+    {ok, _} = emqx_omp_mysql_backend:query(Conn, "DELETE FROM mqtt_omp_schema", []),
+    ?assertException(error, _, emqx_omp_mysql_backend:health(Conn)),
     %% Installation restores the version and keeps the stored messages.
-    ok = emqx_omp_mysql_sql:install(Parsed),
-    ok = emqx_omp_mysql_sql:health(Conn),
-    ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg])).
+    ok = emqx_omp_mysql_backend:install(Parsed),
+    ok = emqx_omp_mysql_backend:health(Conn),
+    ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg])).
 
 -doc "Store every byte value and SQL quote characters in MySQL binary fields unchanged.".
 t_append_binary_values(Config) ->
@@ -162,10 +162,10 @@ t_append_binary_values(Config) ->
     Msg = emqx_message:set_header(
         properties, Props, emqx_message:make(Sender, 1, Topic, Payload)
     ),
-    {ok, {Id, 1}} = emqx_omp_mysql_sql:append(
+    {ok, {Id, 1}} = emqx_omp_mysql_backend:append(
         Conn, Namespace, Topic, [emqx_omp_store:encode(Msg)]
     ),
-    {ok, [Row]} = emqx_omp_mysql_sql:page(Conn, {Namespace, Topic, Id}, 0, 1),
+    {ok, [Row]} = emqx_omp_mysql_backend:page(Conn, {Namespace, Topic, Id}, 0, 1),
     ?assertEqual(Sender, ?PAGE_ROW_SENDER(Row)),
     ?assertEqual(Payload, ?PAGE_ROW_PAYLOAD(Row)),
     {ok, Decoded} = emqx_omp_store:decode(Topic, {{BackendId, Namespace}, Id}, Row),
@@ -178,49 +178,53 @@ t_append_sql_text(Config) ->
     Topic = <<"contract/sql-text">>,
     Text = <<"'); DROP TABLE mqtt_omp_message; -- \\">>,
     Msg = emqx_omp_store:encode(emqx_message:make(Text, 1, Topic, Text)),
-    {ok, {Id, 1}} = emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg]),
+    {ok, {Id, 1}} = emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg]),
     %% Text in a base64 field fails the append before any SQL is sent.
     lists:foreach(
         fun(Field) ->
             ?assertException(
-                error, _, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg#{Field := Text}])
+                error,
+                _,
+                emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg#{Field := Text}])
             )
         end,
         [message_id, payload]
     ),
-    {ok, Rows} = emqx_omp_mysql_sql:page(Conn, {Namespace, Topic, Id}, 0, 10),
+    {ok, Rows} = emqx_omp_mysql_backend:page(Conn, {Namespace, Topic, Id}, 0, 10),
     ?assertMatch([{1, 1, _, Text, _, _, Text, _, _, _}], Rows),
-    ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg])).
+    ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg])).
 
 -doc "Release the topic row lock after a failed append and keep its offsets unused.".
 t_append_failure_unlocks(Config) ->
     Conn = ?config(db, Config),
     #{namespace := Namespace} = Parsed = ?config(parsed, Config),
-    {ok, Other} = emqx_omp_mysql_sql:connect(Parsed),
-    emqx_common_test_helpers:on_exit(fun() -> emqx_omp_mysql_sql:close(Other) end),
+    {ok, Other} = emqx_omp_mysql_backend:connect(Parsed),
+    emqx_common_test_helpers:on_exit(fun() -> emqx_omp_mysql_backend:close(Other) end),
     Topic = <<"contract/append-failure">>,
     Msg = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, Topic, <<"data">>)),
-    {ok, {Id, 1}} = emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg]),
+    {ok, {Id, 1}} = emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg]),
     %% The CHECK constraint fails the insert after the topic row is locked and updated.
-    ?assertException(error, _, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg#{qos := 3}])),
+    ?assertException(
+        error, _, emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg#{qos := 3}])
+    ),
     ?assertNot(mysql:in_transaction(Conn)),
     Lock = "SELECT next_offset FROM mqtt_omp_topic WHERE topic_id = ? FOR UPDATE NOWAIT",
-    {ok, _} = emqx_omp_mysql_sql:query(Other, "BEGIN", []),
-    ?assertEqual({ok, [{2}]}, emqx_omp_mysql_sql:query(Other, Lock, [Id])),
-    {ok, _} = emqx_omp_mysql_sql:query(Other, "ROLLBACK", []),
-    ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg])).
+    {ok, _} = emqx_omp_mysql_backend:query(Other, "BEGIN", []),
+    ?assertEqual({ok, [{2}]}, emqx_omp_mysql_backend:query(Other, Lock, [Id])),
+    {ok, _} = emqx_omp_mysql_backend:query(Other, "ROLLBACK", []),
+    ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_backend:append(Conn, Namespace, Topic, [Msg])).
 
 -doc "Install the schema into an empty database from several connections at the same time.".
 t_concurrent_install(Config) ->
     Conn = ?config(db, Config),
-    SQL = fun(Query) -> emqx_omp_mysql_sql:query(Conn, Query, []) end,
+    SQL = fun(Query) -> emqx_omp_mysql_backend:query(Conn, Query, []) end,
     {ok, _} = SQL("DROP DATABASE IF EXISTS omp_install_race"),
     {ok, _} = SQL("CREATE DATABASE omp_install_race"),
     emqx_common_test_helpers:on_exit(fun() -> SQL("DROP DATABASE omp_install_race") end),
     Raw = ?config(raw, Config),
     Parsed = parse(mysql, Raw#{<<"database">> => <<"omp_install_race">>}),
     Results = emqx_utils:pmap(
-        fun(_) -> catch emqx_omp_mysql_sql:install(Parsed) end, lists:seq(1, 8), 30000
+        fun(_) -> catch emqx_omp_mysql_backend:install(Parsed) end, lists:seq(1, 8), 30000
     ),
     ?assertEqual(lists:duplicate(8, ok), Results),
     {ok, [{1}]} = SQL("SELECT version FROM omp_install_race.mqtt_omp_schema").

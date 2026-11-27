@@ -211,14 +211,14 @@ t_redis_replacement_guard(_Config) ->
             emqtt:stop(Pub)
         end,
         %% The Redis client fails to start, so the runtime does not start.
-        ok = meck:new(emqx_omp_redis, [passthrough, no_link]),
-        ok = meck:expect(emqx_omp_redis, child_specs, fun(_) ->
+        ok = meck:new(emqx_omp_redis_backend, [passthrough, no_link]),
+        ok = meck:expect(emqx_omp_redis_backend, child_specs, fun(_) ->
             [#{id => redis_client, start => {erlang, error, [unavailable]}}]
         end),
         ?assertMatch([{redis, {error, _}}], emqx_omp:start_changes(Updates)),
         ?assertMatch({error, blocked, _}, emqx_broker:publish2(Msg, PublishOpts))
     after
-        meck:unload(emqx_omp_redis),
+        meck:unload(emqx_omp_redis_backend),
         [{redis, ok}] = emqx_omp:start_changes(Updates)
     end,
     ?assertMatch({ok, _, _}, emqx_broker:publish2(Msg)).

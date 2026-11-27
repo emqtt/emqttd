@@ -230,25 +230,25 @@ t_storage(Config) ->
     Encode = fun(QoS) ->
         emqx_omp_store:encode(emqx_message:make(<<"p">>, QoS, Topic, <<"data">>))
     end,
-    {ok, {Id, 1}} = emqx_omp_pg_sql:append(
+    {ok, {Id, 1}} = emqx_omp_pg_backend:append(
         Conn, Namespace, Topic, [Encode(0), Encode(1), Encode(2)]
     ),
-    {ok, {Id, 4}} = emqx_omp_pg_sql:append(Conn, Namespace, Topic, [Encode(0)]),
+    {ok, {Id, 4}} = emqx_omp_pg_backend:append(Conn, Namespace, Topic, [Encode(0)]),
     ?assertEqual(
         [{1, 0}, {2, 1}, {3, 2}, {4, 0}],
         sql(Conn, "SELECT msg_offset, qos FROM mqtt_omp_message ORDER BY 1", [])
     ),
     ?assertMatch(
         {ok, #{cursor := 4}},
-        emqx_omp_pg_sql:subscribe(Conn, Namespace, <<"latest">>, Topic, #{qos => 1}, latest)
+        emqx_omp_pg_backend:subscribe(Conn, Namespace, <<"latest">>, Topic, #{qos => 1}, latest)
     ),
     %% Trim history and check the remaining row and earliest starting position.
-    {ok, 3} = emqx_omp_pg_sql:trim(Conn, {Namespace, Topic, Id}, 5 - 1, 1000),
-    {ok, Rows} = emqx_omp_pg_sql:page(Conn, {Namespace, Topic, Id}, 0, 10),
+    {ok, 3} = emqx_omp_pg_backend:trim(Conn, {Namespace, Topic, Id}, 5 - 1, 1000),
+    {ok, Rows} = emqx_omp_pg_backend:page(Conn, {Namespace, Topic, Id}, 0, 10),
     ?assertEqual([4], [?PAGE_ROW_OFFSET(Row) || Row <- Rows]),
     ?assertMatch(
         {ok, #{cursor := 0}},
-        emqx_omp_pg_sql:subscribe(Conn, Namespace, <<"earliest">>, Topic, #{qos => 1}, earliest)
+        emqx_omp_pg_backend:subscribe(Conn, Namespace, <<"earliest">>, Topic, #{qos => 1}, earliest)
     ),
     ?assertEqual(
         [{<<"mqtt_omp_subscription_subscription_id_key">>}, {<<"mqtt_omp_subscription_topic">>}],
@@ -272,7 +272,7 @@ store_append(Conn, Config, Topic, Payloads) ->
         emqx_omp_store:encode(emqx_message:make(<<"publisher">>, 1, Topic, Payload))
      || Payload <- Payloads
     ],
-    emqx_omp_pg_sql:append(Conn, ?config(namespace, Config), Topic, Messages).
+    emqx_omp_pg_backend:append(Conn, ?config(namespace, Config), Topic, Messages).
 
 append(Config, Topic, Payloads) ->
     {ok, _} = store_append(?config(db, Config), Config, Topic, Payloads),
@@ -285,7 +285,7 @@ messages(Config, Topic) ->
     """, [?config(namespace, Config), Topic]).
 
 sql(Conn, SQL, Params) ->
-    {ok, Result} = emqx_omp_pg_sql:query(Conn, SQL, Params),
+    {ok, Result} = emqx_omp_pg_backend:query(Conn, SQL, Params),
     Result.
 
 client(Config, Id, Options) ->

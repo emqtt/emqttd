@@ -67,7 +67,7 @@ parse(Raw) ->
         %% The server statement timeout ends slow statements, so the client waits as long.
         request_timeout => Timeout,
         instance => make_ref(),
-        backend => emqx_omp_pg_sql,
+        backend => emqx_omp_pg_backend,
         backend_id => postgresql
     }.
 
