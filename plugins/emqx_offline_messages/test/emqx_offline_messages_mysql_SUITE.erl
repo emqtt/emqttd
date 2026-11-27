@@ -77,7 +77,7 @@ t_legacy_conversion(Config) ->
     %% The exact topic has two messages. The wildcard filter's topic row has none.
     TopicId = fun(Namespace) ->
         {ok, Topics} = emqx_omp_mysql_sql:topics(Conn, Namespace, 0, 10),
-        [Id] = [Id || {Id, 3} <- Topics],
+        [Id] = [Id || {Id, 3, _} <- Topics],
         Id
     end,
     PublishedAt = fun(Namespace) ->

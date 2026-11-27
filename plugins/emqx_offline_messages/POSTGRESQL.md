@@ -161,6 +161,10 @@ it has not acknowledged until the age or count limit removes them. Delete such s
 With `latest`, the cleanup job can delete messages that are published while a new subscription is being created,
 before the new subscriber reads them.
 
+The cleanup job also deletes the row of a topic that has no messages and no subscriptions,
+when the one-day lease of the row has ended. Creating the topic and subscribing to it renew the lease.
+A topic that is used again after its row was deleted starts with offset 1.
+
 The cleanup job runs every `retention.interval` (1 minute by default) on one node of the cluster.
 
 ## Configuration

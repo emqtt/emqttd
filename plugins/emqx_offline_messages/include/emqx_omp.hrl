@@ -28,6 +28,12 @@
 %% The row of an empty page carries only the tip.
 -define(IS_EMPTY_PAGE_ROW(Row), (?PAGE_ROW_OFFSET(Row) =:= null)).
 
+%% A topic row lives at least this many seconds after the plugin last renewed it.
+-define(TOPIC_LEASE, 86400).
+%% A topic lookup renews a lease that ends within this many seconds, so a topic ID stays valid
+%% for at least this long after the lookup. Cleanup deletes only rows whose lease has ended.
+-define(TOPIC_LEASE_MARGIN, 3600).
+
 %% Committed messages with consecutive offsets, sent with `emqx_broker:dispatch_info/2`.
 -record(omp_live, {
     namespace :: {emqx_omp:backend_id(), emqx_omp_backend:namespace()},

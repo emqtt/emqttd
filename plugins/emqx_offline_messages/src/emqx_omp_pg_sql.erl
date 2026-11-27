@@ -3,6 +3,7 @@
 %%--------------------------------------------------------------------
 -module(emqx_omp_pg_sql).
 -behaviour(emqx_omp_backend).
+-include("emqx_omp.hrl").
 -moduledoc """
 Fixed PostgreSQL statements of the offline message backend.
 Each function runs on the given connection and raises an error when a statement fails.
@@ -21,16 +22,13 @@ Each function runs on the given connection and raises an error when a statement 
     checkpoint/5,
     page/4,
     topics/4,
+    drop_topic/2,
     age_cutoff/4,
     consumed_cutoff/3,
     trim/4,
     max_client_id_length/0,
     query/3
 ]).
-
--define(INSERT_TOPIC,
-    "INSERT INTO mqtt_omp_topic(namespace, topic) VALUES ($1, $2) ON CONFLICT DO NOTHING"
-).
 
 %% Inserts the JSON array `$4` of `$3` messages at consecutive offsets in array order.
 %% Returns no row when the topic row does not exist.
@@ -123,7 +121,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
             {ok, {Id, First}};
         {ok, []} ->
             %% The topic row does not exist yet.
-            {ok, _} = query(Conn, ?INSERT_TOPIC, [Namespace, Topic]),
+            _ = ensure_topic(Conn, Namespace, Topic),
             {ok, [{Id, First}]} = query(Conn, ?APPEND, Params),
             {ok, {Id, First}}
     end.
@@ -138,12 +136,7 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
     start_position()
 ) -> {ok, #{topic_id := topic_id(), cursor := offset()}}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
-    {ok, _} = query(Conn, ?INSERT_TOPIC, [Namespace, Topic]),
-    {ok, [{Id, Next}]} = query(
-        Conn,
-        "SELECT topic_id, next_offset FROM mqtt_omp_topic WHERE namespace = $1 AND topic = $2",
-        [Namespace, Topic]
-    ),
+    {Id, Next} = ensure_topic(Conn, Namespace, Topic),
     Ack =
         case Start of
             earliest -> 0;
@@ -215,14 +208,28 @@ page(Conn, TopicId, Cursor, Count) ->
     WHERE t.topic_id = $1 ORDER BY m.msg_offset
     """, [TopicId, Cursor, Count]).
 
--doc "Return up to `Limit` topics of a namespace after topic ID `After`, with their next offsets.".
+-doc """
+Return up to `Limit` topics of a namespace after topic ID `After`, with their next offsets
+and whether their lease ended.
+""".
 -spec topics(epgsql:connection(), namespace(), topic_id() | 0, pos_integer()) ->
-    {ok, [{topic_id(), Next :: offset()}]}.
+    {ok, [{topic_id(), Next :: offset(), IsExpired :: boolean()}]}.
 topics(Conn, Namespace, After, Limit) ->
     query(Conn, """
-    SELECT topic_id, next_offset FROM mqtt_omp_topic
+    SELECT topic_id, next_offset, deadline < extract(epoch FROM now())::bigint
+    FROM mqtt_omp_topic
     WHERE namespace = $1 AND topic_id > $2 ORDER BY topic_id LIMIT $3
     """, [Namespace, After, Limit]).
+
+-doc "Delete the topic row if its lease ended and it has no messages and no subscriptions.".
+-spec drop_topic(epgsql:connection(), topic_id()) -> {ok, non_neg_integer()}.
+drop_topic(Conn, TopicId) ->
+    query(Conn, """
+    DELETE FROM mqtt_omp_topic
+    WHERE topic_id = $1 AND deadline < extract(epoch FROM now())::bigint
+    AND NOT EXISTS (SELECT 1 FROM mqtt_omp_message WHERE topic_id = $1)
+    AND NOT EXISTS (SELECT 1 FROM mqtt_omp_subscription WHERE topic_id = $1)
+    """, [TopicId]).
 
 -doc "Return the first offset that is not older than `Oldest`, or `Next` when all are older.".
 -spec age_cutoff(epgsql:connection(), topic_id(), offset(), timestamp_ms()) -> {ok, offset()}.
@@ -277,6 +284,30 @@ query(Conn, SQL, Params) ->
 %%------------------------------------------------------------------------------
 %% Private
 %%------------------------------------------------------------------------------
+
+-doc """
+Return the topic ID and next offset. Create the topic row or renew its lease when the lease
+ends within the margin, so cleanup keeps the row while the caller uses the ID.
+""".
+ensure_topic(Conn, Namespace, Topic) ->
+    Result = query(Conn, """
+    SELECT topic_id, next_offset FROM mqtt_omp_topic
+    WHERE namespace = $1 AND topic = $2
+      AND deadline >= extract(epoch FROM now())::bigint + $3::bigint
+    """, [Namespace, Topic, ?TOPIC_LEASE_MARGIN]),
+    case Result of
+        {ok, [Row]} ->
+            Row;
+        {ok, []} ->
+            {ok, [Row]} = query(Conn, """
+            INSERT INTO mqtt_omp_topic(namespace, topic, deadline)
+            VALUES ($1, $2, extract(epoch FROM now())::bigint + $3)
+            ON CONFLICT (namespace, topic) DO UPDATE
+            SET deadline = GREATEST(mqtt_omp_topic.deadline, EXCLUDED.deadline)
+            RETURNING topic_id, next_offset
+            """, [Namespace, Topic, ?TOPIC_LEASE]),
+            Row
+    end.
 
 -doc "Delete a retained prefix in bounded offset ranges and count the removed rows.".
 trim_range(_Conn, _TopicId, Min, Max, _Batch, Removed) when Min > Max ->

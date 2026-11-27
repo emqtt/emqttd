@@ -378,6 +378,70 @@ t_retention(Config) ->
     ?assertEqual({ok, 1}, Backend:trim(Conn, Id, 4, 1)),
     ?assertEqual({ok, {Id, 4}}, Backend:append(Conn, Namespace, Topic, [Msg])).
 
+-doc "Delete only expired topic rows without messages and subscriptions, and renew leases on lookup.".
+t_topic_lease(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Msg = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, <<"offline/lease">>, <<"data">>)),
+    %% Create an unused topic, a topic with a message, a subscribed topic and a leased topic.
+    {ok, {Unused, 1}} = Backend:append(Conn, Namespace, <<"offline/unused">>, [Msg]),
+    {ok, 1} = Backend:trim(Conn, Unused, 2, 10),
+    {ok, {WithMessage, 1}} = Backend:append(Conn, Namespace, <<"offline/message">>, [Msg]),
+    {ok, #{topic_id := Subscribed}} = Backend:subscribe(
+        Conn, Namespace, <<"c">>, <<"offline/subscribed">>, #{qos => 1}, earliest
+    ),
+    {ok, {Leased, 1}} = Backend:append(Conn, Namespace, <<"offline/leased">>, [Msg]),
+    {ok, 1} = Backend:trim(Conn, Leased, 2, 10),
+    expire_topics(Config, [<<"offline/unused">>, <<"offline/message">>, <<"offline/subscribed">>]),
+    {ok, Topics0} = Backend:topics(Conn, Namespace, 0, 100),
+    ?assertEqual(
+        [{Unused, true}, {WithMessage, true}, {Subscribed, true}, {Leased, false}],
+        [{Id, IsExpired} || {Id, _Next, IsExpired} <- Topics0]
+    ),
+    %% Delete only the expired topic without messages and subscriptions.
+    ?assertEqual(
+        [{ok, 1}, {ok, 0}, {ok, 0}, {ok, 0}],
+        [Backend:drop_topic(Conn, Id) || Id <- [Unused, WithMessage, Subscribed, Leased]]
+    ),
+    %% A deleted topic used again gets a new topic ID and starts at offset 1.
+    {ok, {Recreated, 1}} = Backend:append(Conn, Namespace, <<"offline/unused">>, [Msg]),
+    ?assertNotEqual(Unused, Recreated),
+    %% A subscription lookup renews an expired lease and keeps the topic ID.
+    {ok, #{topic_id := Subscribed}} = Backend:subscribe(
+        Conn, Namespace, <<"c">>, <<"offline/subscribed">>, #{qos => 1}, earliest
+    ),
+    {ok, Topics1} = Backend:topics(Conn, Namespace, 0, 100),
+    ?assertMatch([{Subscribed, _, false}], [T || {Id, _, _} = T <- Topics1, Id =:= Subscribed]).
+
+-doc "Check that the cleanup job deletes an unused topic row after its lease ends.".
+t_topic_cleanup(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"offline/cleanup">>,
+    %% Leave a topic row without messages and subscriptions, and end its lease.
+    {ok, _} = Backend:subscribe(Conn, Namespace, <<"c">>, Topic, #{qos => 1}, earliest),
+    {ok, 1} = Backend:unsubscribe(Conn, Namespace, <<"c">>, Topic),
+    expire_topics(Config, [Topic]),
+    %% Run the cleanup job often and wait until it deletes the row.
+    restart_with(Config, #{<<"retention">> => #{<<"interval">> => 100}}),
+    ?retry(100, 50, ?assertEqual({ok, []}, Backend:topics(Conn, Namespace, 0, 100))).
+
+-doc "End the topic leases by moving their deadlines to the past.".
+expire_topics(Config, Topics) ->
+    lists:foreach(
+        fun(Topic) ->
+            sql(
+                Config,
+                ?config(db, Config),
+                "UPDATE mqtt_omp_topic SET deadline = 0 WHERE namespace = $1 AND topic = $2",
+                [?config(namespace, Config), Topic]
+            )
+        end,
+        Topics
+    ).
+
 -doc "Deliver live copies once per wildcard subscription with its QoS, and never from storage.".
 t_wildcard_live(Config) ->
     Pub = client(Config, <<"wildcard-pub">>, []),
@@ -1587,7 +1651,7 @@ t_retention_namespace(Config) ->
         Conn, OtherNamespace, <<"other">>, Topic, #{qos => 1}, earliest
     ),
     %% Clean the current namespace and check that the other namespace is unaffected.
-    {ok, [{Id, 3}]} = (?config(backend, Config)):topics(Conn, Namespace, 0, 100),
+    {ok, [{Id, 3, false}]} = (?config(backend, Config)):topics(Conn, Namespace, 0, 100),
     {ok, 1} = (?config(backend, Config)):trim(Conn, Id, 2, 1000),
     ?assertEqual([{2, <<"two">>}], messages(Config, Topic)),
     ?assertEqual([{1, <<"other-one">>}, {2, <<"other-two">>}], messages(OtherConfig, Topic)),

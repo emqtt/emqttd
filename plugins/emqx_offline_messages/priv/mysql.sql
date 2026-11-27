@@ -12,12 +12,15 @@ CREATE TABLE IF NOT EXISTS mqtt_omp_schema (
 ) ENGINE=InnoDB;
 
 -- One row per exact topic with the next offset to allocate.
--- The row is kept after cleanup, so offsets are never reused.
+-- Cleanup deletes the row after its lease deadline when the topic has no messages and no
+-- subscriptions. A topic created again gets a new topic ID.
 CREATE TABLE IF NOT EXISTS mqtt_omp_topic (
     topic_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     namespace VARBINARY(256) NOT NULL,
     topic VARBINARY(2048) NOT NULL CHECK (OCTET_LENGTH(topic) > 0),
     next_offset BIGINT NOT NULL DEFAULT 1,
+    -- End of the lease, in Unix seconds of the database clock.
+    deadline BIGINT NOT NULL,
     UNIQUE KEY namespace_topic (namespace, topic)
 ) ENGINE=InnoDB;
 

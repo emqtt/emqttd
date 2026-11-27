@@ -3,7 +3,7 @@
 %%--------------------------------------------------------------------
 -module(emqx_omp_maintenance).
 -moduledoc """
-Delete old messages per topic.
+Delete old messages per topic, and delete unused topic rows after their lease ends.
 Only the first running node runs the cleanup. During membership changes,
 two nodes can run it at the same time. The deletes are idempotent.
 The worker uses its own connection, so cleanup never waits behind appends.
@@ -93,13 +93,21 @@ close(Conn, #{backend := Backend}) ->
 cleanup(Conn, #{config := Config, last_topic := After} = State) ->
     #{namespace := Namespace, retention := #{interval := Interval}, backend := Backend} = Config,
     {ok, Topics} = Backend:topics(Conn, Namespace, After, ?TOPIC_BATCH),
-    lists:foreach(fun({Id, Next}) -> trim(Conn, Id, Next, Config) end, Topics),
+    lists:foreach(fun(Topic) -> cleanup_topic(Conn, Topic, Config) end, Topics),
     case Topics of
         [_ | _] when length(Topics) =:= ?TOPIC_BATCH ->
-            {Last, _} = lists:last(Topics),
+            {Last, _, _} = lists:last(Topics),
             {?NEXT_BATCH_DELAY, State#{last_topic := Last}};
         _ ->
             {Interval, State#{last_topic := 0}}
+    end.
+
+-doc "Trim the messages of a topic, then delete the topic row if its lease ended and it is unused.".
+cleanup_topic(Conn, {Id, Next, IsExpired}, #{backend := Backend} = Config) ->
+    trim(Conn, Id, Next, Config),
+    case IsExpired of
+        true -> {ok, _} = Backend:drop_topic(Conn, Id);
+        false -> ok
     end.
 
 -doc "Combine age, count and consumed offsets to select the prefix eligible for deletion.".

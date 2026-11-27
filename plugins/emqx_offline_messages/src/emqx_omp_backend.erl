@@ -124,8 +124,11 @@
 -callback checkpoint(connection(), namespace(), emqx_types:clientid(), topic_id(), offset()) ->
     result(non_neg_integer()).
 -callback page(connection(), topic_id(), offset(), pos_integer()) -> result([page_row()]).
+%% Returns the topics with their next offsets and whether their lease has ended.
 -callback topics(connection(), namespace(), topic_id() | 0, pos_integer()) ->
-    result([{topic_id(), offset()}]).
+    result([{topic_id(), offset(), IsExpired :: boolean()}]).
+%% Deletes the topic row if its lease has ended and it has no messages and no subscriptions.
+-callback drop_topic(connection(), topic_id()) -> result(non_neg_integer()).
 -callback age_cutoff(connection(), topic_id(), offset(), integer()) -> result(offset()).
 -callback consumed_cutoff(connection(), topic_id(), offset()) -> result(offset()).
 -callback trim(connection(), topic_id(), offset(), pos_integer()) -> result(non_neg_integer()).

@@ -18,6 +18,7 @@
     checkpoint/5,
     page/4,
     topics/4,
+    drop_topic/2,
     age_cutoff/4,
     consumed_cutoff/3,
     trim/4,
@@ -197,14 +198,24 @@ page(Conn, TopicId, Cursor, Count) ->
     """, [TopicId, Cursor, Count, TopicId]),
     {ok, [normalize_row(Row) || Row <- Rows]}.
 
--doc "Enumerate the namespace's topics in topic ID order.".
+-doc "Enumerate the namespace's topics in topic ID order and tell whether their lease ended.".
 -spec topics(connection(), namespace(), topic_id() | 0, pos_integer()) ->
-    {ok, [{topic_id(), offset()}]}.
+    {ok, [{topic_id(), offset(), boolean()}]}.
 topics(Conn, Namespace, After, Limit) ->
-    query(Conn, """
-    SELECT topic_id, next_offset FROM mqtt_omp_topic
+    {ok, Rows} = query(Conn, """
+    SELECT topic_id, next_offset, deadline < UNIX_TIMESTAMP() FROM mqtt_omp_topic
     WHERE namespace = ? AND topic_id > ? ORDER BY topic_id LIMIT ?
-    """, [Namespace, After, Limit]).
+    """, [Namespace, After, Limit]),
+    {ok, [{Id, Next, IsExpired =:= 1} || {Id, Next, IsExpired} <- Rows]}.
+
+-doc "Delete the topic row if its lease ended and it has no messages and no subscriptions.".
+-spec drop_topic(connection(), topic_id()) -> {ok, non_neg_integer()}.
+drop_topic(Conn, TopicId) ->
+    query(Conn, """
+    DELETE FROM mqtt_omp_topic WHERE topic_id = ? AND deadline < UNIX_TIMESTAMP()
+    AND NOT EXISTS (SELECT 1 FROM mqtt_omp_message WHERE topic_id = ?)
+    AND NOT EXISTS (SELECT 1 FROM mqtt_omp_subscription WHERE topic_id = ?)
+    """, [TopicId, TopicId, TopicId]).
 
 -doc "Find the first offset outside the expired prefix.".
 -spec age_cutoff(connection(), topic_id(), offset(), integer()) -> {ok, offset()}.
@@ -255,29 +266,30 @@ query(Conn, SQL, Params) ->
 %%------------------------------------------------------------------------------
 
 -doc """
-Return the topic ID and next offset, and create the topic row for a new topic first.
+Return the topic ID and next offset. Create the topic row or renew its lease when the lease
+ends within the margin, so cleanup keeps the row while the caller uses the ID.
 The read takes no lock, so it does not wait for appends to the topic.
 """.
 ensure_topic(Conn, Namespace, Topic) ->
     case select_topic(Conn, Namespace, Topic) of
-        {ok, [Row]} ->
-            Row;
-        {ok, []} ->
-            %% A concurrent creation of the same row turns this insert into a no-op.
+        {ok, [{Id, Next, 1}]} ->
+            {Id, Next};
+        {ok, _} ->
             {ok, _} = query(Conn, """
-            INSERT INTO mqtt_omp_topic(namespace, topic) VALUES (?, ?)
-            ON DUPLICATE KEY UPDATE topic_id = topic_id
-            """, [Namespace, Topic]),
-            {ok, [Row]} = select_topic(Conn, Namespace, Topic),
-            Row
+            INSERT INTO mqtt_omp_topic(namespace, topic, deadline)
+            VALUES (?, ?, UNIX_TIMESTAMP() + ?)
+            ON DUPLICATE KEY UPDATE deadline = GREATEST(deadline, UNIX_TIMESTAMP() + ?)
+            """, [Namespace, Topic, ?TOPIC_LEASE, ?TOPIC_LEASE]),
+            {ok, [{Id, Next, 1}]} = select_topic(Conn, Namespace, Topic),
+            {Id, Next}
     end.
 
+-doc "Read the topic ID, the next offset and whether the lease lasts longer than the margin.".
 select_topic(Conn, Namespace, Topic) ->
-    query(
-        Conn,
-        "SELECT topic_id, next_offset FROM mqtt_omp_topic WHERE namespace = ? AND topic = ?",
-        [Namespace, Topic]
-    ).
+    query(Conn, """
+    SELECT topic_id, next_offset, deadline >= UNIX_TIMESTAMP() + ? FROM mqtt_omp_topic
+    WHERE namespace = ? AND topic = ?
+    """, [?TOPIC_LEASE_MARGIN, Namespace, Topic]).
 
 -doc """
 Run the append transaction and return the first offset.

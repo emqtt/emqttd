@@ -20,8 +20,8 @@ SET @omp_source_time_zone = COALESCE(@omp_source_time_zone, @@GLOBAL.time_zone);
 SET time_zone = @omp_source_time_zone;
 START TRANSACTION;
 
-INSERT INTO mqtt_omp_topic(namespace, topic)
-SELECT CAST(@omp_namespace AS BINARY), topic FROM (
+INSERT INTO mqtt_omp_topic(namespace, topic, deadline)
+SELECT CAST(@omp_namespace AS BINARY), topic, UNIX_TIMESTAMP() + 86400 FROM (
     SELECT CAST(topic AS BINARY) AS topic FROM mqtt_msg
     UNION
     SELECT CAST(topic AS BINARY) AS topic FROM mqtt_sub
