@@ -345,8 +345,8 @@ pump(Handler, _Context) ->
 read_page(#h{config = #{read := #{page_max_messages := PageSize}}} = Handler, Context) ->
     case Context of
         #{desired_message_count := Demand} when Demand > 0 ->
-            #h{topic_id = Id, offset_cursor = Cursor} = Handler,
-            request(Handler#h{dirty = false}, page, [Id, Cursor, min(Demand, PageSize)]);
+            #h{offset_cursor = Cursor} = Handler,
+            request(Handler#h{dirty = false}, page, [Cursor, min(Demand, PageSize)]);
         _ ->
             Handler
     end.
@@ -366,8 +366,10 @@ request(#h{target = Target, config = #{request_timeout := Timeout} = Config} = H
                     Namespace, ClientId, Topic, Callback, Config
                 );
             page ->
-                [Id, Cursor, Count] = Args,
-                emqx_omp_store:page_async(Handler#h.key, Id, Cursor, Count, Callback, Config)
+                [Cursor, Count] = Args,
+                emqx_omp_store:page_async(
+                    Handler#h.key, topic_ref(Handler), Cursor, Count, Callback, Config
+                )
         end,
     Timer = emqx_extsub_handler:send_after(
         Timeout + ?REQUEST_TIMEOUT_MARGIN, Target, {timeout, Ref}
@@ -450,17 +452,12 @@ ensure_idle_timer(
 -doc "Send acknowledged progress to the client's database worker without blocking delivery.".
 checkpoint(#h{topic_id = undefined} = Handler) ->
     Handler;
-checkpoint(
-    #h{
-        config = #{namespace := Namespace} = Config,
-        clientid = ClientId,
-        topic_id = Id,
-        offset_acked = Acked
-    } =
-        Handler
-) ->
-    ok = emqx_omp_store:checkpoint(Namespace, ClientId, Id, Acked, Config),
+checkpoint(#h{config = Config, clientid = ClientId, offset_acked = Acked} = Handler) ->
+    ok = emqx_omp_store:checkpoint(ClientId, topic_ref(Handler), Acked, Config),
     Handler#h{offset_sent_to_commit = Acked}.
+
+topic_ref(#h{config = #{namespace := Namespace}, topic = Topic, topic_id = Id}) ->
+    {Namespace, Topic, Id}.
 
 unsent_ack_count(#h{offset_acked = Acked, offset_sent_to_commit = Sent}) ->
     Acked - Sent.

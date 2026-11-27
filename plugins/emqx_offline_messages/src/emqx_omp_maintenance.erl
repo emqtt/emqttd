@@ -28,7 +28,7 @@ init(#{retention := #{interval := Interval}} = Config) ->
     %% A connection failure must not stop the worker.
     process_flag(trap_exit, true),
     _ = erlang:send_after(Interval, self(), cleanup),
-    {ok, #{config => Config, conn => undefined, last_topic => 0}}.
+    {ok, #{config => Config, conn => undefined, last_topic => undefined}}.
 
 handle_call(_Request, _From, State) -> {reply, {error, unsupported}, State}.
 handle_cast(_Request, State) -> {noreply, State}.
@@ -65,7 +65,7 @@ run(Fun, #{config := Config, conn := Conn0} = State0, Interval) ->
                 Class:Reason ->
                     failed({Class, Reason}),
                     close(Conn, Config),
-                    {Interval, State0#{conn := undefined, last_topic := 0}}
+                    {Interval, State0#{conn := undefined, last_topic := undefined}}
             end;
         {error, Reason} ->
             failed(Reason),
@@ -79,6 +79,7 @@ failed(Reason) ->
 connection(undefined, Config) ->
     try emqx_omp_store:connect(Config) of
         {ok, Conn} -> {ok, Conn};
+        {ok, Conn, #{supervisees := _}} -> {ok, Conn};
         {error, Reason} -> {error, Reason}
     catch
         Class:Reason -> {error, {Class, Reason}}
@@ -89,7 +90,6 @@ connection(Conn, _Config) ->
 close(undefined, _Config) ->
     ok;
 close(Conn, #{backend := Backend}) ->
-    unlink(Conn),
     _ = catch Backend:close(Conn),
     ok.
 
@@ -103,35 +103,35 @@ cleanup(Conn, #{config := Config, last_topic := After} = State) ->
             {Last, _, _} = lists:last(Topics),
             {?NEXT_BATCH_DELAY, State#{last_topic := Last}};
         _ ->
-            {Interval, State#{last_topic := 0}}
+            {Interval, State#{last_topic := undefined}}
     end.
 
 -doc "Trim the messages of a topic, then delete the topic row if its lease ended and it is unused.".
-cleanup_topic(Conn, {Id, Next, IsExpired}, #{backend := Backend} = Config) ->
-    trim(Conn, Id, Next, Config),
+cleanup_topic(Conn, {TopicRef, Next, IsExpired}, #{backend := Backend} = Config) ->
+    trim(Conn, TopicRef, Next, Config),
     case IsExpired of
-        true -> {ok, _} = Backend:drop_topic(Conn, Id);
+        true -> {ok, _} = Backend:drop_topic(Conn, TopicRef);
         false -> ok
     end.
 
 -doc "Combine age, count and consumed offsets to select the prefix eligible for deletion.".
-trim(Conn, Id, Next, Config) ->
+trim(Conn, TopicRef, Next, Config) ->
     #{
         retention := #{max_age := MaxAge, max_messages := MaxMessages},
         new_subscription_start := Start,
         backend := Backend
     } = Config,
     Oldest = erlang:system_time(millisecond) - MaxAge,
-    {ok, AgeCutoff} = Backend:age_cutoff(Conn, Id, Next, Oldest),
+    {ok, AgeCutoff} = Backend:age_cutoff(Conn, TopicRef, Next, Oldest),
     %% With `latest`, new subscriptions start at the tip, so acknowledged messages are not needed.
     Cutoffs =
         case Start of
             latest ->
-                {ok, Consumed} = Backend:consumed_cutoff(Conn, Id, Next),
+                {ok, Consumed} = Backend:consumed_cutoff(Conn, TopicRef, Next),
                 [Consumed];
             earliest ->
                 []
         end,
     Cutoff = lists:max([Next - MaxMessages, AgeCutoff | Cutoffs]),
-    {ok, _} = Backend:trim(Conn, Id, Cutoff, ?DELETE_BATCH),
+    {ok, _} = Backend:trim(Conn, TopicRef, Cutoff, ?DELETE_BATCH),
     ok.

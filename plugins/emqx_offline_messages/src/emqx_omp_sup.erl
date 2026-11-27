@@ -41,11 +41,14 @@ init([]) ->
 init(
     #{
         async_batched := Async,
-        writer := #{pool_size := Writers, call_timeout := Shutdown}
+        writer := #{pool_size := Writers, call_timeout := Shutdown},
+        backend := Backend
     } = Config
 ) ->
+    %% Children start in order and stop in reverse order, so backend processes outlive the pools.
     Children =
-        emqx_omp_store:pool_specs(Config) ++
+        Backend:child_specs(Config) ++
+            emqx_omp_store:pool_specs(Config) ++
             [
                 emqx_omp_worker_sup:child_spec(
                     writers, emqx_omp_writer, Writers, Shutdown, Config

@@ -75,13 +75,13 @@ t_legacy_conversion(Config) ->
     Midnight =
         (calendar:datetime_to_gregorian_seconds({{2026, 11, 6}, {0, 0, 0}}) - 62167219200) * 1000,
     %% The exact topic has two messages. The wildcard filter's topic row has none.
-    TopicId = fun(Namespace) ->
-        {ok, Topics} = emqx_omp_mysql_sql:topics(Conn, Namespace, 0, 10),
-        [Id] = [Id || {Id, 3, _} <- Topics],
-        Id
+    TopicRef = fun(Namespace) ->
+        {ok, Topics} = emqx_omp_mysql_sql:topics(Conn, Namespace, undefined, 10),
+        [Ref] = [Ref || {Ref, 3, _} <- Topics],
+        Ref
     end,
     PublishedAt = fun(Namespace) ->
-        {ok, PageRows} = emqx_omp_mysql_sql:page(Conn, TopicId(Namespace), 0, 10),
+        {ok, PageRows} = emqx_omp_mysql_sql:page(Conn, TopicRef(Namespace), 0, 10),
         lists:usort([?PAGE_ROW_PUBLISHED_AT(Row) || Row <- PageRows])
     end,
     %% Read legacy values in the server's global time zone by default.
@@ -93,7 +93,7 @@ t_legacy_conversion(Config) ->
     {ok, _} = SQL("SET @omp_namespace = 'converted'"),
     Convert(),
     ?assertEqual([Midnight - 3 * 3600000], PublishedAt(<<"converted">>)),
-    {ok, Rows} = emqx_omp_mysql_sql:page(Conn, TopicId(<<"converted">>), 0, 10),
+    {ok, Rows} = emqx_omp_mysql_sql:page(Conn, TopicRef(<<"converted">>), 0, 10),
     ?assertEqual([<<1, 2>>, <<0, 255>>], [?PAGE_ROW_PAYLOAD(Row) || Row <- Rows]),
     %% The exact subscription uses QoS 1, and the wildcard subscription keeps its QoS.
     {ok, Subscriptions} = emqx_omp_mysql_sql:restore(Conn, <<"converted">>, <<"legacy">>),
@@ -165,7 +165,7 @@ t_append_binary_values(Config) ->
     {ok, {Id, 1}} = emqx_omp_mysql_sql:append(
         Conn, Namespace, Topic, [emqx_omp_store:encode(Msg)]
     ),
-    {ok, [Row]} = emqx_omp_mysql_sql:page(Conn, Id, 0, 1),
+    {ok, [Row]} = emqx_omp_mysql_sql:page(Conn, {Namespace, Topic, Id}, 0, 1),
     ?assertEqual(Sender, ?PAGE_ROW_SENDER(Row)),
     ?assertEqual(Payload, ?PAGE_ROW_PAYLOAD(Row)),
     {ok, Decoded} = emqx_omp_store:decode(Topic, {{BackendId, Namespace}, Id}, Row),
@@ -188,7 +188,7 @@ t_append_sql_text(Config) ->
         end,
         [message_id, payload]
     ),
-    {ok, Rows} = emqx_omp_mysql_sql:page(Conn, Id, 0, 10),
+    {ok, Rows} = emqx_omp_mysql_sql:page(Conn, {Namespace, Topic, Id}, 0, 10),
     ?assertMatch([{1, 1, _, Text, _, _, Text, _, _, _}], Rows),
     ?assertEqual({ok, {Id, 2}}, emqx_omp_mysql_sql:append(Conn, Namespace, Topic, [Msg])).
 

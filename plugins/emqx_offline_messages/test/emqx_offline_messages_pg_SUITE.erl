@@ -243,8 +243,8 @@ t_storage(Config) ->
         emqx_omp_pg_sql:subscribe(Conn, Namespace, <<"latest">>, Topic, #{qos => 1}, latest)
     ),
     %% Trim history and check the remaining row and earliest starting position.
-    {ok, 3} = emqx_omp_pg_sql:trim(Conn, Id, 5 - 1, 1000),
-    {ok, Rows} = emqx_omp_pg_sql:page(Conn, Id, 0, 10),
+    {ok, 3} = emqx_omp_pg_sql:trim(Conn, {Namespace, Topic, Id}, 5 - 1, 1000),
+    {ok, Rows} = emqx_omp_pg_sql:page(Conn, {Namespace, Topic, Id}, 0, 10),
     ?assertEqual([4], [?PAGE_ROW_OFFSET(Row) || Row <- Rows]),
     ?assertMatch(
         {ok, #{cursor := 0}},

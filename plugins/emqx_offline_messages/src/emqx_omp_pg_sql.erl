@@ -10,6 +10,7 @@ Each function runs on the given connection and raises an error when a statement 
 """.
 
 -export([
+    child_specs/1,
     connect/1,
     close/1,
     install/1,
@@ -19,7 +20,7 @@ Each function runs on the given connection and raises an error when a statement 
     subscription_cursor/4,
     restore/3,
     unsubscribe/4,
-    checkpoint/5,
+    checkpoint/4,
     page/4,
     topics/4,
     drop_topic/2,
@@ -53,6 +54,7 @@ SELECT topic_id, first_offset FROM t
 
 -type namespace() :: emqx_omp_backend:namespace().
 -type topic_id() :: emqx_omp_backend:topic_id().
+-type topic_ref() :: emqx_omp_backend:topic_ref().
 -type offset() :: emqx_omp_backend:offset().
 -type start_position() :: emqx_omp_backend:start_position().
 -type timestamp_ms() :: integer().
@@ -63,6 +65,10 @@ SELECT topic_id, first_offset FROM t
 %%------------------------------------------------------------------------------
 %% API
 %%------------------------------------------------------------------------------
+
+-doc "Return no processes; each pool worker opens its own connection.".
+-spec child_specs(emqx_omp_backend:config()) -> [].
+child_specs(_Config) -> [].
 
 -doc "Open a PostgreSQL connection with the configured statement timeout.".
 -spec connect(emqx_omp_backend:config()) -> {ok, epgsql:connection()} | {error, term()}.
@@ -191,10 +197,9 @@ unsubscribe(Conn, Namespace, ClientId, Topic) ->
     """, [Namespace, ClientId, Topic]).
 
 -doc "Save acknowledged progress. Progress never moves backwards.".
--spec checkpoint(
-    epgsql:connection(), namespace(), emqx_types:clientid(), topic_id(), offset()
-) -> {ok, non_neg_integer()}.
-checkpoint(Conn, Namespace, ClientId, TopicId, Offset) ->
+-spec checkpoint(epgsql:connection(), emqx_types:clientid(), topic_ref(), offset()) ->
+    {ok, non_neg_integer()}.
+checkpoint(Conn, ClientId, {Namespace, _Topic, TopicId}, Offset) ->
     query(Conn, """
     UPDATE mqtt_omp_subscription SET ack_offset = GREATEST(ack_offset, $4)
     WHERE namespace = $1 AND client_id = $2 AND topic_id = $3
@@ -204,8 +209,8 @@ checkpoint(Conn, Namespace, ClientId, TopicId, Offset) ->
 Return up to `Count` rows after `Cursor` with the topic tip in every row.
 When no rows follow, return one row with null message fields.
 """.
--spec page(epgsql:connection(), topic_id(), offset(), pos_integer()) -> {ok, [page_row()]}.
-page(Conn, TopicId, Cursor, Count) ->
+-spec page(epgsql:connection(), topic_ref(), offset(), pos_integer()) -> {ok, [page_row()]}.
+page(Conn, {_Namespace, _Topic, TopicId}, Cursor, Count) ->
     query(Conn, """
     SELECT t.next_offset - 1, m.msg_offset, m.message_id, m.sender, m.qos, m.retain,
            m.payload, m.properties, m.published_at, m.expires_at
@@ -217,21 +222,22 @@ page(Conn, TopicId, Cursor, Count) ->
     """, [TopicId, Cursor, Count]).
 
 -doc """
-Return up to `Limit` topics of a namespace after topic ID `After`, with their next offsets
-and whether their lease ended.
+Return up to `Limit` topics of a namespace after `After` in topic ID order, with their next
+offsets and whether their lease ended.
 """.
--spec topics(epgsql:connection(), namespace(), topic_id() | 0, pos_integer()) ->
-    {ok, [{topic_id(), Next :: offset(), IsExpired :: boolean()}]}.
+-spec topics(epgsql:connection(), namespace(), topic_ref() | undefined, pos_integer()) ->
+    {ok, [{topic_ref(), Next :: offset(), IsExpired :: boolean()}]}.
 topics(Conn, Namespace, After, Limit) ->
-    query(Conn, """
-    SELECT topic_id, next_offset, deadline < extract(epoch FROM now())::bigint
+    {ok, Rows} = query(Conn, """
+    SELECT topic, topic_id, next_offset, deadline < extract(epoch FROM now())::bigint
     FROM mqtt_omp_topic
     WHERE namespace = $1 AND topic_id > $2 ORDER BY topic_id LIMIT $3
-    """, [Namespace, After, Limit]).
+    """, [Namespace, after_id(After), Limit]),
+    {ok, [{{Namespace, Topic, Id}, Next, IsExpired} || {Topic, Id, Next, IsExpired} <- Rows]}.
 
 -doc "Delete the topic row if its lease ended and it has no messages and no subscriptions.".
--spec drop_topic(epgsql:connection(), topic_id()) -> {ok, non_neg_integer()}.
-drop_topic(Conn, TopicId) ->
+-spec drop_topic(epgsql:connection(), topic_ref()) -> {ok, non_neg_integer()}.
+drop_topic(Conn, {_Namespace, _Topic, TopicId}) ->
     query(Conn, """
     DELETE FROM mqtt_omp_topic
     WHERE topic_id = $1 AND deadline < extract(epoch FROM now())::bigint
@@ -240,8 +246,8 @@ drop_topic(Conn, TopicId) ->
     """, [TopicId]).
 
 -doc "Return the first offset that is not older than `Oldest`, or `Next` when all are older.".
--spec age_cutoff(epgsql:connection(), topic_id(), offset(), timestamp_ms()) -> {ok, offset()}.
-age_cutoff(Conn, TopicId, Next, Oldest) ->
+-spec age_cutoff(epgsql:connection(), topic_ref(), offset(), timestamp_ms()) -> {ok, offset()}.
+age_cutoff(Conn, {_Namespace, _Topic, TopicId}, Next, Oldest) ->
     %% The scan stops at the end of the expired prefix.
     Result = query(Conn, """
     SELECT msg_offset FROM mqtt_omp_message
@@ -253,8 +259,8 @@ age_cutoff(Conn, TopicId, Next, Oldest) ->
     end.
 
 -doc "Return the first offset that some subscription has not acknowledged.".
--spec consumed_cutoff(epgsql:connection(), topic_id(), offset()) -> {ok, offset()}.
-consumed_cutoff(Conn, TopicId, Next) ->
+-spec consumed_cutoff(epgsql:connection(), topic_ref(), offset()) -> {ok, offset()}.
+consumed_cutoff(Conn, {_Namespace, _Topic, TopicId}, Next) ->
     SQL = "SELECT min(ack_offset) FROM mqtt_omp_subscription WHERE topic_id = $1",
     case query(Conn, SQL, [TopicId]) of
         {ok, [{null}]} -> {ok, Next};
@@ -262,9 +268,9 @@ consumed_cutoff(Conn, TopicId, Next) ->
     end.
 
 -doc "Delete messages below `Cutoff` in primary key ranges of at most `Batch` offsets.".
--spec trim(epgsql:connection(), topic_id(), offset(), pos_integer()) ->
+-spec trim(epgsql:connection(), topic_ref(), offset(), pos_integer()) ->
     {ok, Removed :: non_neg_integer()}.
-trim(Conn, TopicId, Cutoff, Batch) ->
+trim(Conn, {_Namespace, _Topic, TopicId}, Cutoff, Batch) ->
     Result = query(Conn, """
     SELECT min(msg_offset), max(msg_offset) FROM mqtt_omp_message
     WHERE topic_id = $1 AND msg_offset < $2
@@ -316,6 +322,9 @@ ensure_topic(Conn, Namespace, Topic) ->
             """, [Namespace, Topic, ?TOPIC_LEASE]),
             Row
     end.
+
+after_id(undefined) -> 0;
+after_id({_Namespace, _Topic, Id}) -> Id.
 
 -doc "Delete a retained prefix in bounded offset ranges and count the removed rows.".
 trim_range(_Conn, _TopicId, Min, Max, _Batch, Removed) when Min > Max ->

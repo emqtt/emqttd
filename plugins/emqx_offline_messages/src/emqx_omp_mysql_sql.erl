@@ -6,6 +6,7 @@
 -behaviour(emqx_omp_backend).
 -include("emqx_omp.hrl").
 -export([
+    child_specs/1,
     connect/1,
     close/1,
     install/1,
@@ -15,7 +16,7 @@
     subscription_cursor/4,
     restore/3,
     unsubscribe/4,
-    checkpoint/5,
+    checkpoint/4,
     page/4,
     topics/4,
     drop_topic/2,
@@ -32,12 +33,17 @@
 -type config() :: emqx_omp_backend:config().
 -type namespace() :: emqx_omp_backend:namespace().
 -type topic_id() :: emqx_omp_backend:topic_id().
+-type topic_ref() :: emqx_omp_backend:topic_ref().
 -type offset() :: emqx_omp_backend:offset().
 -type connection() :: mysql:connection().
 
 %%------------------------------------------------------------------------------
 %% API
 %%------------------------------------------------------------------------------
+
+-doc "Return no processes; each pool worker opens its own connection.".
+-spec child_specs(config()) -> [].
+child_specs(_Config) -> [].
 
 -doc "Open a MySQL connection in read-committed isolation.".
 -spec connect(config()) -> {ok, connection()} | {error, term()}.
@@ -177,9 +183,9 @@ unsubscribe(Conn, Namespace, ClientId, Topic) ->
     """, [Namespace, ClientId, Namespace, Topic]).
 
 -doc "Save progress without moving it backwards.".
--spec checkpoint(connection(), namespace(), emqx_types:clientid(), topic_id(), offset()) ->
+-spec checkpoint(connection(), emqx_types:clientid(), topic_ref(), offset()) ->
     {ok, non_neg_integer()}.
-checkpoint(Conn, Namespace, ClientId, TopicId, Offset) ->
+checkpoint(Conn, ClientId, {Namespace, _Topic, TopicId}, Offset) ->
     query(Conn, """
     UPDATE mqtt_omp_subscription
     SET ack_offset = GREATEST(ack_offset, ?)
@@ -187,9 +193,9 @@ checkpoint(Conn, Namespace, ClientId, TopicId, Offset) ->
     """, [Offset, Namespace, ClientId, TopicId]).
 
 -doc "Read an ordered page and its tip from one statement snapshot.".
--spec page(connection(), topic_id(), offset(), pos_integer()) ->
+-spec page(connection(), topic_ref(), offset(), pos_integer()) ->
     {ok, [emqx_omp_backend:page_row()]}.
-page(Conn, TopicId, Cursor, Count) ->
+page(Conn, {_Namespace, _Topic, TopicId}, Cursor, Count) ->
     {ok, Rows} = query(Conn, """
     SELECT t.next_offset - 1, m.msg_offset, m.message_id, m.sender, m.qos, m.retain,
            m.payload, m.properties, m.published_at, m.expires_at
@@ -201,18 +207,21 @@ page(Conn, TopicId, Cursor, Count) ->
     {ok, [normalize_row(Row) || Row <- Rows]}.
 
 -doc "Enumerate the namespace's topics in topic ID order and tell whether their lease ended.".
--spec topics(connection(), namespace(), topic_id() | 0, pos_integer()) ->
-    {ok, [{topic_id(), offset(), boolean()}]}.
+-spec topics(connection(), namespace(), topic_ref() | undefined, pos_integer()) ->
+    {ok, [{topic_ref(), offset(), boolean()}]}.
 topics(Conn, Namespace, After, Limit) ->
     {ok, Rows} = query(Conn, """
-    SELECT topic_id, next_offset, deadline < UNIX_TIMESTAMP() FROM mqtt_omp_topic
+    SELECT topic, topic_id, next_offset, deadline < UNIX_TIMESTAMP() FROM mqtt_omp_topic
     WHERE namespace = ? AND topic_id > ? ORDER BY topic_id LIMIT ?
-    """, [Namespace, After, Limit]),
-    {ok, [{Id, Next, IsExpired =:= 1} || {Id, Next, IsExpired} <- Rows]}.
+    """, [Namespace, after_id(After), Limit]),
+    {ok, [
+        {{Namespace, Topic, Id}, Next, IsExpired =:= 1}
+     || {Topic, Id, Next, IsExpired} <- Rows
+    ]}.
 
 -doc "Delete the topic row if its lease ended and it has no messages and no subscriptions.".
--spec drop_topic(connection(), topic_id()) -> {ok, non_neg_integer()}.
-drop_topic(Conn, TopicId) ->
+-spec drop_topic(connection(), topic_ref()) -> {ok, non_neg_integer()}.
+drop_topic(Conn, {_Namespace, _Topic, TopicId}) ->
     query(Conn, """
     DELETE FROM mqtt_omp_topic WHERE topic_id = ? AND deadline < UNIX_TIMESTAMP()
     AND NOT EXISTS (SELECT 1 FROM mqtt_omp_message WHERE topic_id = ?)
@@ -220,8 +229,8 @@ drop_topic(Conn, TopicId) ->
     """, [TopicId, TopicId, TopicId]).
 
 -doc "Find the first offset outside the expired prefix.".
--spec age_cutoff(connection(), topic_id(), offset(), integer()) -> {ok, offset()}.
-age_cutoff(Conn, TopicId, Next, Oldest) ->
+-spec age_cutoff(connection(), topic_ref(), offset(), integer()) -> {ok, offset()}.
+age_cutoff(Conn, {_Namespace, _Topic, TopicId}, Next, Oldest) ->
     Result = query(Conn, """
     SELECT msg_offset FROM mqtt_omp_message
     WHERE topic_id = ? AND published_at >= ? ORDER BY msg_offset LIMIT 1
@@ -232,8 +241,8 @@ age_cutoff(Conn, TopicId, Next, Oldest) ->
     end.
 
 -doc "Find the first offset that some subscription has not acknowledged.".
--spec consumed_cutoff(connection(), topic_id(), offset()) -> {ok, offset()}.
-consumed_cutoff(Conn, TopicId, Next) ->
+-spec consumed_cutoff(connection(), topic_ref(), offset()) -> {ok, offset()}.
+consumed_cutoff(Conn, {_Namespace, _Topic, TopicId}, Next) ->
     SQL = "SELECT min(ack_offset) FROM mqtt_omp_subscription WHERE topic_id = ?",
     case query(Conn, SQL, [TopicId]) of
         {ok, [{null}]} -> {ok, Next};
@@ -241,8 +250,8 @@ consumed_cutoff(Conn, TopicId, Next) ->
     end.
 
 -doc "Delete the retained prefix in bounded batches.".
--spec trim(connection(), topic_id(), offset(), pos_integer()) -> {ok, non_neg_integer()}.
-trim(Conn, TopicId, Cutoff, Batch) -> trim(Conn, TopicId, Cutoff, Batch, 0).
+-spec trim(connection(), topic_ref(), offset(), pos_integer()) -> {ok, non_neg_integer()}.
+trim(Conn, {_Namespace, _Topic, TopicId}, Cutoff, Batch) -> trim(Conn, TopicId, Cutoff, Batch, 0).
 
 -doc "Return the largest client ID, in bytes, that the subscription table can store.".
 -spec max_client_id_length() -> pos_integer().
@@ -342,6 +351,9 @@ Return bytes as an SQL expression. The base64 alphabet has no quote or backslash
 literal needs no escaping in any `sql_mode` or connection character set.
 """.
 sql_bin(Bin) when is_binary(Bin) -> ["FROM_BASE64('", base64:encode(Bin), "')"].
+
+after_id(undefined) -> 0;
+after_id({_Namespace, _Topic, Id}) -> Id.
 
 retain_value(true) -> 1;
 retain_value(false) -> 0.

@@ -26,7 +26,7 @@ The backend uses three pools:
     append_batch/4,
     restore/3,
     unsubscribe/4,
-    checkpoint/5,
+    checkpoint/4,
     subscribe/6,
     subscription_cursor_async/5,
     page_async/6
@@ -40,6 +40,8 @@ The backend uses three pools:
 -type config() :: emqx_omp_backend:config().
 -type namespace() :: emqx_omp_backend:namespace().
 -type topic_id() :: emqx_omp_backend:topic_id().
+-type topic_ref() :: emqx_omp_backend:topic_ref().
+-type connection() :: emqx_omp_backend:connection().
 -type offset() :: emqx_omp_backend:offset().
 -type error() :: {error, term()}.
 %% Called as `apply(M, F, A ++ [Result])` with the result of an asynchronous statement.
@@ -66,8 +68,9 @@ pool_specs(
         pool_spec(?SUBSCRIPTION_META_POOL, Meta, Config)
     ].
 
--doc "Open a connection and set its statement timeout. The pools call this to start workers.".
--spec connect(config() | [{config, config()} | term()]) -> {ok, pid()} | error().
+-doc "Open a backend connection. The pools call this to start workers.".
+-spec connect(config() | [{config, config()} | term()]) ->
+    {ok, connection()} | {ok, connection(), #{supervisees := [pid()]}} | error().
 connect(Options) when is_list(Options) ->
     connect(proplists:get_value(config, Options));
 connect(#{backend := Backend} = Config) ->
@@ -78,7 +81,7 @@ connect(#{backend := Backend} = Config) ->
 install(#{backend := Backend} = Config) ->
     Backend:install(Config).
 
--doc "Check that the database is reachable and has the expected schema version.".
+-doc "Check that the storage is reachable and has the expected schema version.".
 -spec health(config()) -> ok | error().
 health(Config) ->
     call(?SUBSCRIPTION_META_POOL, health, health, [], Config).
@@ -119,15 +122,9 @@ unsubscribe(Namespace, ClientId, Topic, Config) ->
     call(?SUBSCRIPTION_META_POOL, ClientId, unsubscribe, [Namespace, ClientId, Topic], Config).
 
 -doc "Save acknowledged progress without waiting for the result.".
--spec checkpoint(namespace(), emqx_types:clientid(), topic_id(), offset(), config()) -> ok.
-checkpoint(Namespace, ClientId, TopicId, Offset, Config) ->
-    cast(
-        ?SUBSCRIPTION_META_POOL,
-        ClientId,
-        checkpoint,
-        [Namespace, ClientId, TopicId, Offset],
-        Config
-    ).
+-spec checkpoint(emqx_types:clientid(), topic_ref(), offset(), config()) -> ok.
+checkpoint(ClientId, TopicRef, Offset, Config) ->
+    cast(?SUBSCRIPTION_META_POOL, ClientId, checkpoint, [ClientId, TopicRef, Offset], Config).
 
 -doc "Create or update a subscription before the subscribe hook returns.".
 -spec subscribe(
@@ -156,13 +153,13 @@ subscription_cursor_async(Namespace, ClientId, Topic, Callback, Config) ->
     async(?SUBSCRIPTION_META_POOL, ClientId, subscription_cursor, Args, Callback, Config).
 
 -doc "Read a message page and pass the result to `Callback`.".
--spec page_async(term(), topic_id(), offset(), pos_integer(), result_callback(), config()) -> ok.
-page_async(Key, TopicId, Cursor, Count, Callback, Config) ->
+-spec page_async(term(), topic_ref(), offset(), pos_integer(), result_callback(), config()) -> ok.
+page_async(Key, {_, _, TopicId} = TopicRef, Cursor, Count, Callback, Config) ->
     ?tp(omp_read_page, #{topic_id => TopicId, cursor => Cursor, count => Count}),
-    async(?MESSAGE_READ_POOL, Key, page, [TopicId, Cursor, Count], Callback, Config).
+    async(?MESSAGE_READ_POOL, Key, page, [TopicRef, Cursor, Count], Callback, Config).
 
 -doc "Run a statement on a pool connection and return errors instead of raising them.".
--spec exec(pid(), module(), atom(), [term()]) -> term().
+-spec exec(connection(), module(), atom(), [term()]) -> term().
 exec(Conn, Backend, Fun, Args) ->
     try
         ?tp(omp_statement, #{statement => Fun}),
@@ -172,7 +169,7 @@ exec(Conn, Backend, Fun, Args) ->
     end.
 
 -doc "Run a statement and wrap its result, because the pool skips the callback for `{error, _}`.".
--spec exec_async(pid(), module(), atom(), [term()]) -> {done, term()}.
+-spec exec_async(connection(), module(), atom(), [term()]) -> {done, term()}.
 exec_async(Conn, Backend, Fun, Args) ->
     {done, exec(Conn, Backend, Fun, Args)}.
 

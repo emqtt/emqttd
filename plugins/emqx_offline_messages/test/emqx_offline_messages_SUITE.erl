@@ -160,7 +160,7 @@ t_storage_contract(Config) ->
     ),
     ?assertMatch(
         {ok, [{0, null, null, null, null, null, null, null, null, null}]},
-        Backend:page(Conn, Id, 0, 2)
+        Backend:page(Conn, {Namespace, Topic, Id}, 0, 2)
     ),
     Props = #{
         'Correlation-Data' => <<0, 255>>,
@@ -173,20 +173,20 @@ t_storage_contract(Config) ->
     Encoded = emqx_omp_store:encode(Msg),
     ?assertException(error, _, Backend:append(Conn, Namespace, Topic, [Encoded#{qos := 3}])),
     {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, [Encoded, Encoded, Encoded]),
-    {ok, Rows0} = Backend:page(Conn, Id, 0, 2),
+    {ok, Rows0} = Backend:page(Conn, {Namespace, Topic, Id}, 0, 2),
     ?assertEqual([1, 2], [?PAGE_ROW_OFFSET(Row) || Row <- Rows0]),
     ?assertEqual([3, 3], [?PAGE_ROW_TIP(Row) || Row <- Rows0]),
     {ok, Decoded} = emqx_omp_store:decode(Topic, {{mysql, Namespace}, Id}, hd(Rows0)),
     ?assertEqual(<<0, 255>>, Decoded#message.payload),
     ?assertEqual(#{retain => true}, Decoded#message.flags),
     ?assertEqual(Props, emqx_message:get_header(properties, Decoded)),
-    {ok, [Row1]} = Backend:page(Conn, Id, 2, 2),
+    {ok, [Row1]} = Backend:page(Conn, {Namespace, Topic, Id}, 2, 2),
     ?assertEqual(3, ?PAGE_ROW_OFFSET(Row1)),
     {ok, #{cursor := 3}} = Backend:subscribe(Conn, Namespace, <<"b">>, Topic, #{qos => 1}, latest),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 2),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 1),
+    {ok, _} = Backend:checkpoint(Conn, <<"a">>, {Namespace, Topic, Id}, 2),
+    {ok, _} = Backend:checkpoint(Conn, <<"a">>, {Namespace, Topic, Id}, 1),
     {ok, #{cursor := 2}} = Backend:subscribe(Conn, Namespace, <<"a">>, Topic, #{qos => 1}, latest),
-    ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, Id, 4)),
+    ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, {Namespace, Topic, Id}, 4)),
     {ok, [{Topic, _}]} = Backend:restore(Conn, Namespace, <<"a">>),
     {ok, 1} = Backend:unsubscribe(Conn, Namespace, <<"a">>, Topic),
     ?assertEqual({ok, []}, Backend:restore(Conn, Namespace, <<"a">>)),
@@ -205,7 +205,7 @@ t_large_properties(Config) ->
     Props = #{'Correlation-Data' => binary:copy(<<0, 255, 1>>, 21845)},
     Msg = emqx_message:set_header(properties, Props, emqx_message:make(<<"p">>, 1, Topic, <<>>)),
     {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, [emqx_omp_store:encode(Msg)]),
-    {ok, [Row]} = Backend:page(Conn, Id, 0, 1),
+    {ok, [Row]} = Backend:page(Conn, {Namespace, Topic, Id}, 0, 1),
     {ok, Decoded} = emqx_omp_store:decode(Topic, {{BackendId, Namespace}, Id}, Row),
     ?assertEqual(Props, emqx_message:get_header(properties, Decoded)).
 
@@ -221,7 +221,7 @@ t_batch_append(Config) ->
      || Payload <- Payloads
     ],
     {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, Encoded),
-    {ok, Rows} = Backend:page(Conn, Id, 0, 200),
+    {ok, Rows} = Backend:page(Conn, {Namespace, Topic, Id}, 0, 200),
     ?assertEqual(lists:seq(1, 100), [?PAGE_ROW_OFFSET(Row) || Row <- Rows]),
     ?assertEqual(Payloads, [?PAGE_ROW_PAYLOAD(Row) || Row <- Rows]),
     ?assertEqual({ok, {Id, 101}}, Backend:append(Conn, Namespace, Topic, [hd(Encoded)])).
@@ -286,7 +286,7 @@ t_append_serialization(Config) ->
     ?assertNotReceive({appended, _}, 100),
     {ok, _} = Backend:query(Conn0, "ROLLBACK", []),
     ?assertReceive({appended, {ok, {TopicId, 2}}}, 5000),
-    {ok, Rows} = Backend:page(Conn0, TopicId, 0, 10),
+    {ok, Rows} = Backend:page(Conn0, {Namespace, Topic, TopicId}, 0, 10),
     ?assertEqual([1, 2, 3], [?PAGE_ROW_OFFSET(Row) || Row <- Rows]).
 
 -doc "Repeat provisioning without removing messages and check schema health.".
@@ -314,7 +314,8 @@ t_provision(Config) ->
     ?assertReceive(installed, 5000),
     ?assertEqual(ok, Backend:health(Conn)),
     ?assertMatch(
-        {ok, [{1, 1, _, _, _, _, <<"retained">>, _, _, _}]}, Backend:page(Conn, Id, 0, 10)
+        {ok, [{1, 1, _, _, _, _, <<"retained">>, _, _, _}]},
+        Backend:page(Conn, {Namespace, <<"contract/schema">>, Id}, 0, 10)
     ).
 
 -doc "Replay independently to two clients and resume a clean-start client after its checkpoint.".
@@ -366,16 +367,17 @@ t_retention(Config) ->
         Msg#{published_at := Now - 10000}, Msg, Msg
     ]),
     {ok, {OtherId, 1}} = Backend:append(Conn, <<Namespace/binary, "-other">>, Topic, [Msg]),
-    ?assertEqual({ok, 2}, Backend:age_cutoff(Conn, Id, 4, Now - 5000)),
+    Ref = {Namespace, Topic, Id},
+    ?assertEqual({ok, 2}, Backend:age_cutoff(Conn, Ref, 4, Now - 5000)),
     {ok, _} = Backend:subscribe(Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 2),
-    ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, Id, 4)),
-    ?assertEqual({ok, 2}, Backend:trim(Conn, Id, 3, 1)),
-    {ok, [Row]} = Backend:page(Conn, Id, 0, 10),
+    {ok, _} = Backend:checkpoint(Conn, <<"a">>, Ref, 2),
+    ?assertEqual({ok, 3}, Backend:consumed_cutoff(Conn, Ref, 4)),
+    ?assertEqual({ok, 2}, Backend:trim(Conn, Ref, 3, 1)),
+    {ok, [Row]} = Backend:page(Conn, Ref, 0, 10),
     ?assertEqual({3, 3}, {?PAGE_ROW_TIP(Row), ?PAGE_ROW_OFFSET(Row)}),
-    {ok, [OtherRow]} = Backend:page(Conn, OtherId, 0, 10),
+    {ok, [OtherRow]} = Backend:page(Conn, {<<Namespace/binary, "-other">>, Topic, OtherId}, 0, 10),
     ?assertEqual({1, 1}, {?PAGE_ROW_TIP(OtherRow), ?PAGE_ROW_OFFSET(OtherRow)}),
-    ?assertEqual({ok, 1}, Backend:trim(Conn, Id, 4, 1)),
+    ?assertEqual({ok, 1}, Backend:trim(Conn, Ref, 4, 1)),
     ?assertEqual({ok, {Id, 4}}, Backend:append(Conn, Namespace, Topic, [Msg])).
 
 -doc "Delete only expired topic rows without messages and subscriptions, and renew leases on lookup.".
@@ -386,23 +388,25 @@ t_topic_lease(Config) ->
     Msg = emqx_omp_store:encode(emqx_message:make(<<"p">>, 1, <<"offline/lease">>, <<"data">>)),
     %% Create an unused topic, a topic with a message, a subscribed topic and a leased topic.
     {ok, {Unused, 1}} = Backend:append(Conn, Namespace, <<"offline/unused">>, [Msg]),
-    {ok, 1} = Backend:trim(Conn, Unused, 2, 10),
+    UnusedRef = {Namespace, <<"offline/unused">>, Unused},
+    {ok, 1} = Backend:trim(Conn, UnusedRef, 2, 10),
     {ok, {WithMessage, 1}} = Backend:append(Conn, Namespace, <<"offline/message">>, [Msg]),
     {ok, #{topic_id := Subscribed}} = Backend:subscribe(
         Conn, Namespace, <<"c">>, <<"offline/subscribed">>, #{qos => 1}, earliest
     ),
     {ok, {Leased, 1}} = Backend:append(Conn, Namespace, <<"offline/leased">>, [Msg]),
-    {ok, 1} = Backend:trim(Conn, Leased, 2, 10),
+    LeasedRef = {Namespace, <<"offline/leased">>, Leased},
+    {ok, 1} = Backend:trim(Conn, LeasedRef, 2, 10),
     expire_topics(Config, [<<"offline/unused">>, <<"offline/message">>, <<"offline/subscribed">>]),
-    {ok, Topics0} = Backend:topics(Conn, Namespace, 0, 100),
+    {ok, Topics0} = Backend:topics(Conn, Namespace, undefined, 100),
     ?assertEqual(
         [{Unused, true}, {WithMessage, true}, {Subscribed, true}, {Leased, false}],
-        [{Id, IsExpired} || {Id, _Next, IsExpired} <- Topics0]
+        [{Id, IsExpired} || {{_, _, Id}, _Next, IsExpired} <- Topics0]
     ),
     %% Delete only the expired topic without messages and subscriptions.
     ?assertEqual(
         [{ok, 1}, {ok, 0}, {ok, 0}, {ok, 0}],
-        [Backend:drop_topic(Conn, Id) || Id <- [Unused, WithMessage, Subscribed, Leased]]
+        [Backend:drop_topic(Conn, Ref) || {Ref, _Next, _IsExpired} <- Topics0]
     ),
     %% A deleted topic used again gets a new topic ID and starts at offset 1.
     {ok, {Recreated, 1}} = Backend:append(Conn, Namespace, <<"offline/unused">>, [Msg]),
@@ -412,12 +416,12 @@ t_topic_lease(Config) ->
         Conn, Namespace, <<"c">>, <<"offline/subscribed">>, #{qos => 1}, earliest
     ),
     {ok, {WithMessage, 2}} = Backend:append(Conn, Namespace, <<"offline/message">>, [Msg]),
-    {ok, Topics1} = Backend:topics(Conn, Namespace, 0, 100),
+    {ok, Topics1} = Backend:topics(Conn, Namespace, undefined, 100),
     ?assertEqual(
         [{WithMessage, false}, {Subscribed, false}],
         [
             {Id, IsExpired}
-         || {Id, _, IsExpired} <- Topics1, lists:member(Id, [WithMessage, Subscribed])
+         || {{_, _, Id}, _, IsExpired} <- Topics1, lists:member(Id, [WithMessage, Subscribed])
         ]
     ).
 
@@ -433,7 +437,7 @@ t_topic_cleanup(Config) ->
     expire_topics(Config, [Topic]),
     %% Run the cleanup job often and wait until it deletes the row.
     restart_with(Config, #{<<"retention">> => #{<<"interval">> => 100}}),
-    ?retry(100, 50, ?assertEqual({ok, []}, Backend:topics(Conn, Namespace, 0, 100))).
+    ?retry(100, 50, ?assertEqual({ok, []}, Backend:topics(Conn, Namespace, undefined, 100))).
 
 -doc "End the topic leases by moving their deadlines to the past.".
 expire_topics(Config, Topics) ->
@@ -580,8 +584,9 @@ t_consumed_cleanup(Config) ->
     {ok, {TopicId, 1}} = Backend:append(Conn, Namespace, Topic, encoded(Topic, [1, 2, 3])),
     {ok, _} = Backend:subscribe(Conn, Namespace, <<"a">>, Topic, #{qos => 1}, earliest),
     {ok, _} = Backend:subscribe(Conn, Namespace, <<"b">>, Topic, #{qos => 1}, earliest),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, TopicId, 3),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"b">>, TopicId, 1),
+    Ref = {Namespace, Topic, TopicId},
+    {ok, _} = Backend:checkpoint(Conn, <<"a">>, Ref, 3),
+    {ok, _} = Backend:checkpoint(Conn, <<"b">>, Ref, 1),
     Retention = #{<<"interval">> => 100},
     %% With `earliest`, acknowledged messages within retention stay readable.
     ok = emqx_omp:start(parse(Id, Raw#{<<"retention">> => Retention})),
@@ -594,7 +599,7 @@ t_consumed_cleanup(Config) ->
     %% A topic without subscriptions keeps no messages with `latest`.
     delete_subscriptions(Config),
     ?retry(50, 100, ?assertEqual([], offsets(Config, Topic))),
-    ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, TopicId, 4)).
+    ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, Ref, 4)).
 
 -doc "Check that count and byte thresholds flush async batches and dispatch each as one term.".
 t_async_thresholds(Config) ->
@@ -1098,7 +1103,7 @@ t_retention_and_gaps(Config) ->
     {ok, {Id, 1}} = store_append(
         Conn, Config, Topic, [integer_to_binary(N) || N <- lists:seq(1, 5)]
     ),
-    ?assertEqual({ok, 2}, Backend:trim(Conn, Id, 3, 1000)),
+    ?assertEqual({ok, 2}, Backend:trim(Conn, {?config(namespace, Config), Topic, Id}, 3, 1000)),
     ?assertEqual([{3, <<"3">>}, {4, <<"4">>}, {5, <<"5">>}], messages(Config, Topic)),
     sql(
         Config,
@@ -1458,7 +1463,8 @@ t_async_missing_pool(Config) ->
     %% Stop the pools, send a page read and check its immediate error callback.
     ok = emqx_omp:stop(backend_id(Config)),
     Callback = {erlang, send, [self()]},
-    ok = emqx_omp_store:page_async(key, 1, 0, 1, Callback, ?config(parsed, Config)),
+    Ref = {?config(namespace, Config), <<"offline/missing">>, 1},
+    ok = emqx_omp_store:page_async(key, Ref, 0, 1, Callback, ?config(parsed, Config)),
     ?assertReceive({error, no_such_pool}).
 
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
@@ -1593,11 +1599,12 @@ t_age_retention(Config) ->
     ],
     {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, Messages),
     %% Remove only the expired prefix and stop at the first recent row.
-    {ok, Cutoff} = Backend:age_cutoff(Conn, Id, 5, Now - 5000),
+    Ref = {Namespace, Topic, Id},
+    {ok, Cutoff} = Backend:age_cutoff(Conn, Ref, 5, Now - 5000),
     ?assertEqual(2, Cutoff),
-    {ok, 1} = Backend:trim(Conn, Id, Cutoff, 1000),
+    {ok, 1} = Backend:trim(Conn, Ref, Cutoff, 1000),
     ?assertEqual([2, 3, 4], [N || {N, _} <- messages(Config, Topic)]),
-    ?assertEqual({ok, 5}, Backend:age_cutoff(Conn, Id, 5, Now + 5000)).
+    ?assertEqual({ok, 5}, Backend:age_cutoff(Conn, Ref, 5, Now + 5000)).
 
 published_at(Msg, Timestamp) ->
     Msg#message{timestamp = Timestamp}.
@@ -1665,8 +1672,10 @@ t_retention_namespace(Config) ->
         Conn, OtherNamespace, <<"other">>, Topic, #{qos => 1}, earliest
     ),
     %% Clean the current namespace and check that the other namespace is unaffected.
-    {ok, [{Id, 3, false}]} = Backend:topics(Conn, Namespace, 0, 100),
-    {ok, 1} = Backend:trim(Conn, Id, 2, 1000),
+    {ok, [{{Namespace, Topic, _} = Ref, 3, false}]} = Backend:topics(
+        Conn, Namespace, undefined, 100
+    ),
+    {ok, 1} = Backend:trim(Conn, Ref, 2, 1000),
     ?assertEqual([{2, <<"two">>}], messages(Config, Topic)),
     ?assertEqual([{1, <<"other-one">>}, {2, <<"other-two">>}], messages(OtherConfig, Topic)),
     ?assertEqual(0, cursor(OtherConfig, <<"other">>, Topic)).
@@ -2118,8 +2127,9 @@ t_consumed_cleanup_reload(Config) ->
     {ok, _} = Backend:subscribe(
         Conn, Namespace, <<"b">>, Topic, #{qos => 1}, earliest
     ),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"a">>, Id, 3),
-    {ok, _} = Backend:checkpoint(Conn, Namespace, <<"b">>, Id, 1),
+    Ref = {Namespace, Topic, Id},
+    {ok, _} = Backend:checkpoint(Conn, <<"a">>, Ref, 3),
+    {ok, _} = Backend:checkpoint(Conn, <<"b">>, Ref, 1),
     Raw = ?config(raw, Config),
     Retention = #{<<"interval">> => 100},
     %% With `earliest`, acknowledged messages within retention stay readable.
@@ -2144,4 +2154,4 @@ t_consumed_cleanup_reload(Config) ->
     %% A topic without subscriptions keeps no messages with `latest`.
     delete_subscriptions(Config),
     ?retry(50, 100, ?assertEqual([], messages(Config, Topic))),
-    ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, Id, 4)).
+    ?assertEqual({ok, 4}, Backend:consumed_cutoff(Conn, Ref, 4)).

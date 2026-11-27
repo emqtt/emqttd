@@ -8,6 +8,7 @@
     config/0,
     namespace/0,
     topic_id/0,
+    topic_ref/0,
     offset/0,
     start_position/0,
     encoded_message/0,
@@ -69,6 +70,9 @@
 }.
 -type namespace() :: binary().
 -type topic_id() :: pos_integer().
+%% A topic with the ID of its current stream. SQL backends address the topic by the ID, other
+%% backends by the namespace and topic.
+-type topic_ref() :: {namespace(), emqx_types:topic(), topic_id()}.
 -type offset() :: non_neg_integer().
 -type start_position() :: earliest | latest.
 -type encoded_message() :: #{
@@ -95,10 +99,14 @@
     _ExpiresAt :: integer() | null
 }.
 -type subscription_row() :: {emqx_types:topic(), binary()}.
--type connection() :: pid().
+-type connection() :: term().
 -type result(T) :: {ok, T} | {error, term()}.
 
--callback connect(config()) -> result(connection()).
+%% Processes the backend needs before the pools connect, such as a shared client.
+-callback child_specs(config()) -> [supervisor:child_spec()].
+%% Returns a connection process, or a client term with the processes to link to the pool worker.
+-callback connect(config()) ->
+    result(connection()) | {ok, connection(), #{supervisees := [pid()]}}.
 -callback close(connection()) -> term().
 -callback install(config()) -> ok.
 -callback health(connection()) -> ok.
@@ -121,16 +129,16 @@
 -callback unsubscribe(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     result(non_neg_integer()).
 %% Checkpoints never move progress backwards.
--callback checkpoint(connection(), namespace(), emqx_types:clientid(), topic_id(), offset()) ->
+-callback checkpoint(connection(), emqx_types:clientid(), topic_ref(), offset()) ->
     result(non_neg_integer()).
--callback page(connection(), topic_id(), offset(), pos_integer()) -> result([page_row()]).
-%% Returns the topics with their next offsets and whether their lease has ended.
--callback topics(connection(), namespace(), topic_id() | 0, pos_integer()) ->
-    result([{topic_id(), offset(), IsExpired :: boolean()}]).
-%% Deletes the topic row if its lease has ended and it has no messages and no subscriptions.
--callback drop_topic(connection(), topic_id()) -> result(non_neg_integer()).
--callback age_cutoff(connection(), topic_id(), offset(), integer()) -> result(offset()).
--callback consumed_cutoff(connection(), topic_id(), offset()) -> result(offset()).
--callback trim(connection(), topic_id(), offset(), pos_integer()) -> result(non_neg_integer()).
+-callback page(connection(), topic_ref(), offset(), pos_integer()) -> result([page_row()]).
+%% Returns the topics after `After` with their next offsets and whether they may be dropped.
+-callback topics(connection(), namespace(), After :: topic_ref() | undefined, pos_integer()) ->
+    result([{topic_ref(), offset(), IsExpired :: boolean()}]).
+%% Deletes the topic if it may be dropped and has no messages and no subscriptions.
+-callback drop_topic(connection(), topic_ref()) -> result(non_neg_integer()).
+-callback age_cutoff(connection(), topic_ref(), offset(), integer()) -> result(offset()).
+-callback consumed_cutoff(connection(), topic_ref(), offset()) -> result(offset()).
+-callback trim(connection(), topic_ref(), offset(), pos_integer()) -> result(non_neg_integer()).
 %% The largest client ID, in bytes, that the backend can store.
 -callback max_client_id_length() -> pos_integer() | infinity.
