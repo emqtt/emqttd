@@ -64,9 +64,11 @@ have them.
 | `omp:{<namespace>.<slab>}:acks:<topic>` | Sorted set | Acknowledged offset of each subscription |
 | `omp:{<namespace>.<client ID>}:client` | Hash | Subscription options of each topic of a client, for restore on connect |
 
-Cleanup walks the `meta` hashes of the 64 slabs, trims the streams and deletes topics without
-messages and subscriptions. A topic that is created again gets a new topic ID and starts at
-offset 1.
+Cleanup walks the `meta` hashes of the 64 slabs of the configured namespace, trims the streams and
+deletes topics without messages and subscriptions. A topic that is created again gets a new topic
+ID and starts at offset 1. Keys of other namespaces are left alone: each deployment cleans its own
+namespace, and nothing cleans a namespace that no deployment is configured with any more. Delete
+the keys of such a namespace by hand, for example with `SCAN` and the pattern `omp:{<namespace>.*`.
 
 Subscribe and unsubscribe write the slab first and the client hash second. A failure between
 the two writes leaves a subscription in the slab that restore does not return, and that keeps

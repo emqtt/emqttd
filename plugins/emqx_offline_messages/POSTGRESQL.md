@@ -310,6 +310,8 @@ Session hooks wait for the database when saving subscriptions on SUBSCRIBE or de
 UNSUBSCRIBE. They log failed writes without retrying them. The replay reader only reads the
 saved starting offset and checkpoints delivery progress. Changing the backend or namespace
 does not copy existing subscriptions. Subscribe again to save them under the new configuration.
+Retention covers only the configured namespace, so the rows of an old namespace stay until they
+are deleted by hand.
 
 ### Connection pools
 
