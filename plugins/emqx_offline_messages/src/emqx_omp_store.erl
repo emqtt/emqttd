@@ -103,7 +103,7 @@ append(Namespace, Msg, Config) ->
 -spec append_sync(namespace(), emqx_types:message(), config()) -> ok | error().
 append_sync(Namespace, #message{topic = Topic} = Msg, #{backend_id := BackendId} = Config) ->
     case append_batch(Namespace, Topic, [encode(Msg)], Config) of
-        {ok, {Id, Offset}} -> dispatch([Msg], {{BackendId, Namespace}, Id}, Offset);
+        {ok, {Id, Offset}} -> ?MODULE:dispatch([Msg], {{BackendId, Namespace}, Id}, Offset);
         {error, _} = Error -> Error
     end.
 
