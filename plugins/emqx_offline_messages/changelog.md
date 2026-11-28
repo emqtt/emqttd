@@ -8,7 +8,7 @@
 - Replace custom MySQL queries with a fixed schema. Provide schema installation and legacy conversion SQL files.
 - Allow PostgreSQL, MySQL and Redis to run simultaneously. Reject a configuration in which the
   topic filters of two backends overlap.
-- Accept wildcard subscriptions over SQL-managed topics at any QoS. They are stored and restored
+- Accept wildcard subscriptions over managed topics at any QoS. They are stored and restored
   on connect, and they receive live messages without replay.
 - Replace MySQL `pool_size`, `batch_size` and `batch_time` with separate connection pool and writer settings.
 - Add counters that show how messages reach subscribers: live copies delivered, buffered and
