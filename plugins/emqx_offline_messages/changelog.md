@@ -11,6 +11,8 @@
 - Accept wildcard subscriptions over SQL-managed topics at any QoS. They are stored and restored
   on connect, and they receive live messages without replay.
 - Replace MySQL `pool_size`, `batch_size` and `batch_time` with separate connection pool and writer settings.
+- Add counters that show how messages reach subscribers: live copies delivered, buffered and
+  dropped, and page reads from storage.
 
 Breaking changes:
 

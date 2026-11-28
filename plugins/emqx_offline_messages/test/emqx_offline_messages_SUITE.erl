@@ -1578,6 +1578,12 @@ t_writer_crash(Config) ->
     Stored = messages(Config, <<"offline/crash-a">>) ++ messages(Config, <<"offline/crash-b">>),
     ?assertMatch([{1, _}], Stored).
 
+delivery_metrics(Config) ->
+    maps:from_list([
+        {Name, emqx_metrics_worker:get(?METRICS_WORKER, backend_id(Config), Name)}
+     || Name <- [live_delivered, live_buffered, live_dropped, pages_read]
+    ]).
+
 write_failed(Config) ->
     emqx_metrics_worker:get(?METRICS_WORKER, backend_id(Config), write_failed).
 
@@ -1924,6 +1930,7 @@ t_live_reorder(Config) ->
     Sub = client(Config, <<"reorder">>, []),
     subscribe_caught_up(Sub, <<"reorder">>, Topic),
     _ = snabbkaffe:collect_trace(),
+    Metrics0 = delivery_metrics(Config),
     %% Hold the live copy of offset 1 until the copy of offset 2 has been sent.
     ?force_ordering(
         #{?snk_kind := omp_dispatch, offset := 2, ?snk_span := {complete, _}},
@@ -1935,7 +1942,13 @@ t_live_reorder(Config) ->
     ?retry(20, 100, ?assertMatch([_], messages(Config, Topic))),
     {ok, _} = emqtt:publish(Pub2, Topic, <<"2">>, 1),
     ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
-    ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())).
+    ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())),
+    %% The copy of offset 2 waited in the buffer, and both copies were delivered live.
+    Metrics1 = delivery_metrics(Config),
+    ?assertEqual(
+        #{live_delivered => 2, live_buffered => 1, live_dropped => 0, pages_read => 0},
+        maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
+    ).
 
 -doc "Read a lost live copy from the database after the reorder timeout.".
 t_live_gap(Config) ->
@@ -1943,13 +1956,45 @@ t_live_gap(Config) ->
     Topic = <<"offline/gap">>,
     Sub = client(Config, <<"gap">>, []),
     subscribe_caught_up(Sub, <<"gap">>, Topic),
+    #{live_buffered := Buffered0, live_dropped := Dropped0, pages_read := Pages0} =
+        delivery_metrics(Config),
     Pub = client(Config, <<"gap-pub">>, []),
     ok = meck:new(emqx_omp_store, [passthrough, no_link]),
     ok = meck:expect(emqx_omp_store, dispatch, fun(_Msg, _Identity, _Offset) -> ok end),
     {ok, _} = emqtt:publish(Pub, Topic, <<"1">>, 1),
     ok = meck:delete(emqx_omp_store, dispatch, 3),
     {ok, _} = emqtt:publish(Pub, Topic, <<"2">>, 1),
-    ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))).
+    ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
+    %% The copy of offset 2 waited in the buffer until the page read.
+    #{live_buffered := Buffered1, live_dropped := Dropped1, pages_read := Pages1} =
+        delivery_metrics(Config),
+    ?assertEqual(Buffered0 + 1, Buffered1),
+    ?assertEqual(Dropped0, Dropped1),
+    ?assert(Pages1 > Pages0).
+
+-doc "Drop a live copy too far ahead of the cursor and read both messages from the database.".
+t_live_gap_dropped(Config) ->
+    restart_with(Config, #{
+        <<"read">> => #{<<"reorder_max_distance">> => 1, <<"idle_poll_interval">> => 60000}
+    }),
+    Topic = <<"offline/gap-dropped">>,
+    Sub = client(Config, <<"gap-dropped">>, []),
+    subscribe_caught_up(Sub, <<"gap-dropped">>, Topic),
+    #{live_buffered := Buffered0, live_dropped := Dropped0, pages_read := Pages0} =
+        delivery_metrics(Config),
+    %% Lose the live copy of offset 1, so that offset 2 is two offsets ahead of the cursor.
+    Pub = client(Config, <<"gap-dropped-pub">>, []),
+    ok = meck:new(emqx_omp_store, [passthrough, no_link]),
+    ok = meck:expect(emqx_omp_store, dispatch, fun(_Msg, _Identity, _Offset) -> ok end),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"1">>, 1),
+    ok = meck:delete(emqx_omp_store, dispatch, 3),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"2">>, 1),
+    ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
+    #{live_buffered := Buffered1, live_dropped := Dropped1, pages_read := Pages1} =
+        delivery_metrics(Config),
+    ?assertEqual(Buffered0, Buffered1),
+    ?assertEqual(Dropped0 + 1, Dropped1),
+    ?assert(Pages1 > Pages0).
 
 -doc "Keep a live copy that arrives during a page read and deliver it after the page.".
 t_read_overlap(Config) ->

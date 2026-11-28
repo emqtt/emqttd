@@ -230,6 +230,9 @@ result(Handler0, page, {ok, [_ | _] = Rows}) ->
     },
     %% Release consecutive buffered copies and read again while the cursor is below the tip.
     {Handler3, Messages} = drain(Handler2, Messages0),
+    #h{config = Config} = Handler3,
+    emqx_omp:count(pages_read, 1, Config),
+    emqx_omp:count(live_delivered, length(Messages) - length(Messages0), Config),
     Handler = ensure_reorder_timer(Handler3#h{
         dirty = Handler3#h.dirty orelse Handler3#h.offset_cursor < Tip
     }),
@@ -272,24 +275,29 @@ live(Offset, Msg0, Demand, Handler0) ->
         Handler0,
     Msg = message(Offset, Msg0, Handler0),
     IsNext = Offset =:= Cursor + 1 andalso Handler0#h.pending =:= undefined,
+    Config = Handler0#h.config,
     case {Demand > 0, IsNext} of
         {true, true} ->
             %% The next offset: deliver it and the buffered copies that follow it.
             {Handler, Messages} = drain(
                 Handler0#h{offset_cursor = Offset, last_activity = now_ms()}, [Msg]
             ),
+            emqx_omp:count(live_delivered, length(Messages), Config),
             {ensure_reorder_timer(Handler), lists:reverse(Messages)};
         {false, _} ->
             %% No ExtSub demand: drop this copy and recover it from the database.
+            emqx_omp:count(live_dropped, 1, Config),
             {Handler0#h{dirty = true}, []};
         {true, false} when Offset =< Cursor + Distance, map_size(ReorderBuffer) < Distance ->
             %% A small gap or a pending read: keep the copy until the missing offsets arrive.
+            emqx_omp:count(live_buffered, 1, Config),
             Handler = Handler0#h{
                 reorder_buffer = ReorderBuffer#{Offset => Msg}, last_activity = now_ms()
             },
             {ensure_reorder_timer(Handler), []};
         {true, false} ->
             %% A large gap: drop the buffered copies and read the messages from the database.
+            emqx_omp:count(live_dropped, 1 + map_size(ReorderBuffer), Config),
             {clear_reorder_buffer(Handler0#h{dirty = true}), []}
     end.
 

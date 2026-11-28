@@ -43,8 +43,19 @@ PostgreSQL, MySQL and Redis share the delivery runtime.
 -export_type([backend_id/0, config/0, update/0]).
 
 -define(BACKENDS, [postgresql, mysql, redis]).
+-define(METRICS, [
+    write_failed, rejected, skipped, live_delivered, live_buffered, live_dropped, pages_read
+]).
 
 -type backend_id() :: postgresql | mysql | redis.
+-type metric() ::
+    write_failed
+    | rejected
+    | skipped
+    | live_delivered
+    | live_buffered
+    | live_dropped
+    | pages_read.
 -type config() :: emqx_omp_backend:config().
 %% A changed backend with its new configuration, or `undefined` when it is disabled.
 -type update() :: {backend_id(), config() | undefined}.
@@ -103,9 +114,7 @@ start_changes(Updates) ->
     %% Create the metrics before any hook can use the new configurations.
     lists:foreach(
         fun({BackendId, _}) ->
-            emqx_metrics_worker:create_metrics(
-                ?METRICS_WORKER, BackendId, [write_failed, rejected, skipped]
-            )
+            emqx_metrics_worker:create_metrics(?METRICS_WORKER, BackendId, ?METRICS)
         end,
         [Update || {_, #{}} = Update <- Updates]
     ),
@@ -200,7 +209,9 @@ is_client_id_supported(ClientId, #{backend := Backend}) ->
     end.
 
 -doc "Increase a metric of the selected backend.".
--spec count(write_failed | rejected | skipped, pos_integer(), emqx_omp_backend:config()) -> ok.
+-spec count(metric(), non_neg_integer(), emqx_omp_backend:config()) -> ok.
+count(_Name, 0, _Config) ->
+    ok;
 count(Name, N, #{backend_id := BackendId}) ->
     emqx_metrics_worker:inc(?METRICS_WORKER, BackendId, Name, N).
 

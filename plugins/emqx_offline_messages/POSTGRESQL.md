@@ -239,7 +239,16 @@ The plugin reports these counters:
 
 - `write_failed`: messages that could not be written,
 - `rejected`: deliveries that a client acknowledged with an error reason code,
-- `skipped`: stored messages that could not be decoded.
+- `skipped`: stored messages that could not be decoded,
+- `live_delivered`: live copies delivered to exact-topic subscribers without a database read,
+  directly or after waiting in the reorder buffer,
+- `live_buffered`: live copies that arrived ahead of a missing offset and waited in the reorder buffer,
+- `live_dropped`: live copies dropped because the subscriber had no free in-flight slots or the gap
+  was too large; the reader gets these messages from the database instead,
+- `pages_read`: page reads from the database by exact-topic subscribers.
+
+When `pages_read` grows with the message rate, subscribers are reading from storage instead of
+receiving live copies.
 
 ### Configuration changes
 
