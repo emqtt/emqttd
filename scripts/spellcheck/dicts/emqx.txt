@@ -315,6 +315,7 @@ Tablestore
 tcp
 TCP
 TDengine
+tarpit
 templated
 ticktime
 timeseries
