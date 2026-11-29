@@ -7,8 +7,10 @@
 
 -include_lib("emqx/include/logger.hrl").
 -include_lib("typerefl/include/types.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
 
 -export([mk/1]).
+-export([check_opts/1]).
 
 %% HOCON Schema API
 -export([convert_secret/2, source/1]).
@@ -33,12 +35,36 @@
 
 -dialyzer({nowarn_function, source/1}).
 
+-define(FILE_SECRET_OPT, file_secret).
+-define(FILE_SECRET_DENIED, <<
+    "A 'file://' secret is not allowed in a namespace. Set the secret value directly."
+>>).
+
 %%
 
 -spec mk(#{atom() => _}) -> hocon_schema:field_schema().
 mk(Overrides = #{}) ->
     hoconsc:mk(secret(), maps:merge(?SCHEMA, Overrides)).
 
+-doc """
+Return the options for a HOCON check of a config that belongs to `Namespace`.
+
+In a namespace, a secret field must not refer to a file. With these options, a check
+fails for each secret field whose value is a `file://` path. The file is not read.
+""".
+-spec check_opts(?global_ns | binary()) -> #{atom() => term()}.
+check_opts(?global_ns) ->
+    #{};
+check_opts(Namespace) when is_binary(Namespace) ->
+    #{?FILE_SECRET_OPT => deny}.
+
+convert_secret(Secret, #{?FILE_SECRET_OPT := deny} = Opts) ->
+    case is_file_secret(Secret) of
+        true ->
+            throw(?FILE_SECRET_DENIED);
+        false ->
+            convert_secret(Secret, maps:remove(?FILE_SECRET_OPT, Opts))
+    end;
 convert_secret(undefined, #{}) ->
     undefined;
 convert_secret(Secret, #{make_serializable := true}) ->
@@ -57,6 +83,20 @@ convert_secret(Secret, #{}) ->
         error:_ ->
             throw(invalid_type)
     end.
+
+is_file_secret(Secret) when is_function(Secret, 0) ->
+    try emqx_secret:term(Secret) of
+        {file, _} -> true;
+        _ -> false
+    catch
+        error:badarg -> false
+    end;
+is_file_secret(<<"file://", _/binary>>) ->
+    true;
+is_file_secret("file://" ++ _) ->
+    true;
+is_file_secret(_) ->
+    false.
 
 -spec wrap(source()) -> emqx_secret:t(t()).
 wrap(<<"file://", _Filename/binary>> = Secret) ->

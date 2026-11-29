@@ -358,7 +358,10 @@ filter_check_request_and_translate_body_atom_keys(Request, RequestMeta) ->
     end,
     translate_req(Request, RequestMeta, CheckFun).
 
-translate_req(Request, ReqMeta = #{module := Module}, CheckFun) ->
+translate_req(Request, ReqMeta = #{module := Module}, CheckFun0) ->
+    %% A request from a namespaced user is checked with the namespace rules.
+    SecretOpts = emqx_schema_secret:check_opts(emqx_dashboard:get_namespace(Request)),
+    CheckFun = fun(Schema, Map, Opts) -> CheckFun0(Schema, Map, maps:merge(Opts, SecretOpts)) end,
     Spec = find_req_apispec(ReqMeta),
     try
         Params = maps:get(parameters, Spec, []),
