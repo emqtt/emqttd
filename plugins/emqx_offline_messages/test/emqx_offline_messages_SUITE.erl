@@ -2063,6 +2063,33 @@ t_live_batch_demand(Config) ->
     lists:foreach(fun(Payload) -> {ok, _} = emqtt:publish(Pub, Topic, Payload, 1) end, Payloads),
     receive_acked(Sub, Payloads).
 
+-doc "Deliver an async batch larger than the ExtSub demand live, without dropping copies.".
+t_live_batch_over_demand(Config) ->
+    %% Commit 150 messages as one batch, more than the ExtSub demand of 100 messages.
+    restart_with(Config, #{
+        <<"async_batched">> => true,
+        <<"writer">> => #{
+            <<"pool_size">> => 1,
+            <<"min_flush_timeout">> => 10000,
+            <<"max_flush_timeout">> => 10000,
+            <<"flush_max_messages">> => 150
+        }
+    }),
+    Topic = <<"offline/batch-over-demand">>,
+    Sub = client(Config, <<"batch-over-demand">>, []),
+    subscribe_caught_up(Sub, <<"batch-over-demand">>, Topic),
+    Metrics0 = delivery_metrics(Config),
+    Pub = client(Config, <<"batch-over-demand-pub">>, []),
+    Payloads = [integer_to_binary(N) || N <- lists:seq(1, 150)],
+    lists:foreach(fun(Payload) -> {ok, _} = emqtt:publish(Pub, Topic, Payload, 1) end, Payloads),
+    ?assertEqual(Payloads, payloads(receive_messages(150))),
+    %% Every copy of the batch was delivered live.
+    Metrics1 = delivery_metrics(Config),
+    ?assertEqual(
+        #{live_delivered => 150, live_buffered => 0, live_dropped => 0, pages_read => 0},
+        maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
+    ).
+
 -doc "Reject overlapping backend ownership without restarting the running PostgreSQL backend.".
 t_backend_overlap(Config) ->
     Raw = ?config(raw, Config),

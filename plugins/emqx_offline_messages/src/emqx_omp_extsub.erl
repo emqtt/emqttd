@@ -158,8 +158,10 @@ info(
         }
     }}
 ) when Id =/= undefined ->
+    %% A batch that arrives with any ExtSub demand is passed whole. Splitting it at the demand
+    %% would drop the rest and read it from the database.
     #{desired_message_count := Demand} = Context,
-    case live_batch(Offset, Batch, Demand, Handler0, []) of
+    case live_batch(Offset, Batch, Demand > 0, Handler0, []) of
         {Handler, []} -> {ok, nudge(Handler)};
         {Handler, Messages} -> {ok, nudge(Handler), Messages}
     end;
@@ -250,23 +252,21 @@ result(Handler, Kind, Error) ->
 failed(initialize, Handler) -> Handler;
 failed(page, Handler) -> Handler#h{dirty = true}.
 
--doc "Reduce the remaining ExtSub demand by the messages returned earlier in this batch.".
-live_batch(_Offset, [], _Demand, Handler, Acc) ->
+-doc "Pass the copies of a live batch in offset order.".
+live_batch(_Offset, [], _HasDemand, Handler, Acc) ->
     {Handler, lists:reverse(Acc)};
-live_batch(Offset, [Msg | Rest], Demand, Handler0, Acc) ->
-    {Handler, Messages} = live(Offset, Msg, Demand, Handler0),
-    live_batch(
-        Offset + 1, Rest, max(0, Demand - length(Messages)), Handler, lists:reverse(Messages, Acc)
-    ).
+live_batch(Offset, [Msg | Rest], HasDemand, Handler0, Acc) ->
+    {Handler, Messages} = live(Offset, Msg, HasDemand, Handler0),
+    live_batch(Offset + 1, Rest, HasDemand, Handler, lists:reverse(Messages, Acc)).
 
 -doc "Deliver consecutive copies, buffer small gaps and recover dropped copies from storage.".
 live(
-    Offset, _Msg, _Demand, #h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer} = Handler
+    Offset, _Msg, _HasDemand, #h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer} = Handler
 ) when
     Offset =< Cursor orelse is_map_key(Offset, ReorderBuffer)
 ->
     {Handler, []};
-live(Offset, Msg0, Demand, Handler0) ->
+live(Offset, Msg0, HasDemand, Handler0) ->
     #h{
         config = #{read := #{reorder_max_distance := Distance}},
         offset_cursor = Cursor,
@@ -276,7 +276,7 @@ live(Offset, Msg0, Demand, Handler0) ->
     Msg = message(Offset, Msg0, Handler0),
     IsNext = Offset =:= Cursor + 1 andalso Handler0#h.pending =:= undefined,
     Config = Handler0#h.config,
-    case {Demand > 0, IsNext} of
+    case {HasDemand, IsNext} of
         {true, true} ->
             %% The next offset: deliver it and the buffered copies that follow it.
             {Handler, Messages} = drain(
