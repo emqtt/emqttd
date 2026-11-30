@@ -34,6 +34,8 @@
 }).
 
 -dialyzer({nowarn_function, source/1}).
+%% The `is_function/2` guard in `convert_secret/2` hides the opaque `emqx_secret:t/1` type.
+-dialyzer({no_opaque, check_closure/2}).
 
 -define(FILE_SECRET_OPT, file_secret).
 -define(FILE_SECRET_DENIED, <<
@@ -58,25 +60,18 @@ check_opts(?global_ns) ->
 check_opts(Namespace) when is_binary(Namespace) ->
     #{?FILE_SECRET_OPT => deny}.
 
-convert_secret(Secret, #{?FILE_SECRET_OPT := deny} = Opts) ->
-    case is_file_secret(Secret) of
-        true ->
-            throw(?FILE_SECRET_DENIED);
-        false ->
-            convert_secret(Secret, maps:remove(?FILE_SECRET_OPT, Opts))
-    end;
 convert_secret(undefined, #{}) ->
     undefined;
-convert_secret(Secret, #{make_serializable := true}) ->
-    unicode:characters_to_binary(source(Secret));
-convert_secret(Secret, #{}) when is_function(Secret, 0) ->
-    Secret;
+convert_secret(Secret, #{make_serializable := true} = Opts) ->
+    check_source(unicode:characters_to_binary(source(Secret)), Opts);
+convert_secret(Secret, #{} = Opts) when is_function(Secret, 0) ->
+    check_closure(Secret, Opts);
 convert_secret(Secret, #{}) when is_integer(Secret) ->
     wrap(integer_to_binary(Secret));
-convert_secret(Secret, #{}) ->
+convert_secret(Secret, #{} = Opts) ->
     try unicode:characters_to_binary(Secret) of
         String when is_binary(String) ->
-            wrap(String);
+            wrap(check_source(String, Opts));
         {error, _, _} ->
             throw(invalid_string)
     catch
@@ -84,15 +79,23 @@ convert_secret(Secret, #{}) ->
             throw(invalid_type)
     end.
 
-%% `source/1` turns a wrapped secret back into its text, so one match covers both forms.
-is_file_secret(Secret) ->
-    try source(Secret) of
-        <<"file://", _/binary>> -> true;
-        "file://" ++ _ -> true;
-        _ -> false
+%% Check the normalized source text of a secret against the check options.
+check_source(<<"file://", _/binary>>, #{?FILE_SECRET_OPT := deny}) ->
+    throw(?FILE_SECRET_DENIED);
+check_source(Source, #{}) ->
+    Source.
+
+%% A closure is an already converted secret: check the source it was made from.
+%% A closure that `emqx_secret` did not make has no source to check.
+check_closure(Secret, #{?FILE_SECRET_OPT := deny} = Opts) ->
+    try unicode:characters_to_binary(source(Secret)) of
+        Source -> _ = check_source(Source, Opts)
     catch
-        error:badarg -> false
-    end.
+        error:badarg -> ok
+    end,
+    Secret;
+check_closure(Secret, #{}) ->
+    Secret.
 
 -spec wrap(source()) -> emqx_secret:t(t()).
 wrap(<<"file://", _Filename/binary>> = Secret) ->
