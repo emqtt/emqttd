@@ -309,6 +309,12 @@ do_redact_v(<<"file://", _/binary>> = V) ->
     V;
 do_redact_v("file://" ++ _ = V) ->
     V;
+%% An empty value holds no secret. It stays readable, so a reader can tell an
+%% unset secret from a configured one.
+do_redact_v(<<>>) ->
+    <<>>;
+do_redact_v("") ->
+    "";
 do_redact_v(B) when is_binary(B) ->
     <<?REDACT_VAL>>;
 do_redact_v(L) when is_list(L) ->
