@@ -31,7 +31,7 @@ down, and after the channels whose `DOWN` message was lost with the old process.
 -export([start_link/2, pool_size/0, monitor_channel/1]).
 
 -ifdef(TEST).
--export([sync/0]).
+-export([sync/0, batch_size/0]).
 -endif.
 
 %% gen_batch_server callbacks

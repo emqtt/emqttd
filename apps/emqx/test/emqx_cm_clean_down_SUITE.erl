@@ -16,8 +16,6 @@
 
 -define(N_CLIENTS, 100).
 -define(CORE_RPC, {mria_lib, rpc_call_nothrow, 4}).
-%% The same value as in emqx_cm_worker.
--define(MAX_BATCH_SIZE, 1000).
 
 suite() -> [{timetrap, {minutes, 3}}].
 
@@ -52,7 +50,6 @@ end_per_testcase(_TestCase, Config) ->
     _ = erpc:call(Repl, erlang, trace_pattern, [?CORE_RPC, false, [call_count]]),
     _ = erpc:call(Repl, meck, unload, []),
     ok = resume_pool(Repl),
-    ok = set_batch_size(Repl, ?MAX_BATCH_SIZE),
     ok = set_history_retain(Config, 0),
     %% A failed case can leave channels on the replicant.
     ok = erpc:call(Repl, ?MODULE, kill_all_channels, []),
@@ -127,30 +124,17 @@ t_batch_unregister_history(Config) ->
     ).
 
 -doc """
-`node.channel_cleanup_batch_size` limits the channels of one registry call:
-it is the batch size of the clean-down workers.
+One registry call removes at most the batch size of channels. The replicant has
+the default batch size.
 """.
-t_batch_size_config(Config) ->
+t_batch_size(Config) ->
     Core = ?config(core, Config),
     Repl = ?config(repl, Config),
-    BatchSize = 10,
-    ok = set_batch_size(Repl, BatchSize),
-    ok = fake_channels_down_with_pool_suspended(Repl, <<"small">>, ?N_CLIENTS),
+    BatchSize = erpc:call(Repl, emqx_cm_worker, batch_size, []),
+    Rest = BatchSize div 2,
+    ok = fake_channels_down_with_pool_suspended(Repl, <<"size">>, 2 * BatchSize + Rest),
     ok = wait_clean_down(Repl, Core),
-    ?assertEqual(lists:duplicate(?N_CLIENTS div BatchSize, BatchSize), batch_counts()).
-
--doc """
-A configured batch size above the maximum, such as the default of an older
-release, is capped.
-""".
-t_batch_size_cap(Config) ->
-    Core = ?config(core, Config),
-    Repl = ?config(repl, Config),
-    N = 2 * ?MAX_BATCH_SIZE + 500,
-    ok = set_batch_size(Repl, 100_000),
-    ok = fake_channels_down_with_pool_suspended(Repl, <<"cap">>, N),
-    ok = wait_clean_down(Repl, Core),
-    ?assertEqual([?MAX_BATCH_SIZE, ?MAX_BATCH_SIZE, 500], batch_counts()).
+    ?assertEqual([BatchSize, BatchSize, Rest], batch_counts()).
 
 -doc """
 When the registry call fails, the clean-down still removes the local rows of
@@ -327,24 +311,6 @@ batch_counts() ->
             emqx_cm_registry_unregister_channels, snabbkaffe:collect_trace()
         )
     ].
-
-%% Set the batch size, and restart the clean-down workers when it changes: a
-%% worker reads the batch size when it starts.
-set_batch_size(Node, Size) ->
-    Path = [node, channel_cleanup_batch_size],
-    %% The nodes of this suite do not load the schema of the `node` root.
-    case erpc:call(Node, emqx_config, get, [Path, ?MAX_BATCH_SIZE]) of
-        Size ->
-            ok;
-        _ ->
-            ok = erpc:call(Node, emqx_config, put, [Path, Size]),
-            ok = erpc:call(Node, supervisor, terminate_child, [emqx_cm_sup, emqx_cm_pool_sup]),
-            ?retry(100, 50, ?assertEqual([], pool_workers(Node))),
-            {ok, _} = erpc:call(Node, supervisor, restart_child, [emqx_cm_sup, emqx_cm_pool_sup]),
-            NWorkers = erpc:call(Node, emqx_vm, schedulers, []),
-            ?retry(100, 50, ?assertEqual(NWorkers, length(pool_workers(Node)))),
-            ok
-    end.
 
 connect(ClientId, Port) ->
     {ok, C} = emqtt:start_link([{clientid, ClientId}, {port, Port}]),

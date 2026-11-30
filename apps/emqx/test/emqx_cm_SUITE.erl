@@ -776,6 +776,21 @@ t_open_session_reaps_local_tombstone(_) ->
     %% (that happens later in the channel's connect handler).
     ?assertEqual([], emqx_cm_registry:lookup_all_channels(ClientId)).
 
+%% The batch size of the clean-down workers is `node.channel_cleanup_batch_size`,
+%% at most 1000.
+t_clean_down_batch_size(_) ->
+    Path = [node, channel_cleanup_batch_size],
+    ?assertEqual(1000, emqx_cm_worker:batch_size()),
+    try
+        ok = emqx_config:put(Path, 10),
+        ?assertEqual(10, emqx_cm_worker:batch_size()),
+        %% The default of an older release.
+        ok = emqx_config:put(Path, 100_000),
+        ?assertEqual(1000, emqx_cm_worker:batch_size())
+    after
+        ok = emqx_config:put(Path, 1000)
+    end.
+
 suspend_cm_workers() ->
     lists:foreach(fun(W) -> ok = sys:suspend(W) end, cm_workers()).
 
