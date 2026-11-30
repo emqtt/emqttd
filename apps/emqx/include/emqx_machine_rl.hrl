@@ -13,4 +13,5 @@
 -define(emqx_rl_cluster_rpc, 24).
 -define(emqx_rl_joinable, 24).
 -define(emqx_rl_ready, 300).
+-define(emqx_rl_plugins_started, 24).
 -endif.

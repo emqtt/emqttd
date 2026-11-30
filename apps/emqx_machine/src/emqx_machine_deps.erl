@@ -60,7 +60,9 @@ descr(emqx_rl_cluster_rpc) ->
 descr(emqx_rl_joinable) ->
     "EMQX broker is ready for clustering";
 descr(emqx_rl_ready) ->
-    "EMQX system is fully up".
+    "EMQX system is fully up";
+descr(emqx_rl_plugins_started) ->
+    "Plugins are started".
 
 -doc """
 List of vertices.
@@ -73,16 +75,17 @@ vertices() ->
         emqx_rl_boot,
         emqx_rl_cluster_rpc,
         emqx_rl_joinable,
-        emqx_rl_ready
+        emqx_rl_ready,
+        emqx_rl_plugins_started
     ].
 
 -doc """
 This function allows to restrict the closed interval of allowed run levels for a vertex.
 """.
 range(emqx_rl_joinable) ->
-    %% EMQX should become "joinable" (i.e. being able to accept joins
-    %% from other nodes) *before* reaching cluster RL - otherwise no
-    %% cluster will ever form:
+    %% EMQX should become "joinable" (i.e. being able to accept join
+    %% request from other nodes) *before* reaching cluster RL -
+    %% otherwise no cluster will ever form:
     {?min_level, ?classy_rl_cluster - 1};
 range(_) ->
     {?min_level, ?max_level}.
@@ -111,7 +114,8 @@ edges() ->
         {emqx_rl_mria_ready, emqx_rl_boot, []},
         {emqx_rl_boot, emqx_rl_cluster_rpc, []},
         {emqx_rl_boot, emqx_rl_ready, []},
-        {emqx_rl_boot, emqx_rl_joinable, []}
+        {emqx_rl_boot, emqx_rl_joinable, []},
+        {emqx_rl_boot, emqx_rl_plugins_started, []}
     ].
 
 -doc """
