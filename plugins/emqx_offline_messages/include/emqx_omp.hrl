@@ -11,7 +11,9 @@
     new :: map()
 }).
 
-%% `{{BackendId, Namespace}, TopicId, Offset}` of a message returned to ExtSub.
+%% Message header with the position of a message that a reader passes to ExtSub, as
+%% `{{BackendId, Namespace}, TopicId, Offset}`. The reader reads it back when the client
+%% acknowledges the message, to find the acknowledged offset.
 -define(OMP_POSITION, omp_position).
 
 %% Fields of `emqx_omp_backend:page_row()`.
