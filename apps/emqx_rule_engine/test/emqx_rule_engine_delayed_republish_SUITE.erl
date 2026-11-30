@@ -21,6 +21,7 @@ init_per_suite(Config) ->
         [
             emqx_conf,
             emqx_modules,
+            {emqx_retainer, #{config => "retainer.stop_publish_clear_msg = true"}},
             emqx_rule_engine,
             emqx_management,
             emqx_mgmt_api_test_util:emqx_dashboard()
@@ -55,7 +56,7 @@ t_delayed_republish(Config) ->
 -doc "Check action metrics and delivery for an absolute delayed publish timestamp.".
 t_delayed_republish_absolute(Config) ->
     Timestamp = integer_to_binary(erlang:system_time(second) + 5),
-    delayed_republish(Config, Timestamp, true).
+    delayed_republish(Config, Timestamp, false).
 
 -doc "Check action metrics and delivery when the delayed interval is zero.".
 t_delayed_republish_immediate(Config) ->
@@ -89,6 +90,31 @@ t_republish_blocked(Config) ->
     assert_metrics(Id, 0, 1),
     assert_received_metrics(ReceivedBefore, 1),
     ?assertNotReceive({publish, _}, 300, blocked_message_delivered).
+
+-doc "Check that delayed publishing rejects retained clears from MQTT clients and Republish.".
+t_delayed_retained_clear_blocked(Config) ->
+    Client = ?config(client, Config),
+    Input = <<"delayed_republish/input">>,
+    Output = <<"delayed_republish/retained">>,
+    Delayed = <<"$delayed/60/", Output/binary>>,
+    RetainOpts = [{qos, 1}, {retain, true}],
+    {ok, _} = emqtt:publish(Client, Output, <<"original">>, RetainOpts),
+    on_exit(fun() -> emqx_retainer:delete(Output) end),
+    Id = create_rule(upstream, Input, Delayed, true),
+    ReceivedBefore = received_metrics(),
+    Reports = emqx_cth_log_capture:capture(info, fun() ->
+        {ok, _} = emqtt:publish(Client, Delayed, <<>>, RetainOpts),
+        {ok, _} = emqtt:publish(Client, Input, <<>>, 1)
+    end),
+    ?assertEqual(0, emqx_delayed:delayed_count()),
+    assert_metrics(Id, 0, 1),
+    assert_received_metrics(ReceivedBefore, 2),
+    ?assertMatch(
+        [#{topic := Delayed, reason := "allow_publish is false"}, #{topic := Delayed, from := Id}],
+        [Report || #{msg := "delayed_publish_rejected"} = Report <- Reports]
+    ),
+    {ok, _, [1]} = emqtt:subscribe(Client, Output, 1),
+    ?assertReceive({publish, #{topic := Output, payload := <<"original">>, retain := true}}, 1000).
 
 -doc "Check that ordinary republishing without subscribers still succeeds.".
 t_republish_no_subscribers(Config) ->
@@ -138,6 +164,9 @@ block_publish(Msg, _Topic) ->
     {ok, Msg}.
 
 create_rule(Name, Input, Output) ->
+    create_rule(Name, Input, Output, false).
+
+create_rule(Name, Input, Output, Retain) ->
     Id = <<"delayed_republish_", (atom_to_binary(Name))/binary>>,
     SQL = iolist_to_binary(
         io_lib:format(
@@ -153,7 +182,7 @@ create_rule(Name, Input, Output) ->
         actions => [
             #{
                 function => republish,
-                args => #{topic => Output, qos => 1, retain => false, payload => <<"${payload}">>}
+                args => #{topic => Output, qos => 1, retain => Retain, payload => <<"${payload}">>}
             }
         ]
     }),

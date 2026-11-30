@@ -130,6 +130,21 @@ create_tables() ->
 %%------------------------------------------------------------------------------
 %% Hooks
 %%------------------------------------------------------------------------------
+%% The retainer can suppress a retained clear and let the publish hook chain continue.
+on_message_publish(
+    Msg = #message{
+        topic = <<"$delayed/", _/binary>> = Topic,
+        headers = #{allow_publish := false},
+        from = From
+    }
+) ->
+    ?SLOG(info, #{
+        msg => "delayed_publish_rejected",
+        reason => "allow_publish is false",
+        topic => Topic,
+        from => From
+    }),
+    {stop, Msg};
 on_message_publish(
     Msg = #message{
         id = Id,
