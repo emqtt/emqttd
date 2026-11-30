@@ -2153,6 +2153,59 @@ t_live_batch_beyond_window(Config) ->
         delivery_delta(Config, Metrics0)
     ).
 
+-doc """
+Switch a slow subscriber to database reads on each publish burst and back to live delivery
+after it catches up, six times in a row.
+""".
+t_slow_client_bursts(Config) ->
+    %% Asynchronous writes, so that a burst is faster than the client on every backend, in
+    %% batches of 20. No idle polls, so that every database read is a recovery.
+    restart_with(Config, #{
+        <<"async_batched">> => true,
+        <<"writer">> => #{<<"pool_size">> => 1, <<"flush_max_messages">> => 20},
+        <<"read">> => #{<<"page_max_messages">> => 100, <<"idle_poll_interval">> => 60000}
+    }),
+    Topic = <<"offline/slow-bursts">>,
+    Sub = client(Config, <<"slow-bursts">>, [{auto_ack, false}]),
+    subscribe_caught_up(Sub, <<"slow-bursts">>, Topic),
+    Pub = client(Config, <<"slow-bursts-pub">>, []),
+    lists:foreach(
+        fun(Cycle) ->
+            Base = (Cycle - 1) * 310,
+            %% A burst faster than the client: the reader drops live copies and reads the
+            %% messages from the database while the client acknowledges.
+            Burst = [integer_to_binary(N) || N <- lists:seq(Base + 1, Base + 300)],
+            Metrics0 = delivery_metrics(Config),
+            Parent = self(),
+            spawn_link(fun() ->
+                lists:foreach(fun(P) -> {ok, _} = emqtt:publish(Pub, Topic, P, 1) end, Burst),
+                Parent ! {burst_published, Cycle}
+            end),
+            ?assertEqual(Burst, receive_slowly(Sub, 300)),
+            ?assertReceive({burst_published, Cycle}, 5000),
+            #{live_dropped := Dropped, pages_read := Pages} = delivery_delta(Config, Metrics0),
+            ?assert(Dropped > 0, #{cycle => Cycle}),
+            ?assert(Pages > 0, #{cycle => Cycle}),
+            %% A trickle slower than the client after the catch-up is delivered live.
+            Trickle = [integer_to_binary(N) || N <- lists:seq(Base + 301, Base + 310)],
+            Metrics1 = delivery_metrics(Config),
+            lists:foreach(
+                fun(P) ->
+                    {ok, _} = emqtt:publish(Pub, Topic, P, 1),
+                    ?assertEqual([P], receive_slowly(Sub, 1)),
+                    timer:sleep(100)
+                end,
+                Trickle
+            ),
+            ?assertEqual(
+                #{live_delivered => 10, live_buffered => 0, live_dropped => 0, pages_read => 0},
+                delivery_delta(Config, Metrics1),
+                #{cycle => Cycle}
+            )
+        end,
+        lists:seq(1, 6)
+    ).
+
 -doc "Reject overlapping backend ownership without restarting the running PostgreSQL backend.".
 t_backend_overlap(Config) ->
     Raw = ?config(raw, Config),
@@ -2271,6 +2324,18 @@ subscribe_earliest(Config, ClientId, Topic) ->
         ?config(db, Config), ?config(namespace, Config), ClientId, Topic, #{qos => 1}, earliest
     ),
     ok.
+
+-doc "Receive `N` messages and acknowledge each 10 ms after it arrives, like a slow client.".
+receive_slowly(_Sub, 0) ->
+    [];
+receive_slowly(Sub, N) ->
+    receive
+        {publish, #{payload := Payload, packet_id := PacketId}} ->
+            timer:sleep(10),
+            ok = emqtt:puback(Sub, PacketId),
+            [Payload | receive_slowly(Sub, N - 1)]
+    after 10000 -> ct:fail({missing_messages, N})
+    end.
 
 -doc "Receive the payloads one at a time and acknowledge each before the next can arrive.".
 receive_acked(Sub, Payloads) ->
