@@ -14,6 +14,7 @@
 -define(ALL_IS_WELL, 200).
 -define(PARTIALLY_OK, 202).
 -define(BAD_REQUEST, 400).
+-define(PUBLISH_REJECTED, 406).
 -define(DISPATCH_ERROR, 503).
 
 -behaviour(minirest_api).
@@ -53,12 +54,20 @@ schema("/publish") ->
                 ?ALL_IS_WELL => hoconsc:mk(hoconsc:ref(?MODULE, publish_ok)),
                 ?PARTIALLY_OK => hoconsc:mk(hoconsc:ref(?MODULE, publish_error)),
                 ?BAD_REQUEST => hoconsc:mk(hoconsc:ref(?MODULE, bad_request)),
+                ?PUBLISH_REJECTED => hoconsc:mk(hoconsc:ref(?MODULE, publish_error)),
                 ?DISPATCH_ERROR => hoconsc:mk(hoconsc:ref(?MODULE, publish_error))
             },
             log_meta => emqx_dashboard_audit:importance(low)
         }
     };
 schema("/publish/bulk") ->
+    Results = hoconsc:mk(
+        hoconsc:array(
+            hoconsc:union([
+                hoconsc:ref(?MODULE, publish_ok), hoconsc:ref(?MODULE, publish_error)
+            ])
+        )
+    ),
     #{
         'operationId' => publish_batch,
         post => #{
@@ -67,13 +76,10 @@ schema("/publish/bulk") ->
             'requestBody' => hoconsc:mk(hoconsc:array(hoconsc:ref(?MODULE, publish_message)), #{}),
             responses => #{
                 ?ALL_IS_WELL => hoconsc:mk(hoconsc:array(hoconsc:ref(?MODULE, publish_ok)), #{}),
-                ?PARTIALLY_OK => hoconsc:mk(
-                    hoconsc:array(hoconsc:ref(?MODULE, publish_error)), #{}
-                ),
+                ?PARTIALLY_OK => Results,
                 ?BAD_REQUEST => bad_request_schema(),
-                ?DISPATCH_ERROR => hoconsc:mk(
-                    hoconsc:array(hoconsc:ref(?MODULE, publish_error)), #{}
-                )
+                ?PUBLISH_REJECTED => Results,
+                ?DISPATCH_ERROR => Results
             },
             log_meta => emqx_dashboard_audit:importance(low)
         }
@@ -206,8 +212,7 @@ fields(bad_request) ->
 publish(post, #{body := Body}) ->
     case message(Body) of
         {ok, Message} ->
-            Res = emqx_mgmt:publish(Message),
-            publish_result_to_http_reply(Message, Res);
+            publish_message(Message);
         {error, Reason} ->
             {?BAD_REQUEST, make_bad_req_reply(Reason)}
     end.
@@ -215,17 +220,26 @@ publish(post, #{body := Body}) ->
 publish_batch(post, #{body := Body}) ->
     case messages(Body) of
         {ok, Messages} ->
-            ResList = lists:map(
-                fun(Message) ->
-                    Res = emqx_mgmt:publish(Message),
-                    publish_result_to_http_reply(Message, Res)
-                end,
-                Messages
-            ),
+            ResList = lists:map(fun publish_message/1, Messages),
             publish_results_to_http_reply(ResList);
         {error, Reason} ->
             {?BAD_REQUEST, make_bad_req_reply(Reason)}
     end.
+
+publish_message(#message{topic = <<"$delayed/", _/binary>>} = Message) ->
+    case emqx_mgmt:publish(Message, #{hook_prohibition_as_error => true}) of
+        {blocked, #message{headers = #{delayed_publish_accepted := true}}} ->
+            {?ALL_IS_WELL, make_publish_response(Message)};
+        Routes when is_list(Routes) ->
+            publish_result_to_http_reply(Message, Routes);
+        _Rejected ->
+            {?PUBLISH_REJECTED,
+                make_publish_error_response(
+                    ?RC_IMPLEMENTATION_SPECIFIC_ERROR, delayed_publish_rejected
+                )}
+    end;
+publish_message(Message) ->
+    publish_result_to_http_reply(Message, emqx_mgmt:publish(Message)).
 
 make_bad_req_reply(invalid_topic_name) ->
     make_publish_error_response(?RC_TOPIC_NAME_INVALID);
@@ -264,8 +278,6 @@ is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
 %% No preceding payload format indicator to compare against.
 %% Content-Type check should be done at HTTP layer but not here.
 %% 153                Payload format invalid                  400
-publish_result_to_http_reply(#message{topic = <<"$delayed/", _/binary>>} = Message, []) ->
-    {?ALL_IS_WELL, make_publish_response(Message)};
 publish_result_to_http_reply(_Message, []) ->
     %% matched no subscriber
     {?PARTIALLY_OK, make_publish_error_response(?RC_NO_MATCHING_SUBSCRIBERS)};
@@ -292,28 +304,9 @@ publish_result_to_http_reply(Message, PublishResult) ->
             {?DISPATCH_ERROR, ErrorBody}
     end.
 
-%% @hidden Reply batch publish result.
-%% 200 if all published OK.
-%% 202 if at least one message matched no subscribers.
-%% 503 for temp errors duing EMQX restart
 publish_results_to_http_reply([_ | _] = ResList) ->
-    {Codes0, BodyL} = lists:unzip(ResList),
-    Codes = lists:usort(Codes0),
-    HasFailure = lists:member(?DISPATCH_ERROR, Codes),
-    All200 = (Codes =:= [?ALL_IS_WELL]),
-    Code =
-        case All200 of
-            true ->
-                %% All OK
-                ?ALL_IS_WELL;
-            false when not HasFailure ->
-                %% Partially OK
-                ?PARTIALLY_OK;
-            false ->
-                %% At least one failed
-                ?DISPATCH_ERROR
-        end,
-    {Code, BodyL}.
+    {Codes, Bodies} = lists:unzip(ResList),
+    {lists:max(Codes), Bodies}.
 
 message(Map) ->
     try

@@ -51,16 +51,15 @@ end_per_testcase(_Case, _Config) ->
 
 -doc "Check delayed delivery, downstream rule execution, and action metrics.".
 t_delayed_republish(Config) ->
-    delayed_republish(Config, <<"5">>, true).
+    delayed_republish(Config, relative).
 
 -doc "Check action metrics and delivery for an absolute delayed publish timestamp.".
 t_delayed_republish_absolute(Config) ->
-    Timestamp = integer_to_binary(erlang:system_time(second) + 5),
-    delayed_republish(Config, Timestamp, false).
+    delayed_republish(Config, absolute).
 
 -doc "Check action metrics and delivery when the delayed interval is zero.".
 t_delayed_republish_immediate(Config) ->
-    delayed_republish(Config, <<"0">>, false).
+    delayed_republish(Config, immediate).
 
 -doc "Check that a full delayed queue remains an action failure.".
 t_delayed_queue_full(Config) ->
@@ -100,7 +99,7 @@ t_delayed_retained_clear_blocked(Config) ->
     RetainOpts = [{qos, 1}, {retain, true}],
     {ok, _} = emqtt:publish(Client, Output, <<"original">>, RetainOpts),
     on_exit(fun() -> emqx_retainer:delete(Output) end),
-    Id = create_rule(upstream, Input, Delayed, true),
+    Id = create_rule(upstream, Input, Delayed, #{retain => true}),
     ReceivedBefore = received_metrics(),
     Reports = emqx_cth_log_capture:capture(info, fun() ->
         {ok, _} = emqtt:publish(Client, Delayed, <<>>, RetainOpts),
@@ -128,27 +127,39 @@ t_republish_no_subscribers(Config) ->
     assert_metrics(Id, 1, 0),
     assert_received_metrics(ReceivedBefore, 2).
 
-delayed_republish(Config, Delay, CheckDelay) ->
+delayed_republish(Config, Mode) ->
     Client = ?config(client, Config),
     Input = <<"delayed_republish/input">>,
     Output = <<"delayed_republish/output">>,
     Final = <<"delayed_republish/final">>,
-    Upstream = create_rule(upstream, Input, <<"$delayed/", Delay/binary, "/", Output/binary>>),
-    Downstream = create_rule(downstream, Output, Final),
+    %% Each rule appends the broker timestamp of its incoming message.
+    WithTimestamp = #{payload => <<"${payload}/${publish_received_at}">>},
+    Upstream = create_rule(
+        upstream, Input, <<"$delayed/${payload}/", Output/binary>>, WithTimestamp
+    ),
+    Downstream = create_rule(downstream, Output, Final, WithTimestamp),
     {ok, _, [1]} = emqtt:subscribe(Client, Final, 1),
     ReceivedBefore = received_metrics(),
-    {ok, _} = emqtt:publish(Client, Input, <<"delayed">>, 1),
-    assert_delayed_delivery(CheckDelay),
-    ?assertReceive({publish, #{topic := Final, payload := <<"delayed">>}}, 7000),
+    Delay =
+        case Mode of
+            relative -> 5;
+            absolute -> erlang:system_time(second) + 5;
+            immediate -> 0
+        end,
+    Payload = integer_to_binary(Delay),
+    {ok, _} = emqtt:publish(Client, Input, Payload, 1),
+    {publish, #{payload := Delivered}} = ?assertReceive({publish, #{topic := Final}}, 7000),
+    [Payload, PublishedAt, DeliveredAt] = binary:split(Delivered, <<"/">>, [global]),
+    DueAt =
+        case Mode of
+            absolute -> Delay * 1000;
+            _ -> binary_to_integer(PublishedAt) + Delay * 1000
+        end,
+    ?assert(binary_to_integer(DeliveredAt) >= DueAt),
     assert_metrics(Upstream, 1, 0),
     assert_metrics(Downstream, 1, 0),
     assert_received_metrics(ReceivedBefore, 3),
     ?assertNotReceive({publish, _}, 300, duplicate_delivery).
-
-assert_delayed_delivery(false) ->
-    ok;
-assert_delayed_delivery(true) ->
-    ?assertNotReceive({publish, _}, 500, delivered_too_early).
 
 received_metrics() ->
     #{
@@ -166,10 +177,13 @@ block_publish(Msg, _Topic) ->
     {ok, Msg}.
 
 create_rule(Name, Input, Output) ->
-    create_rule(Name, Input, Output, false).
+    create_rule(Name, Input, Output, #{}).
 
-create_rule(Name, Input, Output, Retain) ->
+create_rule(Name, Input, Output, Overrides) ->
     Id = <<"delayed_republish_", (atom_to_binary(Name))/binary>>,
+    Args = maps:merge(
+        #{topic => Output, qos => 1, retain => false, payload => <<"${payload}">>}, Overrides
+    ),
     SQL = iolist_to_binary(
         io_lib:format(
             """
@@ -184,7 +198,7 @@ create_rule(Name, Input, Output, Retain) ->
         actions => [
             #{
                 function => republish,
-                args => #{topic => Output, qos => 1, retain => Retain, payload => <<"${payload}">>}
+                args => Args
             }
         ]
     }),
