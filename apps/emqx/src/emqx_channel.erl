@@ -809,6 +809,9 @@ post_process_connect(
         {error, client_id_unavailable} ->
             ReasonString = <<"THROTTLED">>,
             handle_out(connack, {?RC_SERVER_BUSY, ReasonString}, Channel);
+        {error, session_resuming} ->
+            ReasonString = <<"SESSION_RESUMING">>,
+            handle_out(connack, {?RC_SERVER_BUSY, ReasonString}, Channel);
         {error, Reason} ->
             ?SLOG(error, #{msg => "failed_to_open_session", reason => Reason}),
             handle_out(connack, ?RC_UNSPECIFIED_ERROR, Channel)
@@ -1533,19 +1536,14 @@ not_nacked_by_hook({deliver, _Topic, Msg}) ->
 %%--------------------------------------------------------------------
 
 %% Packet too large on an already-established connection.
+%% Close the connection only. The session stays until it expires.
 handle_frame_error(
-    Reason = #{cause := frame_too_large},
-    Channel = #channel{conn_state = ConnState, conninfo = ConnInfo}
+    #{cause := frame_too_large},
+    Channel = #channel{conn_state = ConnState}
 ) when
     ?IS_CONNECTED_OR_REAUTHENTICATING(ConnState)
 ->
-    ShutdownCount = shutdown_count(frame_error_kind(Reason, frame_error), Reason, Channel),
-    case proto_ver(Reason, ConnInfo) of
-        ?MQTT_PROTO_V5 ->
-            handle_out(disconnect, {?RC_PACKET_TOO_LARGE, frame_too_large}, Channel);
-        _ ->
-            shutdown(ShutdownCount, Channel)
-    end;
+    handle_out(disconnect, {?RC_PACKET_TOO_LARGE, frame_too_large}, Channel);
 %% A CONNECT larger than `max_connect_packet_size'. Counted on its own, so an
 %% operator can tell clients hitting a configured limit from clients sending
 %% garbage.
@@ -1861,6 +1859,12 @@ handle_call(discard, Channel = #channel{conninfo = ConnInfo}) ->
         []
     );
 %% Session Takeover
+handle_call({takeover, 'begin'}, Channel = #channel{takeover = #resumption{}}) ->
+    %% This channel resumed the session, and the takeover of the previous
+    %% channel is not finished until `continue' is handled. Refuse to hand the
+    %% session over now: its pending messages would be lost. The new
+    %% connection gets CONNACK `server_busy' and can retry.
+    reply({error, session_resuming}, Channel);
 handle_call(
     {takeover, 'begin'},
     Channel = #channel{conninfo = #{expiry_interval := 0}}

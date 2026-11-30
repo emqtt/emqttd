@@ -1289,7 +1289,10 @@ do_verify_mfa_token(Username, MfaToken, IsPwdOk) ->
                     {ok, ok} = set_mfa_state(Username, NewState),
                     ok;
                 {error, Reason} ->
-                    %% Token is not OK
+                    %% Token is not OK. Count it as an unsuccessful login
+                    %% attempt, whatever the password check returned.
+                    %% The caller does not count an MFA error again.
+                    ok = emqx_dashboard_login_lock:register_unsuccessful_login(Username),
                     {error, Reason}
             end;
         _ ->
@@ -1367,9 +1370,9 @@ sign_token(Username, Password, MfaToken) ->
 -spec complete_scram_login(#?ADMIN{}, term()) ->
     {ok, map()} | {error, term()}.
 complete_scram_login(#?ADMIN{username = Username, pwdhash = PwdHash} = User, MfaToken) ->
+    %% The caller checks the login lock before it verifies the client proof.
     ExpiredTime = emqx:get_config([dashboard, password_expired_time], 0),
     maybe
-        ok ?= emqx_dashboard_login_lock:verify(Username),
         MfaVerifyResult = verify_mfa_token(Username, MfaToken, true),
         ok ?= check_mfa_pwd(MfaVerifyResult, true),
         ok ?= check_unchanged_default_credentials_hash(PwdHash),
