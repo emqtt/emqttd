@@ -7,8 +7,10 @@
 
 -include_lib("emqx/include/logger.hrl").
 -include_lib("typerefl/include/types.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
 
 -export([mk/1]).
+-export([check_opts/1]).
 
 %% HOCON Schema API
 -export([convert_secret/2, source/1]).
@@ -32,6 +34,13 @@
 }).
 
 -dialyzer({nowarn_function, source/1}).
+%% The `is_function/2` guard in `convert_secret/2` hides the opaque `emqx_secret:t/1` type.
+-dialyzer({no_opaque, check_closure/2}).
+
+-define(FILE_SECRET_OPT, file_secret).
+-define(FILE_SECRET_DENIED, <<
+    "A 'file://' secret is not allowed in a namespace. Set the secret value directly."
+>>).
 
 %%
 
@@ -39,24 +48,54 @@
 mk(Overrides = #{}) ->
     hoconsc:mk(secret(), maps:merge(?SCHEMA, Overrides)).
 
+-doc """
+Return the options for a HOCON check of a config that belongs to `Namespace`.
+
+In a namespace, a secret field must not refer to a file. With these options, a check
+fails for each secret field whose value is a `file://` path. The file is not read.
+""".
+-spec check_opts(?global_ns | binary()) -> #{atom() => term()}.
+check_opts(?global_ns) ->
+    #{};
+check_opts(Namespace) when is_binary(Namespace) ->
+    #{?FILE_SECRET_OPT => deny}.
+
 convert_secret(undefined, #{}) ->
     undefined;
-convert_secret(Secret, #{make_serializable := true}) ->
-    unicode:characters_to_binary(source(Secret));
-convert_secret(Secret, #{}) when is_function(Secret, 0) ->
-    Secret;
+convert_secret(Secret, #{make_serializable := true} = Opts) ->
+    check_source(unicode:characters_to_binary(source(Secret)), Opts);
+convert_secret(Secret, #{} = Opts) when is_function(Secret, 0) ->
+    check_closure(Secret, Opts);
 convert_secret(Secret, #{}) when is_integer(Secret) ->
     wrap(integer_to_binary(Secret));
-convert_secret(Secret, #{}) ->
+convert_secret(Secret, #{} = Opts) ->
     try unicode:characters_to_binary(Secret) of
         String when is_binary(String) ->
-            wrap(String);
+            wrap(check_source(String, Opts));
         {error, _, _} ->
             throw(invalid_string)
     catch
         error:_ ->
             throw(invalid_type)
     end.
+
+%% Check the normalized source text of a secret against the check options.
+check_source(<<"file://", _/binary>>, #{?FILE_SECRET_OPT := deny}) ->
+    throw(?FILE_SECRET_DENIED);
+check_source(Source, #{}) ->
+    Source.
+
+%% A closure is an already converted secret: check the source it was made from.
+%% A closure that `emqx_secret` did not make has no source to check.
+check_closure(Secret, #{?FILE_SECRET_OPT := deny} = Opts) ->
+    try unicode:characters_to_binary(source(Secret)) of
+        Source -> _ = check_source(Source, Opts)
+    catch
+        error:badarg -> ok
+    end,
+    Secret;
+check_closure(Secret, #{}) ->
+    Secret.
 
 -spec wrap(source()) -> emqx_secret:t(t()).
 wrap(<<"file://", _Filename/binary>> = Secret) ->
