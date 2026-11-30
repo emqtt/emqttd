@@ -193,7 +193,11 @@ dispatch([#message{topic = Topic} | _] = Messages, {Namespace, Id}, Offset) ->
         omp_dispatch,
         #{topic => Topic, offset => Offset},
         emqx_broker:dispatch_info(Topic, #omp_live{
-            namespace = Namespace, topic_id = Id, offset = Offset, messages = Messages
+            namespace = Namespace,
+            topic_id = Id,
+            offset = Offset,
+            count = length(Messages),
+            messages = Messages
         })
     ).
 

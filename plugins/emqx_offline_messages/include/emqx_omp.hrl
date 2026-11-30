@@ -38,8 +38,10 @@
 -record(omp_live, {
     namespace :: {emqx_omp:backend_id(), emqx_omp_backend:namespace()},
     topic_id :: emqx_omp_backend:topic_id(),
+    %% Offset of the first message.
     offset :: emqx_omp_backend:offset(),
-    messages :: [emqx_types:message()]
+    count :: pos_integer(),
+    messages :: [emqx_types:message(), ...]
 }).
 
 -endif.
