@@ -84,19 +84,15 @@ convert_secret(Secret, #{}) ->
             throw(invalid_type)
     end.
 
-is_file_secret(Secret) when is_function(Secret, 0) ->
-    try emqx_secret:term(Secret) of
-        {file, _} -> true;
+%% `source/1` turns a wrapped secret back into its text, so one match covers both forms.
+is_file_secret(Secret) ->
+    try source(Secret) of
+        <<"file://", _/binary>> -> true;
+        "file://" ++ _ -> true;
         _ -> false
     catch
         error:badarg -> false
-    end;
-is_file_secret(<<"file://", _/binary>>) ->
-    true;
-is_file_secret("file://" ++ _) ->
-    true;
-is_file_secret(_) ->
-    false.
+    end.
 
 -spec wrap(source()) -> emqx_secret:t(t()).
 wrap(<<"file://", _Filename/binary>> = Secret) ->
