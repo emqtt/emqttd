@@ -43,7 +43,7 @@ all() ->
         {group, mariadb_cleanup},
         {group, redis_cleanup},
         {group, redis_lifecycle},
-        {group, redis_trusted_certs}
+        {group, redis_tls_verify}
     ].
 
 groups() ->
@@ -62,7 +62,7 @@ groups() ->
             {mariadb_cleanup, [], [t_mysql_table_cleanup]},
             {redis_cleanup, [], [t_redis_table_cleanup]},
             {redis_lifecycle, [], [t_redis_lifecycle, t_redis_replacement_guard]},
-            {redis_trusted_certs, [], [t_redis_trusted_certs]}
+            {redis_tls_verify, [], [t_redis_server_name_auto, t_redis_trusted_certs]}
         ].
 
 init_per_suite(Config) ->
@@ -130,7 +130,7 @@ init_per_group(redis_cluster, Config) ->
     set_backend(redis_cluster, Config);
 init_per_group(redis_lifecycle, Config) ->
     set_backend(redis_tcp, Config);
-init_per_group(redis_trusted_certs, Config) ->
+init_per_group(redis_tls_verify, Config) ->
     set_backend(redis_ssl, Config);
 init_per_group(buffered, Config) ->
     set_batch_size(10, Config);
@@ -173,6 +173,29 @@ t_different_subscribers(_Config) ->
     {ok, _, [1]} = emqtt:subscribe(ClientSub1, Topic, 1),
     ?assertReceive({publish, #{payload := Payload}}, 1000),
     ok = emqtt:stop(ClientSub1).
+
+-doc "Verify a single Redis server by the host name in `servers` with `server_name_indication = auto`.".
+t_redis_server_name_auto(Config) ->
+    %% The certificate of the test server names the host `redis-tls`, not its address.
+    Base = ?config(plugin_config, Config),
+    Auto = lists:foldl(
+        fun({Key, Value}, Acc) ->
+            emqx_utils_maps:deep_put([<<"redis">>, <<"ssl">>, Key], Acc, Value)
+        end,
+        Base,
+        [{<<"verify">>, <<"verify_peer">>}, {<<"server_name_indication">>, <<"auto">>}]
+    ),
+    ok = emqx_offline_messages:on_config_changed(Base, Auto),
+    ?retry(200, 20, ?assertEqual(ok, redis_health())),
+    Topic = unique_topic(),
+    Pub = emqtt_connect(),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"stored">>, 1),
+    Sub = emqtt_connect(),
+    {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
+    ?assertReceive({publish, #{payload := <<"stored">>}}, 1000),
+    ok = emqtt:stop(Sub),
+    ok = emqtt:stop(Pub),
+    ok = emqx_offline_messages:on_config_changed(Auto, Base).
 
 -doc "Verify the Redis server with `node.trusted_certs` when the backend has no `cacertfile`.".
 t_redis_trusted_certs(Config) ->

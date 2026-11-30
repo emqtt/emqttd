@@ -53,7 +53,7 @@ mk(Type, Default) -> hoconsc:mk(Type, #{default => Default}).
 connection(
     #{
         redis_type := Type,
-        servers := Servers,
+        servers := Servers0,
         database := Database,
         username := Username,
         password := Password,
@@ -61,12 +61,13 @@ connection(
         query_timeout := Timeout
     } = Config
 ) ->
-    %% With `auto`, TLS uses the host name of each connection, also for every cluster node.
-    SSL =
-        case SSL0 of
-            #{server_name_indication := "auto"} -> maps:remove(server_name_indication, SSL0);
-            _ -> SSL0
-        end,
+    Servers = [
+        {Host, Port}
+     || #{hostname := Host, port := Port} <- emqx_schema:parse_servers(
+            Servers0, #{default_port => 6379}
+        )
+    ],
+    SSL = server_name(Type, Servers, SSL0),
     TLS =
         case SSL of
             #{enable := true} -> [{ssl, true}, {ssl_options, emqx_tls_lib:to_client_opts(SSL)}];
@@ -74,12 +75,7 @@ connection(
         end,
     Common = #{
         type => Type,
-        servers => [
-            {Host, Port}
-         || #{hostname := Host, port := Port} <- emqx_schema:parse_servers(
-                Servers, #{default_port => 6379}
-            )
-        ],
+        servers => Servers,
         username => undefined_if_empty(Username),
         password => Password,
         connect_timeout => Timeout,
@@ -101,6 +97,22 @@ connection(
                 sentinel_password => SentinelPassword
             }
     end.
+
+-doc """
+Resolve `server_name_indication = auto`. `eredis` connects to the resolved address, so TLS
+does not learn the host name by itself. A single server is verified by its configured host
+name. Sentinel masters and cluster nodes are learned from Redis, so their connections verify
+the address they connect to.
+""".
+server_name(single, [{Host, _Port}], #{server_name_indication := "auto"} = SSL) ->
+    case inet:parse_address(Host) of
+        {ok, _Address} -> maps:remove(server_name_indication, SSL);
+        {error, einval} -> SSL#{server_name_indication := Host}
+    end;
+server_name(_Type, _Servers, #{server_name_indication := "auto"} = SSL) ->
+    maps:remove(server_name_indication, SSL);
+server_name(_Type, _Servers, SSL) ->
+    SSL.
 
 undefined_if_empty(<<>>) -> undefined;
 undefined_if_empty(Value) -> Value.
