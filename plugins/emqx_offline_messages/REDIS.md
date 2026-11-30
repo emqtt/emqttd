@@ -45,7 +45,8 @@ Cluster, each of them opens one connection to every master.
 
 TLS verifies the server certificate by default: `verify = verify_peer`.
 With `server_name_indication = auto`, each connection verifies the host name it connects to.
-Set `cacertfile`, or configure `node.trusted_certs`.
+Without `cacertfile`, the plugin trusts the CA certificates of the EMQX setting
+`node.trusted_certs`, which are the system CA bundle by default.
 
 ## Storage
 

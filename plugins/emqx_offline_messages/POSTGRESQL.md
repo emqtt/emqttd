@@ -176,7 +176,7 @@ Durations are in milliseconds. Sizes are in bytes. The defaults are in `priv/con
 | Setting | Description |
 | --- | --- |
 | `host`, `port`, `database`, `username`, `password` | PostgreSQL connection |
-| `ssl.*` | TLS. With TLS enabled, the plugin verifies the server certificate and host name by default |
+| `ssl.*` | TLS. With TLS enabled, the plugin verifies the server certificate and host name by default. Without `ssl.cacertfile`, it trusts the CA certificates of the EMQX setting `node.trusted_certs`, which are the system CA bundle by default |
 | `query_timeout` | Timeout of connections and database requests |
 | `set_statement_timeout` | Set the PostgreSQL `statement_timeout` of each connection to `query_timeout`. Set to `false` when a connection pooler does not keep session settings |
 | `message_publish_pool_size` | Connections for writing messages |

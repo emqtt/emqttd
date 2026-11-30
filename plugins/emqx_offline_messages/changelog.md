@@ -27,15 +27,16 @@ Breaking changes:
   and subscriptions from durable sessions or with client IDs longer than 2048 bytes. Exact-topic
   subscriptions receive messages at QoS 1. Wildcard subscriptions receive live messages only.
 - MySQL requires MySQL 8.0 or MariaDB 10.6 or later.
-- MySQL TLS verifies the server certificate and host name by default. A TLS connection without
-  `cacertfile` or `node.trusted_certs` fails.
+- MySQL TLS verifies the server certificate and host name by default. Without `cacertfile`, it
+  trusts the CA certificates of `node.trusted_certs`, which are the system CA bundle by default.
 - Redis uses new `omp:*` keys and does not read the `mqtt:msg:*` and `mqtt:sub:*` keys of earlier
   versions. There is no conversion.
 - Redis replaces `pool_size`, `message_key_prefix`, `subscription_key_prefix`, `message_ttl`,
   `batch_size` and `batch_time` with the connection pool, writer and retention settings.
 - A Redis acknowledgement advances the progress of one subscriber instead of deleting the message.
   Authorization applies the same subscription rules as for MySQL, without the client ID limit.
-- Redis requires Redis 6.2 or later. Redis TLS verifies the server certificate by default.
+- Redis requires Redis 6.2 or later. Redis TLS verifies the server certificate by default, with
+  the same CA certificates as MySQL.
 
 ## 2.0.0
 

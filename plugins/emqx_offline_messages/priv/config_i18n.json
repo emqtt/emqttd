@@ -154,8 +154,8 @@
         "zh": "MySQL SSL CA 证书文件"
     },
     "$mysql_ssl_cacertfile_desc": {
-        "en": "Path to SSL CA certificate file",
-        "zh": "SSL CA 证书文件路径"
+        "en": "Path to SSL CA certificate file. When empty, the CA certificates of the EMQX setting node.trusted_certs are used.",
+        "zh": "SSL CA 证书文件路径。为空时使用 EMQX 配置 node.trusted_certs 中的 CA 证书。"
     },
     "$mysql_ssl_certfile_label": {
         "en": "MySQL SSL Cert File",
@@ -287,8 +287,8 @@
         "zh": "Redis SSL CA 证书"
     },
     "$redis_ssl_cacertfile_desc": {
-        "en": "Path to SSL CA certificate file",
-        "zh": "SSL CA 证书文件路径"
+        "en": "Path to SSL CA certificate file. When empty, the CA certificates of the EMQX setting node.trusted_certs are used.",
+        "zh": "SSL CA 证书文件路径。为空时使用 EMQX 配置 node.trusted_certs 中的 CA 证书。"
     },
     "$redis_ssl_certfile_label": {
         "en": "Redis SSL Certificate",
