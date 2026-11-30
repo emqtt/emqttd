@@ -31,7 +31,7 @@ down, and after the channels whose `DOWN` message was lost with the old process.
 -export([start_link/2, pool_size/0, monitor_channel/1]).
 
 -ifdef(TEST).
--export([sync/0, worker_id/1, monitor_channel/2]).
+-export([sync/0]).
 -endif.
 
 %% gen_batch_server callbacks
@@ -83,7 +83,7 @@ when it starts.
 """.
 -spec monitor_channel(pid()) -> ok.
 monitor_channel(ChanPid) ->
-    monitor_channel(worker_id(ChanPid), ChanPid).
+    gen_batch_server:cast(worker_name(worker_id(ChanPid)), {monitor, ChanPid}).
 
 -ifdef(TEST).
 %% Return when every worker has handled what was queued before this call.
@@ -115,9 +115,6 @@ terminate(_Reason, #{pool := Pool, id := Id}) ->
 %%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
-
-monitor_channel(WorkerId, ChanPid) ->
-    gen_batch_server:cast(worker_name(WorkerId), {monitor, ChanPid}).
 
 worker_id(ChanPid) ->
     erlang:phash2(ChanPid, pool_size()) + 1.

@@ -33,6 +33,10 @@ init_per_suite(Config) ->
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
     [Core, Repl] = emqx_cth_cluster:start(Specs),
+    %% `emqx_cth_cluster` starts a node with one scheduler, so the replicant has
+    %% one `emqx_cm_pool` worker. The cases rely on it: they know how many `DOWN`
+    %% messages that worker has queued.
+    ?assertEqual(1, erpc:call(Repl, emqx_cm_worker, pool_size, [])),
     [{core, Core}, {repl, Repl}, {specs, Specs} | Config].
 
 end_per_suite(Config) ->
@@ -68,7 +72,6 @@ t_batch_unregister(Config) ->
     Core = ?config(core, Config),
     Repl = ?config(repl, Config),
     ClientIds = client_ids(<<"batch">>),
-    ok = erpc:call(Repl, ?MODULE, use_one_worker, []),
     ok = disconnect_with_pool_suspended(Repl, ClientIds),
     %% Count the calls from the replicant to a core node during the clean-down.
     _ = erpc:call(Repl, erlang, trace_pattern, [?CORE_RPC, true, [call_count]]),
@@ -132,7 +135,6 @@ t_batch_size_config(Config) ->
     Repl = ?config(repl, Config),
     BatchSize = 10,
     ok = set_batch_size(Repl, BatchSize),
-    ok = erpc:call(Repl, ?MODULE, use_one_worker, []),
     ok = fake_channels_down_with_pool_suspended(Repl, <<"small">>, ?N_CLIENTS),
     ok = wait_clean_down(Repl, Core),
     ?assertEqual(lists:duplicate(?N_CLIENTS div BatchSize, BatchSize), batch_counts()).
@@ -146,7 +148,6 @@ t_batch_size_cap(Config) ->
     Repl = ?config(repl, Config),
     N = 2 * ?MAX_BATCH_SIZE + 500,
     ok = set_batch_size(Repl, 100_000),
-    ok = erpc:call(Repl, ?MODULE, use_one_worker, []),
     ok = fake_channels_down_with_pool_suspended(Repl, <<"cap">>, N),
     ok = wait_clean_down(Repl, Core),
     ?assertEqual([?MAX_BATCH_SIZE, ?MAX_BATCH_SIZE, 500], batch_counts()).
@@ -196,25 +197,15 @@ t_worker_restart(Config) ->
     Repl = ?config(repl, Config),
     Pids = erpc:call(Repl, ?MODULE, start_fake_channels, [<<"restart">>, ?N_CLIENTS]),
     ok = erpc:call(Repl, emqx_cm_worker, sync, []),
-    {Id, Worker, Mine} = erpc:call(Repl, ?MODULE, busiest_worker, [Pids]),
-    {Lost, _} = lists:split(length(Mine) div 2, Mine),
-    ?assert(length(Lost) > 0, #{mine => length(Mine)}),
+    [Worker] = pool_workers(Repl),
+    {Lost, _} = lists:split(?N_CLIENTS div 2, Pids),
     %% The worker exits with the `DOWN` messages of some of its channels queued.
     ok = erpc:call(Repl, sys, suspend, [Worker]),
     ok = erpc:call(Repl, ?MODULE, kill_all, [Lost]),
     ok = erpc:call(Repl, ?MODULE, wait_down, [Lost]),
     ?retry(100, 50, ?assert(length(Lost) =< queue_len(Repl, Worker))),
     true = erpc:call(Repl, erlang, exit, [Worker, kill]),
-    ?retry(
-        100,
-        50,
-        ?assertMatch(
-            {_, NewWorker} when is_pid(NewWorker) andalso NewWorker =/= Worker,
-            lists:keyfind(
-                {?CM_POOL, Id}, 1, erpc:call(Repl, gproc_pool, active_workers, [?CM_POOL])
-            )
-        )
-    ),
+    ?retry(100, 50, ?assertMatch([NewWorker] when NewWorker =/= Worker, pool_workers(Repl))),
     %% The new process cleans up after them.
     ?retry(
         100,
@@ -307,22 +298,6 @@ start_fake_channels(Prefix, N) ->
         Pids
     ),
     Pids.
-
-%% Runs on the replicant. Make one worker monitor every new channel, so that
-%% the test knows how many `DOWN` messages that worker has queued.
-use_one_worker() ->
-    ok = meck:new(emqx_cm_worker, [passthrough, no_link, no_history]),
-    ok = meck:expect(emqx_cm_worker, monitor_channel, fun(Pid) ->
-        emqx_cm_worker:monitor_channel(1, Pid)
-    end).
-
-%% Runs on the replicant. Return the worker that monitors the most of the
-%% channels, and those channels.
-busiest_worker(Pids) ->
-    ById = maps:groups_from_list(fun emqx_cm_worker:worker_id/1, Pids),
-    [{_, Id, Mine} | _] = lists:reverse(lists:sort([{length(Ps), I, Ps} || I := Ps <- ById])),
-    {_, Worker} = lists:keyfind({?CM_POOL, Id}, 1, gproc_pool:active_workers(?CM_POOL)),
-    {Id, Worker, Mine}.
 
 %% Runs on the replicant.
 kill_all(Pids) ->
