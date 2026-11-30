@@ -300,9 +300,10 @@ t_prometheus_auth_api_aggregated(_) ->
         ?ACCESS_CONTROL_METRICS_WORKER, 'client.authorize', total_latency, 100
     ),
 
-    %% Pretend we have 3 nodes
-    meck:new(mria, [passthrough, no_history]),
-    meck:expect(mria, running_nodes, fun() -> [node(), node(), node()] end),
+    %% Pretend we have 3 nodes. `emqx_prometheus_cluster' reads the node
+    %% list from `emqx:running_nodes/0', so that is the seam to mock here.
+    meck:new(emqx, [passthrough, no_history]),
+    meck:expect(emqx, running_nodes, fun() -> [node(), node(), node()] end),
 
     %% Get the same single observation duplicated across 3 nodes
     {ok, Response} = emqx_mgmt_api_test_util:request_api(get, Path, "", Auth),
@@ -318,7 +319,7 @@ t_prometheus_auth_api_aggregated(_) ->
             string:split(Response, "\n", all)
         )
     ),
-    meck:unload(mria),
+    meck:unload(emqx),
     ok.
 
 t_prometheus_auth_api(_) ->
