@@ -140,7 +140,8 @@ on_message_publish(
 ) ->
     ?SLOG(info, #{
         msg => "delayed_publish_rejected",
-        reason => "allow_publish is false",
+        reason =>
+            "A publish hook blocked this message before the broker could queue it for delayed delivery.",
         topic => Topic,
         from => From
     }),

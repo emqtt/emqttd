@@ -109,8 +109,10 @@ t_delayed_retained_clear_blocked(Config) ->
     ?assertEqual(0, emqx_delayed:delayed_count()),
     assert_metrics(Id, 0, 1),
     assert_received_metrics(ReceivedBefore, 2),
+    Reason =
+        "A publish hook blocked this message before the broker could queue it for delayed delivery.",
     ?assertMatch(
-        [#{topic := Delayed, reason := "allow_publish is false"}, #{topic := Delayed, from := Id}],
+        [#{topic := Delayed, reason := Reason}, #{topic := Delayed, from := Id, reason := Reason}],
         [Report || #{msg := "delayed_publish_rejected"} = Report <- Reports]
     ),
     {ok, _, [1]} = emqtt:subscribe(Client, Output, 1),
