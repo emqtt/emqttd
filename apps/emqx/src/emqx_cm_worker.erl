@@ -37,12 +37,15 @@ down, and after the channels whose `DOWN` message was lost with the old process.
 %% gen_batch_server callbacks
 -export([init/1, handle_batch/2, terminate/2]).
 
+-on_load(init_worker_names/0).
+
 %% One batch is one call to a core node on a replicant, so a batch must stay
 %% small enough for that call. A larger configured value, such as the default
 %% of an older release, is capped.
 -define(MAX_BATCH_SIZE, 1000).
 
--define(WORKER_NAMES, {?MODULE, worker_names}).
+%% The registered names of the workers, in a tuple, by worker id.
+-define(PTERM_WORKER_NAMES, ?MODULE).
 
 %%--------------------------------------------------------------------
 %% APIs
@@ -120,23 +123,14 @@ worker_id(ChanPid) ->
     erlang:phash2(ChanPid, pool_size()) + 1.
 
 worker_name(Id) ->
-    element(Id, worker_names()).
+    element(Id, persistent_term:get(?PTERM_WORKER_NAMES)).
 
-%% The registered names of the workers, by worker id, in a persistent term:
-%% `monitor_channel/1` needs a name for each new channel. The names stay the
-%% same while the node runs. The first worker that starts makes them.
-worker_names() ->
-    case persistent_term:get(?WORKER_NAMES, undefined) of
-        undefined ->
-            Names = list_to_tuple([
-                emqx_utils:proc_name(?CM_POOL, Id)
-             || Id <- lists:seq(1, pool_size())
-            ]),
-            ok = persistent_term:put(?WORKER_NAMES, Names),
-            Names;
-        Names ->
-            Names
-    end.
+%% Runs when the module is loaded. The names are a constant of the node: the
+%% pool size does not change while the node runs. They are in a persistent
+%% term because `monitor_channel/1` needs a name for each new channel.
+init_worker_names() ->
+    Names = [emqx_utils:proc_name(?CM_POOL, Id) || Id <- lists:seq(1, pool_size())],
+    persistent_term:put(?PTERM_WORKER_NAMES, list_to_tuple(Names)).
 
 batch_size() ->
     min(emqx:get_config([node, channel_cleanup_batch_size], ?MAX_BATCH_SIZE), ?MAX_BATCH_SIZE).
