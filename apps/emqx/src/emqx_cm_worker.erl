@@ -147,14 +147,14 @@ batch_size() ->
 monitor_registered_channels(Id) ->
     PoolSize = pool_size(),
     try
-        ets:foldl(
-            fun(#chan_conn{pid = Pid}, ok) ->
-                _ = erlang:phash2(Pid, PoolSize) + 1 =:= Id andalso erlang:monitor(process, Pid),
-                ok
+        _ = ets:foldl(
+            fun(#chan_conn{pid = Pid}, _) ->
+                erlang:phash2(Pid, PoolSize) + 1 =:= Id andalso erlang:monitor(process, Pid)
             end,
             ok,
             ?CHAN_CONN_TAB
-        )
+        ),
+        ok
     catch
         %% No table: `emqx_cm`, which owns it, is not running. No channel is registered.
         error:badarg -> ok
