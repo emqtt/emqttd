@@ -171,6 +171,13 @@ start(WaitStarted, Apps, SuiteOpts = #{work_dir := WorkDir}) ->
     AppSpecs = [mk_appspec(App, SuiteOpts) || App <- Apps],
     % 2. Load every app so that stuff scanning attributes of loaded modules works
     ok = lists:foreach(fun load_appspec/1, AppSpecs),
+    %% The machine hooks registered below report the EMQX version to
+    %% mria's load balancer, and a replicant refuses to connect to a
+    %% peer that reports no version. Bare clusters (for example, the
+    %% cluster link extrouter suite) list no applications, so load
+    %% `emqx' here to always have the version. Loading does not start
+    %% the application.
+    ok = emqx_common_test_helpers:load(emqx),
     % 3. Verify that we're running with a clean state.
     ok = filelib:ensure_path(WorkDir),
     ok = verify_clean_suite_state(SuiteOpts),
