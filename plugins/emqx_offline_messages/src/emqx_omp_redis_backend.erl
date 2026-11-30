@@ -7,9 +7,11 @@
 -moduledoc """
 Redis storage of the offline message backend, for single, Sentinel and Cluster deployments.
 
-Each topic belongs to one of `SLABS` slabs of its namespace, chosen by a CRC32 of the namespace
-and topic. All keys of a slab share the hash tag `{base62(Namespace).Slab}`, so every topic
-operation is one script in one Redis Cluster slot:
+Each topic belongs to a slab of its namespace. In Redis Cluster a namespace has `CLUSTER_SLABS`
+slabs, so that its topics spread over the masters, and a topic's slab is chosen by a CRC32 of the
+namespace and topic. A single server or a Sentinel master has one slab per namespace. All keys of
+a slab share the hash tag `{base62(Namespace).Slab}`, so every topic operation is one script in
+one Redis Cluster slot:
 
 - `meta`: hash per slab with the fields `id:<topic>` (topic ID) and `next:<topic>` (next offset)
   of each topic, which cleanup walks to find the topics,
@@ -57,7 +59,7 @@ or a private `eredis_cluster` pool with one connection per master.
 %% Seconds before a cluster node pool reconnects.
 -define(RECONNECT_INTERVAL, 2).
 %% Number of slabs of a namespace. Changing it moves topics to other slabs.
--define(SLABS, 64).
+-define(CLUSTER_SLABS, 64).
 %% Entries that one age cutoff call reads at most.
 -define(AGE_SCAN_LIMIT, 1000).
 
@@ -277,7 +279,7 @@ health(Pid) ->
 ]) ->
     {ok, {topic_id(), offset()}}.
 append(Conn, Namespace, Topic, [_ | _] = Messages) ->
-    Keys = [meta_key(Namespace, Topic), topic_key(Namespace, Topic, log)],
+    Keys = [meta_key(Conn, Namespace, Topic), topic_key(Conn, Namespace, Topic, log)],
     %% An invalid message fails here, before anything is written.
     Fields = lists:flatmap(fun message_fields/1, Messages),
     [Id, First] = eval(Conn, append, Keys, [Topic, new_id(), length(Messages) | Fields]),
@@ -298,7 +300,8 @@ The slab is written first, then the client hash.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     Options = emqx_utils_json:encode(SubOpts),
     Keys = [
-        meta_key(Namespace, Topic) | [topic_key(Namespace, Topic, S) || S <- [subs, opts, acks]]
+        meta_key(Conn, Namespace, Topic)
+        | [topic_key(Conn, Namespace, Topic, S) || S <- [subs, opts, acks]]
     ],
     Args = [Topic, new_id(), ClientId, new_id(), atom_to_binary(Start), Options],
     [Id, SubscriptionId, Cursor] = eval(Conn, subscribe, Keys, Args),
@@ -311,7 +314,10 @@ subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
 -spec subscription_cursor(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     {ok, subscription() | not_found}.
 subscription_cursor(Conn, Namespace, ClientId, Topic) ->
-    Keys = [meta_key(Namespace, Topic) | [topic_key(Namespace, Topic, S) || S <- [subs, acks]]],
+    Keys = [
+        meta_key(Conn, Namespace, Topic)
+        | [topic_key(Conn, Namespace, Topic, S) || S <- [subs, acks]]
+    ],
     case eval(Conn, subscription_cursor, Keys, [Topic, ClientId]) of
         [Id, SubscriptionId, Cursor] ->
             {ok, #{
@@ -334,7 +340,7 @@ restore(Conn, Namespace, ClientId) ->
 -spec unsubscribe(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     {ok, non_neg_integer()}.
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
-    Keys = [topic_key(Namespace, Topic, S) || S <- [subs, opts, acks]],
+    Keys = [topic_key(Conn, Namespace, Topic, S) || S <- [subs, opts, acks]],
     Removed = to_int(eval(Conn, unsubscribe, Keys, [ClientId])),
     {ok, _} = query(Conn, [<<"HDEL">>, client_key(Namespace, ClientId), Topic]),
     {ok, Removed}.
@@ -343,7 +349,7 @@ unsubscribe(Conn, Namespace, ClientId, Topic) ->
 -spec checkpoint(connection(), topic_ref(), subscription_id(), offset()) ->
     {ok, non_neg_integer()}.
 checkpoint(Conn, {Namespace, Topic, _Id}, SubscriptionId, Offset) ->
-    Key = topic_key(Namespace, Topic, acks),
+    Key = topic_key(Conn, Namespace, Topic, acks),
     {ok, Changed} = query(Conn, [
         <<"ZADD">>, Key, <<"XX">>, <<"GT">>, <<"CH">>, Offset, SubscriptionId
     ]),
@@ -357,7 +363,7 @@ topic was dropped or created again with another ID.
 -spec page(connection(), topic_ref(), offset(), pos_integer()) ->
     {ok, [emqx_omp_backend:page_row()]}.
 page(Conn, {Namespace, Topic, Id}, Cursor, Count) ->
-    Keys = [meta_key(Namespace, Topic), topic_key(Namespace, Topic, log)],
+    Keys = [meta_key(Conn, Namespace, Topic), topic_key(Conn, Namespace, Topic, log)],
     case eval(Conn, page, Keys, [Topic, Id, Cursor, Count]) of
         [] ->
             {ok, []};
@@ -373,11 +379,12 @@ Return the topics of the namespace from the cursor `{Slab, ScanCursor}` on, abou
 time, and the next cursor. Cleanup walks the slabs one after another.
 Every topic may be dropped: the drop script checks that it is unused.
 """.
--spec topics(connection(), namespace(), {0..?SLABS, binary()} | undefined, pos_integer()) ->
-    {ok, {[{topic_ref(), offset(), true}], {0..?SLABS, binary()} | done}}.
+-spec topics(connection(), namespace(), {non_neg_integer(), binary()} | undefined, pos_integer()) ->
+    {ok, {[{topic_ref(), offset(), true}], {non_neg_integer(), binary()} | done}}.
 topics(Conn, Namespace, undefined, Limit) ->
     topics(Conn, Namespace, {0, <<"0">>}, Limit);
 topics(Conn, Namespace, {Slab, ScanCursor}, Limit) ->
+    Slabs = slabs(Conn),
     Key = slab_key(Namespace, Slab, <<"meta">>),
     {ok, [NextScan, Fields]} = query(Conn, [
         <<"HSCAN">>, Key, ScanCursor, <<"MATCH">>, <<"id:*">>, <<"COUNT">>, Limit
@@ -397,7 +404,7 @@ topics(Conn, Namespace, {Slab, ScanCursor}, Limit) ->
         end,
     Next =
         case NextScan of
-            <<"0">> when Slab + 1 =:= ?SLABS -> done;
+            <<"0">> when Slab + 1 >= Slabs -> done;
             <<"0">> -> {Slab + 1, <<"0">>};
             _ -> {Slab, NextScan}
         end,
@@ -407,8 +414,8 @@ topics(Conn, Namespace, {Slab, ScanCursor}, Limit) ->
 -spec drop_topic(connection(), topic_ref()) -> {ok, non_neg_integer()}.
 drop_topic(Conn, {Namespace, Topic, _Id}) ->
     Keys = [
-        meta_key(Namespace, Topic)
-        | [topic_key(Namespace, Topic, S) || S <- [log, subs, opts, acks]]
+        meta_key(Conn, Namespace, Topic)
+        | [topic_key(Conn, Namespace, Topic, S) || S <- [log, subs, opts, acks]]
     ],
     {ok, to_int(eval(Conn, drop_topic, Keys, [Topic]))}.
 
@@ -419,7 +426,7 @@ after the last one, and the next cleanup cycle continues from there.
 """.
 -spec age_cutoff(connection(), topic_ref(), offset(), integer()) -> {ok, offset()}.
 age_cutoff(Conn, {Namespace, Topic, _Id}, Next, Oldest) ->
-    Key = topic_key(Namespace, Topic, log),
+    Key = topic_key(Conn, Namespace, Topic, log),
     case eval(Conn, age_cutoff, [Key], [Oldest, ?AGE_SCAN_LIMIT]) of
         [<<"1">>, EntryId] -> {ok, entry_offset(EntryId)};
         [<<"0">>, undefined] -> {ok, Next};
@@ -429,7 +436,7 @@ age_cutoff(Conn, {Namespace, Topic, _Id}, Next, Oldest) ->
 -doc "Return the first offset that some subscription has not acknowledged.".
 -spec consumed_cutoff(connection(), topic_ref(), offset()) -> {ok, offset()}.
 consumed_cutoff(Conn, {Namespace, Topic, _Id}, Next) ->
-    Key = topic_key(Namespace, Topic, acks),
+    Key = topic_key(Conn, Namespace, Topic, acks),
     case query(Conn, [<<"ZRANGE">>, Key, 0, 0, <<"WITHSCORES">>]) of
         {ok, []} -> {ok, Next};
         {ok, [_Member, Acked]} -> {ok, to_int(Acked) + 1}
@@ -438,7 +445,7 @@ consumed_cutoff(Conn, {Namespace, Topic, _Id}, Next) ->
 -doc "Delete the messages below `Cutoff`.".
 -spec trim(connection(), topic_ref(), offset(), pos_integer()) -> {ok, non_neg_integer()}.
 trim(Conn, {Namespace, Topic, _Id}, Cutoff, _Batch) ->
-    Key = topic_key(Namespace, Topic, log),
+    Key = topic_key(Conn, Namespace, Topic, log),
     {ok, Removed} = query(Conn, [<<"XTRIM">>, Key, <<"MINID">>, entry_id(Cutoff)]),
     {ok, to_int(Removed)}.
 
@@ -602,14 +609,21 @@ new_id() ->
     max(1, Id).
 
 -doc "Return a key of a topic in its slab, such as `omp:{Tag}:log:<topic>`.".
-topic_key(Namespace, Topic, Suffix) ->
-    slab_key(Namespace, slab(Namespace, Topic), [atom_to_binary(Suffix), $:, Topic]).
+topic_key(Conn, Namespace, Topic, Suffix) ->
+    slab_key(Namespace, slab(Conn, Namespace, Topic), [atom_to_binary(Suffix), $:, Topic]).
 
-meta_key(Namespace, Topic) ->
-    slab_key(Namespace, slab(Namespace, Topic), <<"meta">>).
+meta_key(Conn, Namespace, Topic) ->
+    slab_key(Namespace, slab(Conn, Namespace, Topic), <<"meta">>).
 
-slab(Namespace, Topic) ->
-    erlang:crc32([Namespace, 0, Topic]) rem ?SLABS.
+slab(Conn, Namespace, Topic) ->
+    case slabs(Conn) of
+        1 -> 0;
+        Slabs -> erlang:crc32([Namespace, 0, Topic]) rem Slabs
+    end.
+
+-doc "Return the number of slabs of a namespace: several in Redis Cluster, one otherwise.".
+slabs({cluster, _Pool}) -> ?CLUSTER_SLABS;
+slabs(_Client) -> 1.
 
 -doc """
 Build a key with the hash tag of a slab. The base62 alphabet has no braces, colons or dots, and

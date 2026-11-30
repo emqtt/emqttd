@@ -53,9 +53,12 @@ Without `cacertfile`, the plugin trusts the CA certificates of the EMQX setting
 
 ## Storage
 
-Each topic belongs to one of 64 slabs of its namespace, chosen by the CRC32 of the namespace,
-a zero byte and the topic. All keys of a slab share the hash tag `{<namespace>.<slab>}`, with
-the namespace encoded in base62. Every operation on a topic runs as one Lua script on one
+Each topic belongs to a slab of its namespace. In Redis Cluster a namespace has 64 slabs, so that
+its topics spread over the masters, and a topic's slab is chosen by the CRC32 of the namespace, a
+zero byte and the topic. A single server or a Sentinel master has one slab per namespace, slab
+`0`. All keys of a slab share the hash tag `{<namespace>.<slab>}`, with the namespace encoded in
+base62. Because the slabs differ, data copied between a Redis Cluster and a single
+server or Sentinel deployment is not found by the plugin. Every operation on a topic runs as one Lua script on one
 Redis Cluster slot. Scripts are run by their SHA-1 hash and sent again when a node does not
 have them.
 
@@ -68,7 +71,7 @@ have them.
 | `omp:{<namespace>.<slab>}:acks:<topic>` | Sorted set | Acknowledged offset of each subscription |
 | `omp:{<namespace>.<client ID>}:client` | Hash | Subscription options of each topic of a client, for restore on connect |
 
-Cleanup walks the `meta` hashes of the 64 slabs of the configured namespace, trims the streams and
+Cleanup walks the `meta` hashes of the slabs of the configured namespace, trims the streams and
 deletes topics without messages and subscriptions. A topic that is created again gets a new topic
 ID and starts at offset 1. Keys of other namespaces are left alone: each deployment cleans its own
 namespace, and nothing cleans a namespace that no deployment is configured with any more. Delete
@@ -81,7 +84,8 @@ the topic from being deleted until the client unsubscribes from it again.
 ### Rebuilding the client hashes
 
 The slabs hold every subscription with its options. To rebuild the client hashes of a namespace
-after a data loss or a failed write, for each slab `0..63` of the namespace:
+after a data loss or a failed write, for each slab of the namespace (`0..63` in Redis Cluster,
+`0` otherwise):
 
 1. List the topics of the slab: `HSCAN omp:{<namespace>.<slab>}:meta 0 MATCH id:*`, until the
    cursor returns to `0`. Each field `id:<topic>` names a topic.

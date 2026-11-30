@@ -106,7 +106,12 @@ connect(#{backend := Backend} = Parsed) ->
 -doc "Return a topic key of the Redis backend, built the same way as the backend builds it.".
 redis_key(Config, Topic, Suffix) ->
     Namespace = ?config(namespace, Config),
-    Slab = erlang:crc32([Namespace, 0, Topic]) rem 64,
+    %% A namespace has 64 slabs in Redis Cluster and one slab otherwise.
+    Slab =
+        case ?config(db, Config) of
+            {cluster, _} -> erlang:crc32([Namespace, 0, Topic]) rem 64;
+            _ -> 0
+        end,
     Tag = [emqx_base62:encode(Namespace), $., integer_to_binary(Slab)],
     iolist_to_binary([<<"omp:{">>, Tag, <<"}:">>, Suffix, $:, Topic]).
 
