@@ -1578,6 +1578,10 @@ t_writer_crash(Config) ->
     Stored = messages(Config, <<"offline/crash-a">>) ++ messages(Config, <<"offline/crash-b">>),
     ?assertMatch([{1, _}], Stored).
 
+-doc "Return how much each delivery counter grew since `Metrics0`.".
+delivery_delta(Config, Metrics0) ->
+    maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, delivery_metrics(Config)).
+
 delivery_metrics(Config) ->
     maps:from_list([
         {Name, emqx_metrics_worker:get(?METRICS_WORKER, backend_id(Config), Name)}
@@ -1944,10 +1948,9 @@ t_live_reorder(Config) ->
     ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
     ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())),
     %% The copy of offset 2 waited in the buffer, and both copies were delivered live.
-    Metrics1 = delivery_metrics(Config),
     ?assertEqual(
         #{live_delivered => 2, live_buffered => 1, live_dropped => 0, pages_read => 0},
-        maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
+        delivery_delta(Config, Metrics0)
     ).
 
 -doc "Read a lost live copy from the database after the reorder timeout.".
@@ -1956,8 +1959,7 @@ t_live_gap(Config) ->
     Topic = <<"offline/gap">>,
     Sub = client(Config, <<"gap">>, []),
     subscribe_caught_up(Sub, <<"gap">>, Topic),
-    #{live_buffered := Buffered0, live_dropped := Dropped0, pages_read := Pages0} =
-        delivery_metrics(Config),
+    Metrics0 = delivery_metrics(Config),
     Pub = client(Config, <<"gap-pub">>, []),
     ok = meck:new(emqx_omp_store, [passthrough, no_link]),
     ok = meck:expect(emqx_omp_store, dispatch, fun(_Msg, _Identity, _Offset) -> ok end),
@@ -1965,12 +1967,11 @@ t_live_gap(Config) ->
     ok = meck:delete(emqx_omp_store, dispatch, 3),
     {ok, _} = emqtt:publish(Pub, Topic, <<"2">>, 1),
     ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
-    %% The copy of offset 2 waited in the buffer until the page read.
-    #{live_buffered := Buffered1, live_dropped := Dropped1, pages_read := Pages1} =
-        delivery_metrics(Config),
-    ?assertEqual(Buffered0 + 1, Buffered1),
-    ?assertEqual(Dropped0, Dropped1),
-    ?assert(Pages1 > Pages0).
+    %% The copy of offset 2 waited in the buffer, and one page read returned both messages.
+    ?assertEqual(
+        #{live_delivered => 0, live_buffered => 1, live_dropped => 0, pages_read => 1},
+        delivery_delta(Config, Metrics0)
+    ).
 
 -doc "Drop a live copy too far ahead of the cursor and read the missing messages from the database.".
 t_live_gap_dropped(Config) ->
@@ -1980,8 +1981,7 @@ t_live_gap_dropped(Config) ->
     Topic = <<"offline/gap-dropped">>,
     Sub = client(Config, <<"gap-dropped">>, []),
     subscribe_caught_up(Sub, <<"gap-dropped">>, Topic),
-    #{live_buffered := Buffered0, live_dropped := Dropped0, pages_read := Pages0} =
-        delivery_metrics(Config),
+    Metrics0 = delivery_metrics(Config),
     %% Lose the live copies of offsets 1 and 2. On one node with single-message batches the
     %% window is two offsets, so offset 3 is beyond it.
     Pub = client(Config, <<"gap-dropped-pub">>, []),
@@ -1992,11 +1992,11 @@ t_live_gap_dropped(Config) ->
     ok = meck:delete(emqx_omp_store, dispatch, 3),
     {ok, _} = emqtt:publish(Pub, Topic, <<"3">>, 1),
     ?assertEqual([<<"1">>, <<"2">>, <<"3">>], payloads(receive_messages(3))),
-    #{live_buffered := Buffered1, live_dropped := Dropped1, pages_read := Pages1} =
-        delivery_metrics(Config),
-    ?assertEqual(Buffered0, Buffered1),
-    ?assertEqual(Dropped0 + 1, Dropped1),
-    ?assert(Pages1 > Pages0).
+    %% The copy of offset 3 was dropped, and one page read returned all three messages.
+    ?assertEqual(
+        #{live_delivered => 0, live_buffered => 0, live_dropped => 1, pages_read => 1},
+        delivery_delta(Config, Metrics0)
+    ).
 
 -doc "Keep a live copy that arrives during a page read and deliver it after the page.".
 t_read_overlap(Config) ->
@@ -2053,17 +2053,25 @@ t_live_batch_demand(Config) ->
             <<"min_flush_timeout">> => 10000,
             <<"max_flush_timeout">> => 10000,
             <<"flush_max_messages">> => 5
-        }
+        },
+        %% No idle polls, so that every database read is a recovery.
+        <<"read">> => #{<<"idle_poll_interval">> => 60000}
     }),
     Topic = <<"offline/batch-demand">>,
     Sub = client(Config, <<"batch-demand">>, [
         {auto_ack, false}, {properties, #{'Receive-Maximum' => 1}}
     ]),
     subscribe_caught_up(Sub, <<"batch-demand">>, Topic),
+    Metrics0 = delivery_metrics(Config),
     Pub = client(Config, <<"batch-demand-pub">>, []),
     Payloads = [integer_to_binary(N) || N <- lists:seq(1, 5)],
     lists:foreach(fun(Payload) -> {ok, _} = emqtt:publish(Pub, Topic, Payload, 1) end, Payloads),
-    receive_acked(Sub, Payloads).
+    receive_acked(Sub, Payloads),
+    %% The whole batch was delivered live, although the client takes one message at a time.
+    ?assertEqual(
+        #{live_delivered => 5, live_buffered => 0, live_dropped => 0, pages_read => 0},
+        delivery_delta(Config, Metrics0)
+    ).
 
 -doc "Deliver an async batch larger than the ExtSub demand live, without dropping copies.".
 t_live_batch_over_demand(Config) ->
@@ -2075,7 +2083,9 @@ t_live_batch_over_demand(Config) ->
             <<"min_flush_timeout">> => 10000,
             <<"max_flush_timeout">> => 10000,
             <<"flush_max_messages">> => 150
-        }
+        },
+        %% No idle polls, so that every database read is a recovery.
+        <<"read">> => #{<<"idle_poll_interval">> => 60000}
     }),
     Topic = <<"offline/batch-over-demand">>,
     Sub = client(Config, <<"batch-over-demand">>, []),
@@ -2086,10 +2096,9 @@ t_live_batch_over_demand(Config) ->
     lists:foreach(fun(Payload) -> {ok, _} = emqtt:publish(Pub, Topic, Payload, 1) end, Payloads),
     ?assertEqual(Payloads, payloads(receive_messages(150))),
     %% Every copy of the batch was delivered live.
-    Metrics1 = delivery_metrics(Config),
     ?assertEqual(
         #{live_delivered => 150, live_buffered => 0, live_dropped => 0, pages_read => 0},
-        maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
+        delivery_delta(Config, Metrics0)
     ).
 
 -doc "Keep a live batch from another node that arrives early and deliver both batches live.".
@@ -2114,10 +2123,9 @@ t_live_batch_reorder(Config) ->
     ?assertEqual(Batch1 ++ Batch2, payloads(receive_messages(80))),
     ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())),
     %% The second batch waited in the buffer.
-    Metrics1 = delivery_metrics(Config),
     ?assertEqual(
         #{live_delivered => 80, live_buffered => 40, live_dropped => 0, pages_read => 0},
-        maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
+        delivery_delta(Config, Metrics0)
     ).
 
 -doc "Read from the database when an early live batch ends beyond the reorder window.".
@@ -2129,7 +2137,7 @@ t_live_batch_beyond_window(Config) ->
     Topic = <<"offline/batch-beyond-window">>,
     Sub = client(Config, <<"batch-beyond-window">>, []),
     subscribe_caught_up(Sub, <<"batch-beyond-window">>, Topic),
-    #{live_dropped := Dropped0, pages_read := Pages0} = delivery_metrics(Config),
+    Metrics0 = delivery_metrics(Config),
     %% Store three batches and send only the live copies of the third one.
     Payloads = [integer_to_binary(N) || N <- lists:seq(1, 120)],
     {Batch1, Rest} = lists:split(40, Payloads),
@@ -2139,10 +2147,11 @@ t_live_batch_beyond_window(Config) ->
     {Identity, 81} = store_batch(Config, Topic, Batch3),
     ok = emqx_omp_store:dispatch(live_messages(Topic, Batch3), Identity, 81),
     ?assertEqual(Payloads, payloads(receive_messages(120))),
-    %% The early batch was dropped and read from the database.
-    #{live_dropped := Dropped1, pages_read := Pages1} = delivery_metrics(Config),
-    ?assertEqual(Dropped0 + 40, Dropped1),
-    ?assert(Pages1 > Pages0).
+    %% The early batch was dropped, and two pages of 100 messages returned all of them.
+    ?assertEqual(
+        #{live_delivered => 0, live_buffered => 0, live_dropped => 40, pages_read => 2},
+        delivery_delta(Config, Metrics0)
+    ).
 
 -doc "Reject overlapping backend ownership without restarting the running PostgreSQL backend.".
 t_backend_overlap(Config) ->
