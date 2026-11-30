@@ -43,6 +43,7 @@ fields(read) ->
     [
         {page_max_messages, mk(pos_integer(), 100)},
         {reorder_max_distance, mk(pos_integer(), 32)},
+        {reorder_max_messages, mk(pos_integer(), 1000)},
         {reorder_timeout, mk(pos_integer(), 50)},
         {idle_poll_interval, mk(pos_integer(), 30000)}
     ];

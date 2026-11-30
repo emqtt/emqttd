@@ -16,7 +16,7 @@
 -export([
     handle_subscribe/4, handle_unsubscribe/4, handle_terminate/1, handle_info/3, handle_delivered/4
 ]).
--export([send_result/3]).
+-export([send_result/3, node_count/0]).
 
 -define(RETRY_INTERVAL, 1000).
 -define(REQUEST_TIMEOUT_MARGIN, 5000).
@@ -37,9 +37,16 @@
     offset_sent_to_commit = 0,
     %% Database catch-up is required.
     dirty = true,
-    %% Live copies above `offset_cursor + 1`, by offset.
+    %% Live batches above `offset_cursor + 1`, by first offset, with their copies in offset order.
     reorder_buffer = #{},
+    %% Number of copies in `reorder_buffer`.
+    reorder_buffered = 0,
     reorder_timer,
+    %% Recent live batch size, decaying towards smaller batches.
+    recent_batch = 1,
+    %% Running nodes, refreshed by the idle timer. Batches from different nodes can arrive out
+    %% of order.
+    node_count = 1,
     last_activity = 0,
     %% Keeps reference to the current async read request (at most one may be pending).
     %% `{Ref, initialize | page, Timer}`.
@@ -83,7 +90,8 @@ handle_subscribe(_Type, Context, undefined, Topic) ->
                 target = Target,
                 key = make_ref(),
                 topic = Topic,
-                clientid = ClientId
+                clientid = ClientId,
+                node_count = ?MODULE:node_count()
             },
             {ok, nudge(Handler)};
         false ->
@@ -161,7 +169,7 @@ info(
     %% A batch that arrives with any ExtSub demand is passed whole. Splitting it at the demand
     %% would drop the rest and read it from the database.
     #{desired_message_count := Demand} = Context,
-    case live_batch(Offset, Batch, Demand > 0, Handler0, []) of
+    case live_batch(Offset, Batch, Demand > 0, Handler0) of
         {Handler, []} -> {ok, nudge(Handler)};
         {Handler, Messages} -> {ok, nudge(Handler), Messages}
     end;
@@ -178,7 +186,8 @@ info(#h{config = #{read := #{idle_poll_interval := Interval}}} = Handler0, _Cont
     #h{dirty = Dirty, last_activity = Last, idle_jitter = Jitter} = Handler0,
     Handler = Handler0#h{
         dirty = Dirty orelse now_ms() - Last >= Interval - Jitter,
-        idle_jitter = 0
+        idle_jitter = 0,
+        node_count = ?MODULE:node_count()
     },
     {ok, nudge(ensure_idle_timer(Handler))};
 info(#h{reorder_timer = {_, Token}} = Handler, _Context, {reorder, Token}) ->
@@ -222,11 +231,12 @@ result(Handler0, page, {ok, [_ | _] = Rows}) ->
             [Row] when ?IS_EMPTY_PAGE_ROW(Row) -> Tip;
             _ -> Handler1#h.offset_cursor
         end,
-    %% Drop buffered live copies that the page already returned.
-    ReorderBuffer = maps:filter(fun(Offset, _) -> Offset > Cursor end, Handler1#h.reorder_buffer),
+    %% Drop the buffered live copies that the page already returned.
+    {ReorderBuffer, Buffered} = trim_reorder_buffer(Cursor, Handler1#h.reorder_buffer),
     Handler2 = Handler1#h{
         offset_cursor = Cursor,
         reorder_buffer = ReorderBuffer,
+        reorder_buffered = Buffered,
         last_activity = now_ms(),
         retry_delay = undefined
     },
@@ -252,54 +262,84 @@ result(Handler, Kind, Error) ->
 failed(initialize, Handler) -> Handler;
 failed(page, Handler) -> Handler#h{dirty = true}.
 
--doc "Pass the copies of a live batch in offset order.".
-live_batch(_Offset, [], _HasDemand, Handler, Acc) ->
-    {Handler, lists:reverse(Acc)};
-live_batch(Offset, [Msg | Rest], HasDemand, Handler0, Acc) ->
-    {Handler, Messages} = live(Offset, Msg, HasDemand, Handler0),
-    live_batch(Offset + 1, Rest, HasDemand, Handler, lists:reverse(Messages, Acc)).
-
--doc "Deliver consecutive copies, buffer small gaps and recover dropped copies from storage.".
-live(
-    Offset, _Msg, _HasDemand, #h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer} = Handler
-) when
-    Offset =< Cursor orelse is_map_key(Offset, ReorderBuffer)
-->
-    {Handler, []};
-live(Offset, Msg0, HasDemand, Handler0) ->
-    #h{
-        config = #{read := #{reorder_max_distance := Distance}},
-        offset_cursor = Cursor,
-        reorder_buffer = ReorderBuffer
-    } =
-        Handler0,
-    Msg = message(Offset, Msg0, Handler0),
-    IsNext = Offset =:= Cursor + 1 andalso Handler0#h.pending =:= undefined,
-    Config = Handler0#h.config,
-    case {HasDemand, IsNext} of
-        {true, true} ->
-            %% The next offset: deliver it and the buffered copies that follow it.
-            {Handler, Messages} = drain(
-                Handler0#h{offset_cursor = Offset, last_activity = now_ms()}, [Msg]
-            ),
-            emqx_omp:count(live_delivered, length(Messages), Config),
-            {ensure_reorder_timer(Handler), lists:reverse(Messages)};
-        {false, _} ->
-            %% No ExtSub demand: drop this copy and recover it from the database.
-            emqx_omp:count(live_dropped, 1, Config),
-            {Handler0#h{dirty = true}, []};
-        {true, false} when Offset =< Cursor + Distance, map_size(ReorderBuffer) < Distance ->
-            %% A small gap or a pending read: keep the copy until the missing offsets arrive.
-            emqx_omp:count(live_buffered, 1, Config),
-            Handler = Handler0#h{
-                reorder_buffer = ReorderBuffer#{Offset => Msg}, last_activity = now_ms()
-            },
-            {ensure_reorder_timer(Handler), []};
-        {true, false} ->
-            %% A large gap: drop the buffered copies and read the messages from the database.
-            emqx_omp:count(live_dropped, 1 + map_size(ReorderBuffer), Config),
-            {clear_reorder_buffer(Handler0#h{dirty = true}), []}
+-doc """
+Deliver a live batch that follows the cursor, keep an early one in the reorder buffer and
+recover the copies from storage when the batch is too far ahead or there is no ExtSub demand.
+""".
+live_batch(First0, Batch0, HasDemand, Handler0) ->
+    #h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer, config = Config} = Handler0,
+    Last = First0 + length(Batch0) - 1,
+    Handler1 = Handler0#h{recent_batch = recent_batch(length(Batch0), Handler0)},
+    %% Skip the copies at or below the cursor.
+    Skip = max(0, Cursor + 1 - First0),
+    First = First0 + Skip,
+    case Last =< Cursor orelse is_map_key(First, ReorderBuffer) of
+        true ->
+            {Handler1, []};
+        false ->
+            Count = Last - First + 1,
+            IsNext = First =:= Cursor + 1 andalso Handler1#h.pending =:= undefined,
+            case {HasDemand, IsNext} of
+                {true, true} ->
+                    %% The next batch: deliver it and the buffered batches that follow it.
+                    Batch = messages(First, lists:nthtail(Skip, Batch0), Handler1),
+                    {Handler, Messages} = drain(
+                        Handler1#h{offset_cursor = Last, last_activity = now_ms()},
+                        lists:reverse(Batch)
+                    ),
+                    emqx_omp:count(live_delivered, length(Messages), Config),
+                    {ensure_reorder_timer(Handler), lists:reverse(Messages)};
+                {false, _} ->
+                    %% No ExtSub demand: drop the batch and recover it from the database.
+                    emqx_omp:count(live_dropped, Count, Config),
+                    {Handler1#h{dirty = true}, []};
+                {true, false} ->
+                    case Last - Cursor =< reorder_window(Handler1) of
+                        true ->
+                            %% A gap or a pending read: keep the batch until the gap is filled.
+                            Batch = messages(First, lists:nthtail(Skip, Batch0), Handler1),
+                            emqx_omp:count(live_buffered, Count, Config),
+                            Handler = Handler1#h{
+                                reorder_buffer = ReorderBuffer#{First => Batch},
+                                reorder_buffered = Handler1#h.reorder_buffered + Count,
+                                last_activity = now_ms()
+                            },
+                            {ensure_reorder_timer(Handler), []};
+                        false ->
+                            %% Too far ahead: drop the buffered batches and read from the database.
+                            Dropped = Count + Handler1#h.reorder_buffered,
+                            emqx_omp:count(live_dropped, Dropped, Config),
+                            {clear_reorder_buffer(Handler1#h{dirty = true}), []}
+                    end
+            end
     end.
+
+-doc """
+Return how many offsets ahead of the cursor the reorder buffer accepts. Each running node is a
+source of live batches, so the window is sized in recent batches per node: two per node, at
+least `reorder_max_distance` and at most `reorder_max_messages` copies.
+""".
+reorder_window(#h{
+    config = #{read := #{reorder_max_distance := Min, reorder_max_messages := Max}},
+    node_count = Nodes,
+    recent_batch = Batch
+}) ->
+    min(Max, max(Min, 2 * Nodes * Batch)).
+
+recent_batch(Size, #h{recent_batch = Recent}) ->
+    max(Size, Recent * 7 div 8).
+
+-doc "Return the number of running nodes, which bounds how many live batches arrive out of order.".
+-spec node_count() -> pos_integer().
+node_count() ->
+    length(emqx:running_nodes()).
+
+messages(First, Batch, Handler) ->
+    lists:zipwith(
+        fun(Offset, Msg) -> message(Offset, Msg, Handler) end,
+        lists:seq(First, First + length(Batch) - 1),
+        Batch
+    ).
 
 message(Offset, Msg, #h{
     config = #{namespace := Namespace, backend_id := BackendId}, topic = Topic, topic_id = Id
@@ -309,16 +349,46 @@ message(Offset, Msg, #h{
     ),
     Msg1#message{qos = ?QOS_1}.
 
--doc "Release buffered copies while their offsets follow the current cursor without a gap.".
+-doc """
+Release buffered batches while they follow the current cursor without a gap. `Messages` and
+the result are in reverse offset order.
+""".
 drain(#h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer0} = Handler, Messages) ->
     case maps:take(Cursor + 1, ReorderBuffer0) of
-        {Msg, ReorderBuffer} ->
-            drain(Handler#h{offset_cursor = Cursor + 1, reorder_buffer = ReorderBuffer}, [
-                Msg | Messages
-            ]);
+        {Batch, ReorderBuffer} ->
+            Count = length(Batch),
+            drain(
+                Handler#h{
+                    offset_cursor = Cursor + Count,
+                    reorder_buffer = ReorderBuffer,
+                    reorder_buffered = Handler#h.reorder_buffered - Count
+                },
+                lists:reverse(Batch, Messages)
+            );
         error ->
             {Handler, Messages}
     end.
+
+-doc "Remove the buffered copies at or below the cursor and return the number of copies left.".
+trim_reorder_buffer(Cursor, ReorderBuffer) ->
+    maps:fold(
+        fun(First, Batch, {Acc, Count}) ->
+            Last = First + length(Batch) - 1,
+            if
+                Last =< Cursor ->
+                    {Acc, Count};
+                First > Cursor ->
+                    {Acc#{First => Batch}, Count + length(Batch)};
+                true ->
+                    {
+                        Acc#{Cursor + 1 => lists:nthtail(Cursor + 1 - First, Batch)},
+                        Count + Last - Cursor
+                    }
+            end
+        end,
+        {#{}, 0},
+        ReorderBuffer
+    ).
 
 -doc "Start one gap timer while the reorder buffer contains messages.".
 ensure_reorder_timer(#h{reorder_buffer = ReorderBuffer} = Handler) when
@@ -340,9 +410,9 @@ ensure_reorder_timer(Handler) ->
 
 clear_reorder_buffer(#h{reorder_timer = {Timer, _Token}} = Handler) ->
     emqx_utils:cancel_timer(Timer),
-    Handler#h{reorder_buffer = #{}, reorder_timer = undefined};
+    Handler#h{reorder_buffer = #{}, reorder_buffered = 0, reorder_timer = undefined};
 clear_reorder_buffer(Handler) ->
-    Handler#h{reorder_buffer = #{}, reorder_timer = undefined}.
+    Handler#h{reorder_buffer = #{}, reorder_buffered = 0, reorder_timer = undefined}.
 
 -doc "Start initialization or recovery only when no request or retry is pending.".
 pump(#h{retry_timer = Timer} = Handler, _Context) when Timer =/= undefined -> Handler;

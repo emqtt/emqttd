@@ -210,7 +210,8 @@ Durations are in milliseconds. Sizes are in bytes. The defaults are in `priv/con
 | --- | --- |
 | `read.page_max_messages` | Maximum number of messages read from PostgreSQL at once |
 | `read.idle_poll_interval` | How often an idle subscription checks PostgreSQL for missed messages |
-| `read.reorder_timeout`, `read.reorder_max_distance` | How long and for how many messages to wait for an out-of-order message before reading PostgreSQL |
+| `read.reorder_timeout` | How long to wait for a missing message before reading PostgreSQL |
+| `read.reorder_max_distance`, `read.reorder_max_messages` | Minimum and maximum number of messages ahead of the last delivered one that a reader keeps while it waits |
 | `checkpoint.interval` | How long acknowledged progress can stay unsaved, 5 seconds by default |
 | `checkpoint.max_pending` | Save progress earlier after this many acknowledgements |
 
@@ -284,9 +285,14 @@ Each subscriber connection has a reader for each managed subscription.
 The reader keeps the offset of the last message it delivered.
 
 - When the next message arrives in order, the reader delivers it immediately, without a database read.
-- When a message arrives ahead of a missing one, the reader holds it for up to `read.reorder_timeout`.
-  If the missing message does not arrive, the reader reads the messages from PostgreSQL.
-- When the gap is larger than `read.reorder_max_distance`, the reader reads from PostgreSQL immediately.
+- The plugin sends the messages of one write as one batch. When a batch arrives ahead of a missing
+  message, the reader holds it for up to `read.reorder_timeout`. If the missing messages do not
+  arrive, the reader reads them from PostgreSQL.
+- The reader holds batches that end at most a window of messages ahead of the last delivered one.
+  Each running node is a source of batches, so the window is sized in recent batches per node:
+  two per node. It is at least `read.reorder_max_distance` and at most
+  `read.reorder_max_messages`. When a batch ends further ahead, the reader drops the held batches
+  and reads from PostgreSQL immediately.
 - An idle reader reads from PostgreSQL every `read.idle_poll_interval`. This finds messages whose live copy
   was lost.
 - A failed read is retried with exponential backoff from 1 second up to `read.idle_poll_interval`.

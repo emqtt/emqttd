@@ -1972,7 +1972,7 @@ t_live_gap(Config) ->
     ?assertEqual(Dropped0, Dropped1),
     ?assert(Pages1 > Pages0).
 
--doc "Drop a live copy too far ahead of the cursor and read both messages from the database.".
+-doc "Drop a live copy too far ahead of the cursor and read the missing messages from the database.".
 t_live_gap_dropped(Config) ->
     restart_with(Config, #{
         <<"read">> => #{<<"reorder_max_distance">> => 1, <<"idle_poll_interval">> => 60000}
@@ -1982,14 +1982,16 @@ t_live_gap_dropped(Config) ->
     subscribe_caught_up(Sub, <<"gap-dropped">>, Topic),
     #{live_buffered := Buffered0, live_dropped := Dropped0, pages_read := Pages0} =
         delivery_metrics(Config),
-    %% Lose the live copy of offset 1, so that offset 2 is two offsets ahead of the cursor.
+    %% Lose the live copies of offsets 1 and 2. On one node with single-message batches the
+    %% window is two offsets, so offset 3 is beyond it.
     Pub = client(Config, <<"gap-dropped-pub">>, []),
     ok = meck:new(emqx_omp_store, [passthrough, no_link]),
     ok = meck:expect(emqx_omp_store, dispatch, fun(_Msg, _Identity, _Offset) -> ok end),
     {ok, _} = emqtt:publish(Pub, Topic, <<"1">>, 1),
-    ok = meck:delete(emqx_omp_store, dispatch, 3),
     {ok, _} = emqtt:publish(Pub, Topic, <<"2">>, 1),
-    ?assertEqual([<<"1">>, <<"2">>], payloads(receive_messages(2))),
+    ok = meck:delete(emqx_omp_store, dispatch, 3),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"3">>, 1),
+    ?assertEqual([<<"1">>, <<"2">>, <<"3">>], payloads(receive_messages(3))),
     #{live_buffered := Buffered1, live_dropped := Dropped1, pages_read := Pages1} =
         delivery_metrics(Config),
     ?assertEqual(Buffered0, Buffered1),
@@ -2090,6 +2092,58 @@ t_live_batch_over_demand(Config) ->
         maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
     ).
 
+-doc "Keep a live batch from another node that arrives early and deliver both batches live.".
+t_live_batch_reorder(Config) ->
+    %% A window of three batches, as on three nodes.
+    ok = meck:new(emqx_omp_extsub, [passthrough, no_link]),
+    ok = meck:expect(emqx_omp_extsub, node_count, fun() -> 3 end),
+    restart_with(Config, #{
+        <<"read">> => #{<<"reorder_timeout">> => 5000, <<"idle_poll_interval">> => 60000}
+    }),
+    Topic = <<"offline/batch-reorder">>,
+    Sub = client(Config, <<"batch-reorder">>, []),
+    subscribe_caught_up(Sub, <<"batch-reorder">>, Topic),
+    _ = snabbkaffe:collect_trace(),
+    Metrics0 = delivery_metrics(Config),
+    %% Store two batches of 40 messages and send their live copies in reverse order.
+    {Batch1, Batch2} = lists:split(40, [integer_to_binary(N) || N <- lists:seq(1, 80)]),
+    {Identity, 1} = store_batch(Config, Topic, Batch1),
+    {Identity, 41} = store_batch(Config, Topic, Batch2),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, Batch2), Identity, 41),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, Batch1), Identity, 1),
+    ?assertEqual(Batch1 ++ Batch2, payloads(receive_messages(80))),
+    ?assertEqual([], ?of_kind(omp_read_page, snabbkaffe:collect_trace())),
+    %% The second batch waited in the buffer.
+    Metrics1 = delivery_metrics(Config),
+    ?assertEqual(
+        #{live_delivered => 80, live_buffered => 40, live_dropped => 0, pages_read => 0},
+        maps:map(fun(Name, Value) -> Value - maps:get(Name, Metrics0) end, Metrics1)
+    ).
+
+-doc "Read from the database when an early live batch ends beyond the reorder window.".
+t_live_batch_beyond_window(Config) ->
+    %% On one node the window covers two batches of 40 messages.
+    restart_with(Config, #{
+        <<"read">> => #{<<"reorder_timeout">> => 5000, <<"idle_poll_interval">> => 60000}
+    }),
+    Topic = <<"offline/batch-beyond-window">>,
+    Sub = client(Config, <<"batch-beyond-window">>, []),
+    subscribe_caught_up(Sub, <<"batch-beyond-window">>, Topic),
+    #{live_dropped := Dropped0, pages_read := Pages0} = delivery_metrics(Config),
+    %% Store three batches and send only the live copies of the third one.
+    Payloads = [integer_to_binary(N) || N <- lists:seq(1, 120)],
+    {Batch1, Rest} = lists:split(40, Payloads),
+    {Batch2, Batch3} = lists:split(40, Rest),
+    {Identity, 1} = store_batch(Config, Topic, Batch1),
+    {Identity, 41} = store_batch(Config, Topic, Batch2),
+    {Identity, 81} = store_batch(Config, Topic, Batch3),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, Batch3), Identity, 81),
+    ?assertEqual(Payloads, payloads(receive_messages(120))),
+    %% The early batch was dropped and read from the database.
+    #{live_dropped := Dropped1, pages_read := Pages1} = delivery_metrics(Config),
+    ?assertEqual(Dropped0 + 40, Dropped1),
+    ?assert(Pages1 > Pages0).
+
 -doc "Reject overlapping backend ownership without restarting the running PostgreSQL backend.".
 t_backend_overlap(Config) ->
     Raw = ?config(raw, Config),
@@ -2156,6 +2210,14 @@ client(Config, Id, Options) ->
 append(Config, Topic, Payloads) ->
     {ok, _} = store_append(?config(db, Config), Config, Topic, Payloads),
     ok.
+
+-doc "Store a batch without live copies and return its live identity and first offset.".
+store_batch(Config, Topic, Payloads) ->
+    {ok, {Id, Offset}} = store_append(?config(db, Config), Config, Topic, Payloads),
+    {{{backend_id(Config), ?config(namespace, Config)}, Id}, Offset}.
+
+live_messages(Topic, Payloads) ->
+    [emqx_message:make(<<"publisher">>, 1, Topic, Payload) || Payload <- Payloads].
 
 store_append(Conn, Config, Topic, Payloads) ->
     Backend = ?config(backend, Config),

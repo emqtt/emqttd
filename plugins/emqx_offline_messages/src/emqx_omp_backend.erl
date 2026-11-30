@@ -29,6 +29,7 @@
 -type read_config() :: #{
     page_max_messages := pos_integer(),
     reorder_max_distance := pos_integer(),
+    reorder_max_messages := pos_integer(),
     reorder_timeout := pos_integer(),
     idle_poll_interval := pos_integer()
 }.
