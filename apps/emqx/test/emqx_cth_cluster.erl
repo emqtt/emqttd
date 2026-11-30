@@ -443,10 +443,11 @@ get_tcp_mqtt_port(Node) ->
     Port.
 
 %% Returns 'true' if this node should appear in running nodes list.
-run_node_phase_cluster(Act, Spec = #{name := Node}) ->
+%% Start the applications of a node, but do not join the cluster yet:
+%% joining a node races the startup of the peer it joins otherwise.
+run_node_phase_apps(Act, Spec = #{name := Node}) ->
     ok = load_apps(Node, Spec),
-    ok = start_apps_clustering(Act, Node, Spec),
-    maybe_join_cluster(Act, Node, Spec).
+    ok = start_apps_clustering(Act, Node, Spec).
 
 load_apps(Node, #{apps := Apps}) ->
     erpc:call(Node, emqx_cth_suite, load_apps, [Apps]).
@@ -618,6 +619,13 @@ do_join_cluster(Node, JoinTo, Retries) ->
             %% started." error.
             timer:sleep(100),
             do_join_cluster(Node, JoinTo, Retries - 1);
+        {error, {bad_hello, _, {error, not_running}}} when Retries > 0 ->
+            %% The peer's classy node is not running yet.
+            timer:sleep(100),
+            do_join_cluster(Node, JoinTo, Retries - 1);
+        {error, {node_down, _}} when Retries > 0 ->
+            timer:sleep(100),
+            do_join_cluster(Node, JoinTo, Retries - 1);
         Err ->
             Err
     end.
@@ -727,8 +735,18 @@ do_perform(Act, NodeSpecs, Opts) ->
     ok = start_nodes_init(NodeSpecs, ?TIMEOUT_NODE_START_MS, Opts),
     Nodes = [Node || #{name := Node} <- NodeSpecs],
     CommonChecks = [verify_run_level(?classy_rl_cluster), verify_business_apps()],
-    %% 2. Start applications:
-    ShouldAppearInRunningNodes = [run_node_phase_cluster(Act, NS) || NS <- NodeSpecs],
+    %% 2. Start applications on all the nodes. The nodes that will join
+    %% a peer are held below the boot run level until they have joined
+    %% (see `should_hold_boot/2'):
+    _ = [run_node_phase_apps(Act, NS) || NS <- NodeSpecs],
+    %% 3. Join the cluster. All the peers have started their
+    %% applications by now, so the join handshake finds the target up;
+    %% the retries in `do_join_cluster/3' cover the remaining races
+    %% with the peer readiness.
+    ShouldAppearInRunningNodes = [
+        maybe_join_cluster(Act, Name, NS)
+     || NS = #{name := Name} <- NodeSpecs
+    ],
     %% 3. Wait for the readiness:
     Checks =
         case Act of
