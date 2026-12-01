@@ -939,8 +939,8 @@ t_ws_max_frame_size_derived(_) ->
     ws_close(Ws2).
 
 -doc """
-A PUBLISH packet whose remaining length equals the zone's `max_packet_size`
-is accepted over WebSocket, as it is over TCP.
+A PUBLISH packet whose whole size equals the zone's `max_packet_size` is
+accepted over WebSocket. A packet one byte larger closes the connection.
 """.
 t_ws_max_frame_size_boundary(_) ->
     Ws = ws_open(#{}),
@@ -951,13 +951,18 @@ t_ws_max_frame_size_boundary(_) ->
     }),
     ok = ws_send(Ws, {binary, emqx_frame:serialize(Connect)}),
     ?assertEqual({binary, <<32, 2, 0, 0>>}, ws_await_frame(Ws)),
-    %% Remaining length: 2-byte topic length, 1-byte topic, 2-byte packet ID, payload.
-    Payload = binary:copy(<<0>>, ?SMALL_MAX_PACKET_SIZE - 5),
+    %% Fixed header: 3 bytes. Topic length, topic and packet ID: 5 bytes.
+    Payload = binary:copy(<<0>>, ?SMALL_MAX_PACKET_SIZE - 8),
     Publish = iolist_to_binary(emqx_frame:serialize(?PUBLISH_PACKET(?QOS_1, <<"t">>, 1, Payload))),
-    %% Fixed header: 1 byte type and flags, 2 bytes remaining length.
-    ?assertEqual(?SMALL_MAX_PACKET_SIZE + 3, byte_size(Publish)),
+    ?assertEqual(?SMALL_MAX_PACKET_SIZE, byte_size(Publish)),
     ok = ws_send(Ws, {binary, Publish}),
     ?assertEqual({binary, <<64, 2, 0, 1>>}, ws_await_frame(Ws)),
+    Oversized = iolist_to_binary(
+        emqx_frame:serialize(?PUBLISH_PACKET(?QOS_1, <<"t">>, 2, <<Payload/binary, 0>>))
+    ),
+    ?assertEqual(?SMALL_MAX_PACKET_SIZE + 1, byte_size(Oversized)),
+    ok = ws_send(Ws, {binary, Oversized}),
+    ?assertMatch({close, _, <<"frame_too_large">>}, ws_await_frame(Ws)),
     ws_close(Ws).
 
 -doc """
