@@ -100,3 +100,16 @@ unknown_authn_result_key_is_kept_test() ->
     Result = merge(Fresh, Resume),
     ?assertEqual(<<"v1">>, maps:get(some_authn_output, Result)),
     ?assertNot(maps:is_key(other_key, Result)).
+
+can_resume_with_peercert_test() ->
+    Cert1 = <<"der-of-certificate-1">>,
+    Cert2 = <<"der-of-certificate-2">>,
+    Can = fun emqx_coap_channel:can_resume_with_peercert/2,
+    %% A session with a certificate needs the same certificate.
+    ?assert(Can(Cert1, Cert1)),
+    ?assertNot(Can(Cert1, Cert2)),
+    ?assertNot(Can(Cert1, nossl)),
+    ?assertNot(Can(Cert1, undefined)),
+    %% A session without a certificate has nothing to compare.
+    [?assert(Can(Old, New)) || Old <- [nossl, undefined], New <- [Cert1, nossl, undefined]],
+    ?assertNot(Can(unexpected, Cert1)).
