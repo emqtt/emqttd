@@ -129,28 +129,53 @@ partial_batch_success_prevents_retrying_the_whole_batch_test() ->
         Second
     ).
 
-mixed_batch_without_success_promotes_only_recoverable_results_test() ->
+mixed_batch_without_success_keeps_the_whole_batch_recoverable_test() ->
     Transient = {error, {recoverable_error, transient}},
     Permanent = {error, {unrecoverable_error, permanent}},
-    [First, Second] = emqx_bridge_greptimedb_rs_impl:coalesce_mixed_batch_results([
-        Transient,
-        Permanent
-    ]),
+    Result =
+        {error,
+            {recoverable_error, #{
+                reason => mixed_batch_failure,
+                batch_results => [Transient, Permanent]
+            }}},
+    ?assertEqual(
+        [Result, Result],
+        emqx_bridge_greptimedb_rs_impl:coalesce_mixed_batch_results([
+            Transient,
+            Permanent
+        ])
+    ),
+    ok.
+
+multiline_partial_write_counts_as_successful_write_test() ->
+    Partial =
+        {error,
+            {unrecoverable_error, #{
+                reason => multiline_partial_write,
+                successful_rows => 1,
+                errors => timeout
+            }}},
+    Transient = {error, {recoverable_error, ecpool_empty}},
+    [PartialResult, PromotedTransient] =
+        emqx_bridge_greptimedb_rs_impl:coalesce_mixed_batch_results([
+            Partial,
+            Transient
+        ]),
+    ?assertEqual(Partial, PartialResult),
     ?assertMatch(
         {error,
             {unrecoverable_error, #{
-                reason := batch_contains_unrecoverable,
+                reason := partial_batch_write,
                 result := Transient,
                 batch_summary := #{
                     total := 2,
-                    successful := 0,
+                    successful := 1,
                     recoverable := 1,
-                    unrecoverable := 1
+                    unrecoverable := 0
                 }
             }}},
-        First
-    ),
-    ?assertEqual(Permanent, Second).
+        PromotedTransient
+    ).
 
 large_mixed_batch_uses_bounded_error_summary_test() ->
     Transient = {error, {recoverable_error, transient}},

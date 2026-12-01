@@ -1154,8 +1154,8 @@ t_async_insert_submission_pool_errors(_TCConfig) ->
         insert_async,
         fun(_Client, _Table, _Points, _ReplyFnAndArgs) -> {error, ecpool_empty} end,
         fun() ->
-            ?assertMatch(
-                {ok, _},
+            ?assertEqual(
+                ok,
                 emqx_bridge_greptimedb_rs_impl:on_query_async(
                     <<"connector:test">>, Query, SingleReply, State
                 )
@@ -1164,8 +1164,8 @@ t_async_insert_submission_pool_errors(_TCConfig) ->
                 {error, {recoverable_error, ecpool_empty}},
                 receive_reply(single_reply)
             ),
-            ?assertMatch(
-                {ok, _},
+            ?assertEqual(
+                ok,
                 emqx_bridge_greptimedb_rs_impl:on_batch_query_async(
                     <<"connector:test">>, Batch, BatchReply, State
                 )
@@ -1381,8 +1381,8 @@ t_async_insert_preserves_retryability_without_success(_TCConfig) ->
         insert_async,
         fun(_Client, _Table, _Points, _ReplyFnAndArgs0) -> {error, ecpool_empty} end,
         fun() ->
-            ?assertMatch(
-                {ok, _},
+            ?assertEqual(
+                ok,
                 emqx_bridge_greptimedb_rs_impl:on_batch_query_async(
                     <<"connector:test">>, Batch, ReplyFnAndArgs, State
                 )

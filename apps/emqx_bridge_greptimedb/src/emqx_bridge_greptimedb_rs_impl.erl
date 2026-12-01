@@ -699,21 +699,28 @@ coalesce_mixed_batch_results(Results) ->
     HasRecoverable = lists:any(fun is_recoverable_result/1, Results),
     HasUnrecoverable = lists:any(fun is_unrecoverable_result/1, Results),
     HasSuccess = lists:any(fun is_successful_result/1, Results),
-    %% The resource buffer makes one retry decision for the whole batch. Keep
-    %% successful and permanent outcomes intact, and promote only recoverable
-    %% outcomes when a retry could duplicate a partial write.
-    case {HasRecoverable, HasUnrecoverable, HasSuccess} of
-        {false, false, _} ->
+    %% The resource buffer makes one retry decision for the whole batch. Retry
+    %% the whole batch when no write succeeded. Otherwise, promote only
+    %% recoverable outcomes because a retry could duplicate the successful write.
+    case {HasRecoverable, HasSuccess, HasUnrecoverable} of
+        {false, _, _} ->
             Results;
-        {false, true, _} ->
-            Results;
+        {true, true, _} ->
+            make_recoverable_members_unrecoverable(partial_batch_write, Results);
         {true, false, false} ->
             Results;
-        {true, _, true} ->
-            make_recoverable_members_unrecoverable(partial_batch_write, Results);
-        {true, true, false} ->
-            make_recoverable_members_unrecoverable(batch_contains_unrecoverable, Results)
+        {true, false, true} ->
+            make_batch_recoverable(Results)
     end.
+
+make_batch_recoverable(BatchResults) ->
+    Result =
+        {error,
+            {recoverable_error, #{
+                reason => mixed_batch_failure,
+                batch_results => BatchResults
+            }}},
+    lists:duplicate(length(BatchResults), Result).
 
 make_recoverable_members_unrecoverable(Reason, Results) ->
     BatchSummary = summarize_batch_results(Results),
@@ -747,6 +754,14 @@ summarize_batch_result(Result, Acc0) ->
             Acc#{successful := maps:get(successful, Acc) + 1};
         {error, {recoverable_error, _}} ->
             Acc#{recoverable := maps:get(recoverable, Acc) + 1};
+        {error,
+            {unrecoverable_error, #{
+                reason := multiline_partial_write,
+                successful_rows := Rows
+            }}} when
+            is_integer(Rows) andalso Rows > 0
+        ->
+            Acc#{successful := maps:get(successful, Acc) + 1};
         {error, {unrecoverable_error, _}} ->
             Acc#{unrecoverable := maps:get(unrecoverable, Acc) + 1};
         _ ->
@@ -764,6 +779,16 @@ is_unrecoverable_result(_) ->
     false.
 
 is_successful_result({ok, _}) ->
+    true;
+is_successful_result(
+    {error,
+        {unrecoverable_error, #{
+            reason := multiline_partial_write,
+            successful_rows := Rows
+        }}}
+) when
+    is_integer(Rows) andalso Rows > 0
+->
     true;
 is_successful_result(_) ->
     false.
