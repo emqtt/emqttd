@@ -2353,14 +2353,26 @@ group_t_cluster_leave(Config) ->
     %% Now, one node leaves the cluster.
     ok = erpc:call(N2, emqx_cluster, leave, [leave]),
 
-    %% Each node will no longer ask the plugin status to the other.
-    ?assertMatch(
-        {200, [#{running_status := [#{node := N1, status := running}]}]},
-        erpc:call(N1, emqx_mgmt_api_plugins, list_plugins, [get, Params])
+    %% The leave propagation is asynchronous: classy's CRDT needs to
+    %% carry the membership change to the peers before `emqx:running_nodes()'
+    %% (used to collect the per-node plugin statuses) drops the leaver,
+    %% and the leaver re-initializes itself as a singleton in the
+    %% meantime.  Poll until each node's view reflects the new topology.
+    ?retry(
+        500,
+        60,
+        ?assertMatch(
+            {200, [#{running_status := [#{node := N1, status := running}]}]},
+            erpc:call(N1, emqx_mgmt_api_plugins, list_plugins, [get, Params])
+        )
     ),
-    ?assertMatch(
-        {200, [#{running_status := [#{node := N2, status := running}]}]},
-        erpc:call(N2, emqx_mgmt_api_plugins, list_plugins, [get, Params])
+    ?retry(
+        500,
+        60,
+        ?assertMatch(
+            {200, [#{running_status := [#{node := N2, status := running}]}]},
+            erpc:call(N2, emqx_mgmt_api_plugins, list_plugins, [get, Params])
+        )
     ),
     ok.
 
