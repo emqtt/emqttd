@@ -114,63 +114,82 @@ t_print_command_audit_level(_Config) ->
 t_unknown_command(_Config) ->
     ?assertMatch({error, _}, emqx_ctl:run_command(["pr18794_unknown_command"])).
 
-t_cluster(_Config) ->
-    SelfNode = node(),
-    FakeNode = 'fake@127.0.0.1',
-    MFA = {?MODULE, format, [""]},
-    meck:new(mria_mnesia, [non_strict, passthrough, no_link]),
-    meck:expect(mria_mnesia, running_nodes, 0, [SelfNode, FakeNode]),
-    {atomic, {ok, TnxId, _}} =
-        mria:transaction(
-            emqx_cluster_rpc_shard,
-            fun emqx_cluster_rpc:init_mfa/2,
-            [SelfNode, MFA]
-        ),
-    emqx_cluster_rpc:maybe_init_tnx_id(FakeNode, TnxId),
-    ?assertMatch(
-        {atomic, [
-            #{
-                node := SelfNode,
-                mfa := MFA,
-                created_at := _,
-                tnx_id := TnxId,
-                initiator := SelfNode
-            },
-            #{
-                node := FakeNode,
-                mfa := MFA,
-                created_at := _,
-                tnx_id := TnxId,
-                initiator := SelfNode
-            }
-        ]},
-        emqx_cluster_rpc:status()
+t_cluster(Config) ->
+    %% This used to mock `mria_mnesia:running_nodes/0' and seed a fake
+    %% node, but the cluster CLI operates on the classy membership: a
+    %% node that is not a classy member has no site, so `force-leave'
+    %% cannot resolve it and cannot clean up its cluster RPC entries.
+    %% Exercise the commands against a real two-node cluster instead.
+    Apps = [emqx, emqx_conf, emqx_ctl, emqx_management],
+    NodeSpecs = emqx_cth_cluster:mk_nodespecs(
+        [
+            {t_cluster_1, #{role => core, apps => Apps}},
+            {t_cluster_2, #{role => core, apps => Apps}}
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
     ),
-    %% cluster join <Node>        # Join the cluster
-    %% cluster leave              # Leave the cluster
-    %% cluster force-leave <Node> # Force the node leave from cluster
-    %% cluster status             # Cluster status
-    emqx_ctl:run_command(["cluster", "status"]),
+    Nodes = [N1, N2] = emqx_cth_cluster:start(NodeSpecs),
+    ok = emqx_common_test_helpers:on_exit(fun() -> emqx_cth_cluster:stop(Nodes) end),
+    ok = lists:foreach(fun(N) -> ok = erpc:call(N, emqx_mgmt_cli, load, []) end, Nodes),
+    %% The MFA is replayed by the cluster RPC machinery on every node,
+    %% and `apply_mfa' appends the options map as its last argument and
+    %% requires an `ok' return, so use the suite's own `format/2':
+    MFA = {?MODULE, format, [""]},
+    {atomic, {ok, TnxId, _}} =
+        erpc:call(
+            N1,
+            mria,
+            transaction,
+            [emqx_cluster_rpc_shard, fun emqx_cluster_rpc:init_mfa/2, [N1, MFA]]
+        ),
+    %% The transaction replicates to the second node asynchronously;
+    %% wait for its commit entry to show up in the status:
+    ?retry(
+        200,
+        100,
+        ?assertMatch(
+            {atomic, [
+                #{
+                    node := N1,
+                    mfa := MFA,
+                    created_at := _,
+                    tnx_id := TnxId,
+                    initiator := N1
+                },
+                #{
+                    node := N2,
+                    mfa := MFA,
+                    created_at := _,
+                    tnx_id := TnxId,
+                    initiator := N1
+                }
+            ]},
+            erpc:call(N1, emqx_cluster_rpc, status, [])
+        )
+    ),
+    ok = erpc:call(N1, emqx_ctl, run_command, [["cluster", "status"]]),
 
     ?assertEqual(
         {error, {node_down, 'nosuchnode@127.0.0.1'}},
-        emqx_ctl:run_command(["cluster", "join", "nosuchnode@127.0.0.1"])
+        erpc:call(N1, emqx_ctl, run_command, [["cluster", "join", "nosuchnode@127.0.0.1"]])
     ),
 
-    emqx_ctl:run_command(["cluster", "force-leave", atom_to_list(FakeNode)]),
+    %% Force-leaving a real cluster member cleans up its cluster RPC
+    %% entries (`emqx_cluster_rpc:on_kick_decided' runs the cleanup
+    %% while the kicked site is still resolvable):
+    ok = erpc:call(N1, emqx_ctl, run_command, [["cluster", "force-leave", atom_to_list(N2)]]),
     ?assertMatch(
         {atomic, [
             #{
-                node := SelfNode,
+                node := N1,
                 mfa := MFA,
                 created_at := _,
                 tnx_id := TnxId,
-                initiator := SelfNode
+                initiator := N1
             }
         ]},
-        emqx_cluster_rpc:status()
+        erpc:call(N1, emqx_cluster_rpc, status, [])
     ),
-    meck:unload(mria_mnesia),
     ok.
 
 t_clients(_Config) ->
