@@ -770,7 +770,7 @@ hexstr2bin(Str) ->
 hexstr2bin(Str, undefined) ->
     emqx_variform_bif:hexstr2bin(Str);
 hexstr2bin(Str, Prefix) when is_binary(Prefix) ->
-    Length = size(Prefix),
+    Length = byte_size(Prefix),
     case Str of
         <<Prefix:Length/binary, Rest/binary>> ->
             emqx_variform_bif:hexstr2bin(Rest);
