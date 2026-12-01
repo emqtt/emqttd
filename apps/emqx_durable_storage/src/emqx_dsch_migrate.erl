@@ -123,7 +123,7 @@ read_old() ->
 -doc """
 Get DS site ID of a remote node
 """.
--spec fallback_get_site(node()) -> {ok, emqx_ds:site()} | undefined.
+-spec fallback_get_site(node()) -> {ok, emqx_dsch:site()} | undefined.
 fallback_get_site(Node) ->
     case emqx_dsch:get_site_schema(Node) of
         {ok, #{site := Site}} ->
