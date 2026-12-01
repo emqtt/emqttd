@@ -41,7 +41,6 @@
     set/4,
     get_gauge/3,
     set_gauge/5,
-    shift_gauge/5,
     get_gauges/2,
     delete_gauges/2,
     get_rates/2,
@@ -443,22 +442,6 @@ set_gauge(Name, Id, WorkerId, Metric, Val) ->
     Table = ?GAUGE_TABLE(Name),
     try
         true = ets:insert(Table, {{Id, Metric, WorkerId}, Val}),
-        ok
-    catch
-        error:badarg ->
-            ok
-    end.
-
--spec shift_gauge(worker_name(), metric_group(), worker_id(), metric_name(), integer()) -> ok.
-shift_gauge(Name, Id, WorkerId, Metric, Val) ->
-    Table = ?GAUGE_TABLE(Name),
-    try
-        _ = ets:update_counter(
-            Table,
-            {Id, Metric, WorkerId},
-            Val,
-            {{Id, Metric, WorkerId}, 0}
-        ),
         ok
     catch
         error:badarg ->

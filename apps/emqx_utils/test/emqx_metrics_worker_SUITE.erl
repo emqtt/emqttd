@@ -541,36 +541,6 @@ t_delete_gauge(_Config) ->
 
     ok.
 
-t_shift_gauge(_Config) ->
-    Metric = 'queueing',
-    Id = <<"some id">>,
-    AnotherId = <<"another id">>,
-
-    %% unknown handler name (inexistent table)
-    ?assertEqual(
-        ok, emqx_metrics_worker:shift_gauge(unknown_name, unknown_id, worker_id0, Metric, 2)
-    ),
-    ?assertEqual(0, emqx_metrics_worker:get_gauge(unknown_name, unknown_id, Metric)),
-
-    %% empty resource id
-    ?assertEqual(ok, emqx_metrics_worker:shift_gauge(?NAME, Id, worker_id0, Metric, 2)),
-    ?assertEqual(ok, emqx_metrics_worker:shift_gauge(?NAME, AnotherId, worker_id0, Metric, 2)),
-    ?assertEqual(2, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
-    ?assertEqual(2, emqx_metrics_worker:get_gauge(?NAME, AnotherId, Metric)),
-
-    ?assertEqual(ok, emqx_metrics_worker:shift_gauge(?NAME, Id, worker_id0, Metric, 3)),
-    ?assertEqual(5, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
-
-    ?assertEqual(ok, emqx_metrics_worker:shift_gauge(?NAME, Id, worker_id1, Metric, 10)),
-    ?assertEqual(15, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
-
-    ?assertEqual(ok, emqx_metrics_worker:shift_gauge(?NAME, Id, worker_id1, Metric, -4)),
-    ?assertEqual(11, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
-
-    ?assertEqual(2, emqx_metrics_worker:get_gauge(?NAME, AnotherId, Metric)),
-
-    ok.
-
 %% Tests that check the behavior of `ensure_metrics'.
 t_ensure_metrics(_Config) ->
     Id1 = <<"id1">>,
