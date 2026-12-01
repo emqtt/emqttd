@@ -77,14 +77,16 @@ ID and starts at offset 1. Keys of other namespaces are left alone: each deploym
 namespace, and nothing cleans a namespace that no deployment is configured with any more. Delete
 the keys of such a namespace by hand, for example with `SCAN` and the pattern `omp:{<namespace>.*`.
 
-Subscribe and unsubscribe write the slab first and the client hash second. A failure between
-the two writes leaves a subscription in the slab that restore does not return, and that keeps
-the topic from being deleted until the client unsubscribes from it again.
+On a single server or a Sentinel master, one script updates the slab and the client hash of a
+subscribe or unsubscribe. In Redis Cluster the client hash is in another slot, so subscribe and
+unsubscribe write the slab first and the client hash second. A failure between the two writes
+leaves a subscription in the slab that restore does not return, and that keeps the topic from
+being deleted until the client unsubscribes from it again.
 
 ### Rebuilding the client hashes
 
 The slabs hold every subscription with its options. To rebuild the client hashes of a namespace
-after a data loss or a failed write, for each slab of the namespace (`0..63` in Redis Cluster,
+after a data loss or, in Redis Cluster, a failed write, for each slab of the namespace (`0..63` in Redis Cluster,
 `0` otherwise):
 
 1. List the topics of the slab: `HSCAN omp:{<namespace>.<slab>}:meta 0 MATCH id:*`, until the

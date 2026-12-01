@@ -21,9 +21,10 @@ one Redis Cluster slot:
 - `acks:<topic>`: sorted set from subscription ID to acknowledged offset.
 
 The client hash `{base62(Namespace).base62(ClientId)}:client` maps topics to subscription options
-for restore. It lives in another slot and is written after the slab, so a failure between the
-two writes can leave a subscription that restore does not return. The slab keys hold everything
-needed to rebuild the client hashes by hand.
+for restore. Outside Redis Cluster, the subscribe and unsubscribe scripts update it together with
+the slab. In Redis Cluster it lives in another slot and is written after the slab, so a failure
+between the two writes can leave a subscription that restore does not return. The slab keys hold
+everything needed to rebuild the client hashes by hand.
 A failed command, including a cluster redirection, fails the operation.
 
 Each pool worker opens its own connection: one `eredis` client for a single server or Sentinel,
@@ -86,7 +87,7 @@ return {id, first}
 ).
 
 %% Creates the topic when missing, then the subscription when missing, and stores its options.
-%% KEYS: meta, subs, opts, acks.
+%% KEYS: meta, subs, opts, acks, and the client hash outside Redis Cluster.
 %% ARGV: topic, new topic ID, client ID, new subscription ID, start, options.
 -define(SUBSCRIBE,
     ~"""
@@ -110,6 +111,9 @@ else
   redis.call('ZADD', KEYS[4], cursor, sub)
 end
 redis.call('HSET', KEYS[3], ARGV[3], ARGV[6])
+if KEYS[5] then
+  redis.call('HSET', KEYS[5], ARGV[1], ARGV[6])
+end
 return {id, sub, cursor}
 """
 ).
@@ -126,9 +130,12 @@ return {id, sub, redis.call('ZSCORE', KEYS[3], sub)}
 """
 ).
 
-%% KEYS: subs, opts, acks. ARGV: client ID.
+%% KEYS: subs, opts, acks, and the client hash outside Redis Cluster. ARGV: client ID, topic.
 -define(UNSUBSCRIBE,
     ~"""
+if KEYS[4] then
+  redis.call('HDEL', KEYS[4], ARGV[2])
+end
 local sub = redis.call('HGET', KEYS[1], ARGV[1])
 if not sub then
   return 0
@@ -287,7 +294,8 @@ append(Conn, Namespace, Topic, [_ | _] = Messages) ->
 
 -doc """
 Create a subscription, or keep the progress of an existing one, and return its cursor.
-The slab is written first, then the client hash.
+Outside Redis Cluster one script writes the slab and the client hash. In Redis Cluster the
+client hash is in another slot, so it is written after the slab.
 """.
 -spec subscribe(
     connection(),
@@ -299,13 +307,14 @@ The slab is written first, then the client hash.
 ) -> {ok, subscription()}.
 subscribe(Conn, Namespace, ClientId, Topic, SubOpts, Start) ->
     Options = emqx_utils_json:encode(SubOpts),
-    Keys = [
-        meta_key(Conn, Namespace, Topic)
-        | [topic_key(Conn, Namespace, Topic, S) || S <- [subs, opts, acks]]
-    ],
+    ClientKey = client_key(Namespace, ClientId),
+    Keys =
+        [meta_key(Conn, Namespace, Topic)] ++
+            [topic_key(Conn, Namespace, Topic, S) || S <- [subs, opts, acks]] ++
+            [ClientKey || not is_cluster(Conn)],
     Args = [Topic, new_id(), ClientId, new_id(), atom_to_binary(Start), Options],
     [Id, SubscriptionId, Cursor] = eval(Conn, subscribe, Keys, Args),
-    {ok, _} = query(Conn, [<<"HSET">>, client_key(Namespace, ClientId), Topic, Options]),
+    ok = update_cluster_client_hash(Conn, [<<"HSET">>, ClientKey, Topic, Options]),
     {ok, #{
         subscription_id => to_int(SubscriptionId), topic_id => to_int(Id), cursor => to_int(Cursor)
     }}.
@@ -336,13 +345,19 @@ restore(Conn, Namespace, ClientId) ->
     {ok, Fields} = query(Conn, [<<"HGETALL">>, client_key(Namespace, ClientId)]),
     {ok, pairs(Fields)}.
 
--doc "Delete the subscription of a client to a topic, first from the slab, then from the client hash.".
+-doc """
+Delete the subscription of a client to a topic. Outside Redis Cluster one script updates the
+slab and the client hash. In Redis Cluster the client hash is updated after the slab.
+""".
 -spec unsubscribe(connection(), namespace(), emqx_types:clientid(), emqx_types:topic()) ->
     {ok, non_neg_integer()}.
 unsubscribe(Conn, Namespace, ClientId, Topic) ->
-    Keys = [topic_key(Conn, Namespace, Topic, S) || S <- [subs, opts, acks]],
-    Removed = to_int(eval(Conn, unsubscribe, Keys, [ClientId])),
-    {ok, _} = query(Conn, [<<"HDEL">>, client_key(Namespace, ClientId), Topic]),
+    ClientKey = client_key(Namespace, ClientId),
+    Keys =
+        [topic_key(Conn, Namespace, Topic, S) || S <- [subs, opts, acks]] ++
+            [ClientKey || not is_cluster(Conn)],
+    Removed = to_int(eval(Conn, unsubscribe, Keys, [ClientId, Topic])),
+    ok = update_cluster_client_hash(Conn, [<<"HDEL">>, ClientKey, Topic]),
     {ok, Removed}.
 
 -doc "Save progress of an existing subscription without moving it backwards.".
@@ -622,8 +637,24 @@ slab(Conn, Namespace, Topic) ->
     end.
 
 -doc "Return the number of slabs of a namespace: several in Redis Cluster, one otherwise.".
-slabs({cluster, _Pool}) -> ?CLUSTER_SLABS;
-slabs(_Client) -> 1.
+slabs(Conn) ->
+    case is_cluster(Conn) of
+        true -> ?CLUSTER_SLABS;
+        false -> 1
+    end.
+
+-doc "Run a client hash command in Redis Cluster, where the scripts cannot update the hash.".
+update_cluster_client_hash(Conn, Command) ->
+    case is_cluster(Conn) of
+        true ->
+            {ok, _} = query(Conn, Command),
+            ok;
+        false ->
+            ok
+    end.
+
+is_cluster({cluster, _Pool}) -> true;
+is_cluster(_Client) -> false.
 
 -doc """
 Build a key with the hash tag of a slab. The base62 alphabet has no braces, colons or dots, and
