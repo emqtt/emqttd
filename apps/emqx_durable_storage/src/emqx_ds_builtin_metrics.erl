@@ -89,7 +89,7 @@
 ]).
 
 -define(BEAMFORMER_METRICS, [
-    {gauge, counter, ?DS_SUBS},
+    {gauge, gauge, ?DS_SUBS},
     {counter, counter, ?DS_SUBS_HANDOVER},
     {counter, counter, ?DS_SUBS_BEAMS_SENT_TOTAL},
     {gauge, slide, ?DS_SUBS_REQUEST_SHARING},
@@ -145,23 +145,23 @@ child_spec() ->
 -spec init_for_db(emqx_ds:db()) -> ok.
 init_for_db(DB) ->
     Metrics = [{Type, MetricId} || {_PromType, Type, MetricId} <- ?DB_METRICS],
-    emqx_metrics_worker:create_metrics(?WORKER, metric_id([{db, DB}]), Metrics, []).
+    emqx_metrics_worker:create_metrics(?WORKER, metric_id([{db, DB}]), Metrics).
 
 %% @doc Initialize metrics that are specific for the buffer.
 -spec init_for_buffer(emqx_ds:db(), binary()) -> ok.
 init_for_buffer(DB, Shard) ->
     Metrics = [{Type, MetricId} || {_PromType, Type, MetricId} <- ?BUFFER_METRICS],
-    emqx_metrics_worker:create_metrics(?WORKER, metric_id([{db, DB}, {shard, Shard}]), Metrics, []).
+    emqx_metrics_worker:create_metrics(?WORKER, metric_id([{db, DB}, {shard, Shard}]), Metrics).
 
 %% @doc Initialize metrics that are specific for the buffer.
 -spec init_for_beamformer(emqx_ds:db(), binary()) -> ok.
 init_for_beamformer(DB, Shard) ->
     Metrics = [{Type, MetricId} || {_PromType, Type, MetricId} <- ?BEAMFORMER_METRICS],
     ok = emqx_metrics_worker:create_metrics(
-        ?WORKER, metric_id([{db, DB}, {shard, Shard}, {type, rt}]), Metrics, []
+        ?WORKER, metric_id([{db, DB}, {shard, Shard}, {type, rt}]), Metrics
     ),
     ok = emqx_metrics_worker:create_metrics(
-        ?WORKER, metric_id([{db, DB}, {shard, Shard}, {type, catchup}]), Metrics, []
+        ?WORKER, metric_id([{db, DB}, {shard, Shard}, {type, catchup}]), Metrics
     ).
 
 %% @doc Increase the number of successfully flushed batches

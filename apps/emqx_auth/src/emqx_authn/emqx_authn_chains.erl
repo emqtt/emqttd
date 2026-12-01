@@ -783,8 +783,12 @@ handle_create_authenticator(Chain, Config, Providers) ->
                     ok = emqx_metrics_worker:create_metrics(
                         authn_metrics,
                         metrics_id(Name, AuthenticatorID),
-                        [total, success, failed, nomatch],
-                        [total]
+                        [
+                            {counter, total, [rate]},
+                            {counter, success},
+                            {counter, failed},
+                            {counter, nomatch}
+                        ]
                     ),
                     NewChain = Chain#chain{authenticators = NAuthenticators},
                     Result = {ok, serialize_authenticator(Authenticator)},

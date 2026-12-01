@@ -44,12 +44,10 @@
 
 -define(METRIC_NAME, message_transformation).
 -define(METRICS, [
-    'matched',
-    'succeeded',
-    'failed'
+    {counter, 'matched', [rate]},
+    {counter, 'succeeded'},
+    {counter, 'failed'}
 ]).
--define(RATE_METRICS, ['matched']).
-
 -type transformation_name() :: binary().
 %% TODO
 -type transformation() :: #{atom() => term()}.
@@ -291,7 +289,7 @@ maybe_create_metrics(Name) ->
         true ->
             ok = emqx_metrics_worker:reset_metrics(?METRIC_NAME, Name);
         false ->
-            ok = emqx_metrics_worker:create_metrics(?METRIC_NAME, Name, ?METRICS, ?RATE_METRICS)
+            ok = emqx_metrics_worker:create_metrics(?METRIC_NAME, Name, ?METRICS)
     end.
 
 drop_metrics(Name) ->

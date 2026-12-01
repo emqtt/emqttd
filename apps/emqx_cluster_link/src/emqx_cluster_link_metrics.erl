@@ -22,10 +22,8 @@
 %%--------------------------------------------------------------------
 
 -define(METRICS, [
-    ?route_metric
+    {gauge, ?route_metric}
 ]).
-
--define(RATE_METRICS, []).
 
 -define(METRICS_RPC_TIMEOUT, 15_000).
 
@@ -41,8 +39,7 @@ child_spec_link(ClusterName) ->
         metrics_installer,
         ?METRIC_NAME,
         ClusterName,
-        ?METRICS,
-        ?RATE_METRICS
+        ?METRICS
     ).
 
 %%--------------------------------------------------------------------

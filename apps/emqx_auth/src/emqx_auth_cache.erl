@@ -242,9 +242,9 @@ with_cache_disabled(Fun) ->
     dont_cache(Fun()).
 
 create_metrics(Name, MetricsWorker) ->
-    ok = emqx_metrics_worker:create_metrics(
-        MetricsWorker, Name, ?metric_counters, ?metric_counters
-    ).
+    SpecCounters = [{counter, Metric, [rate]} || Metric <- ?metric_counters],
+    SpecGauges = [{gauge, Metric} || Metric <- ?metric_gauges],
+    emqx_metrics_worker:create_metrics(MetricsWorker, Name, SpecCounters ++ SpecGauges).
 
 with_cache_enabled(#{tab := Tab} = PtState, KeyOrFun, Fun) ->
     Key = evaluate_key(KeyOrFun),
