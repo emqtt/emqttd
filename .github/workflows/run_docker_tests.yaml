@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         profile:
-          - ["emqx-enterprise", "emqx/emqx-enterprise:5.4.0"]
+          - ["emqx-enterprise", "emqx/emqx-enterprise:6.0.4"]
 
     env:
       EMQX_NAME: ${{ matrix.profile[0] }}
