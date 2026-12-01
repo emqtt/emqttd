@@ -74,7 +74,6 @@ reads raise `{metric_not_found, Name, Id, {Kind, Metric}}`, same as writes.
     get_gauge/3,
     set_gauge/5,
     get_gauges/2,
-    delete_gauges/2,
     get_rates/2,
     get_slides/2,
     get_slides/3,
@@ -522,15 +521,6 @@ read_gauges(Id, #group{gauge_tab = Tab, gauges = Gauges}) when map_size(Gauges) 
     );
 read_gauges(_Id, #group{}) ->
     #{}.
-
--spec delete_gauges(worker_name(), metric_group()) -> ok.
-delete_gauges(Name, Id) ->
-    case get_pterm(Name) of
-        #{Id := #group{gauge_tab = Table, gauges = Gauges}} when map_size(Gauges) > 0 ->
-            delete_gauge_rows(Table, Id);
-        #{} ->
-            ok
-    end.
 
 delete_gauge_rows(Table, Id) ->
     MatchSpec =
