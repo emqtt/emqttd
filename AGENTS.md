@@ -133,9 +133,15 @@ removes another person's change without a warning. Do the merge carefully.
 4. Record every conflict in the PR body: what each side changed, which side you kept, and why. A
    reviewer must be able to check your decision without re-running the merge. `git show --cc HEAD --
    <file>` prints only the hunks where the result differs from both parents.
+
+   One exemption: a conflict in an app's `mix.exs` where the only difference is the `version`
+   field. Both sides bumped it. Take the higher version, run
+   `./scripts/apps-version-check.exs --auto-fix`, and do not record it. Record a `mix.exs`
+   conflict that touches anything else, a dependency or an option, in full.
 5. List follow-up commits on the sync branch by short SHA and purpose.
 
-When there were no conflicts and no follow-up commits, the body is `No conflicts.`
+When there were no conflicts and no follow-up commits, the body is `No conflicts.` A sync whose only
+conflicts were app versions also says `No conflicts.`
 
 ## Manual MQTT testing
 
