@@ -804,6 +804,10 @@ t_parse_connect_too_many_user_properties(_) ->
         {_Packet, <<>>, _},
         emqx_frame:parse(make_v5_connect_frame(user_properties(2)), PState)
     ),
+    ?assertMatch(
+        [_Packet, _Options],
+        emqx_frame:parse_complete(make_v5_connect_frame(user_properties(2)), PState)
+    ),
     ?ASSERT_FRAME_THROW(
         #{cause := too_many_user_properties, limit := 2},
         emqx_frame:parse(make_v5_connect_frame(user_properties(3)), PState)
@@ -860,7 +864,16 @@ t_parse_connect_user_properties_unlimited_by_default(_) ->
     ?assertMatch(
         {_Packet, <<>>, _},
         emqx_frame:parse(make_v5_connect_frame(user_properties(1000)))
-    ).
+    ),
+    Infinity = emqx_frame:initial_parse_state(#{max_connect_user_properties => infinity}),
+    ?assertMatch(
+        {_Packet, <<>>, _},
+        emqx_frame:parse(make_v5_connect_frame(user_properties(20)), Infinity)
+    ),
+    LargeConnect = make_large_v5_connect_frame(40_000),
+    ?assert(byte_size(LargeConnect) > 65_536),
+    LimitedProps = emqx_frame:initial_parse_state(#{max_connect_user_properties => 2}),
+    ?assertMatch({_Packet, <<>>, _}, emqx_frame:parse(LargeConnect, LimitedProps)).
 
 %% N user-property pairs as the parser returns them.
 user_property_pairs(N) ->
@@ -887,6 +900,19 @@ user_properties(N) ->
         end
      || I <- lists:seq(1, N)
     ]).
+
+make_large_v5_connect_frame(CredentialSize) ->
+    Credential = binary:copy(<<"x">>, CredentialSize),
+    VarHeader = <<4:16, "MQTT", ?MQTT_PROTO_V5:8, 2#11000010:8, 60:16, 0>>,
+    Body = <<
+        VarHeader/binary,
+        0:16,
+        CredentialSize:16,
+        Credential/binary,
+        CredentialSize:16,
+        Credential/binary
+    >>,
+    <<16#10, (encode_vbi(byte_size(Body)))/binary, Body/binary>>.
 
 %% Build a raw MQTT v5 CONNECT frame with the will flag set, carrying the given
 %% raw CONNECT properties and will properties.
