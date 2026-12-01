@@ -38,7 +38,7 @@ end_per_testcase(_Case, _Config) ->
 
 %% Check that route-control messages are consumed without subscriber delivery.
 t_route_control(_Config) ->
-    Payload = term_to_binary(#{'$op' => <<"heartbeat">>, 10 => test_actor, 11 => 1}),
+    Payload = term_to_binary(#{'$op' => <<"heartbeat">>, 10 => <<"test_actor">>, 11 => 1}),
     Msg = emqx_message:make(<<"remote">>, 1, ?ROUTE_TOPIC(<<"remote">>), Payload),
     assert_consumed(Msg).
 
