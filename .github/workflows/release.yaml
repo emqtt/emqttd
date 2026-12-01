@@ -129,7 +129,7 @@ jobs:
         id: app-token
         if: steps.manifest_gate.outputs.publish == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AUTH_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUTH_APP_PRIVATE_KEY }}
@@ -204,16 +204,6 @@ jobs:
           push "amazon/2" "packages/$PROFILE-$VERSION-amzn2-arm64.rpm"
           push "amazon/2023" "packages/$PROFILE-$VERSION-amzn2023-amd64.rpm"
           push "amazon/2023" "packages/$PROFILE-$VERSION-amzn2023-arm64.rpm"
-
-      - name: Upload to snap store
-        env:
-          PROFILE: ${{ steps.profile.outputs.profile }}
-          VERSION: ${{ steps.profile.outputs.version }}
-          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-        run: |
-          sudo snap install snapcraft --classic
-          snapcraft upload --release=stable "packages/${PROFILE}_${VERSION}_amd64.snap"
-          snapcraft upload --release=stable "packages/${PROFILE}_${VERSION}_arm64.snap"
 
       - name: Fail the job when package manifests were not recorded
         if: ${{ !cancelled() && steps.manifests.outcome == 'failure' }}
