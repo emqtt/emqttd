@@ -111,6 +111,7 @@ start_sys_apps(DataDir) ->
         #{prio => 0, timeout => infinity}
     ),
     %%   Fallback, allows to connect to legacy nodes:
+    _ = classy:fallback_get_site(fun emqx_dsch_migrate:fallback_get_site/1),
     _ = classy:fallback_get_cluster(fun mria_classy_migration:fallback_get_cluster/1),
     _ = classy:fallback_get_meta(fun mria_classy_migration:fallback_get_meta/2, 0),
     _ = classy:fallback_get_peer_nodes(fun mria_classy_migration:fallback_get_peer_nodes/1),

@@ -10,7 +10,7 @@ Kept only for the upgrade path: this is frozen code that mirrors the old
 """.
 
 %% API:
--export([read_old/0]).
+-export([read_old/0, fallback_get_site/1]).
 
 %% behavior callbacks:
 -export([]).
@@ -118,6 +118,18 @@ read_old() ->
             end;
         false ->
             {ok, ?empty_schema}
+    end.
+
+-doc """
+Get DS site ID of a remote node
+""".
+-spec fallback_get_site(node()) -> {ok, emqx_ds:site()} | undefined.
+fallback_get_site(Node) ->
+    case emqx_dsch:get_site_schema(Node) of
+        {ok, #{site := Site}} ->
+            {ok, Site};
+        _ ->
+            undefined
     end.
 
 %%================================================================================
