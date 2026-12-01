@@ -561,6 +561,9 @@ with_udp_proxy_decision(Decision, {ok, Replies, Channel}) when is_list(Replies) 
 with_udp_proxy_decision(_Decision, Shutdown) ->
     Shutdown.
 
+%% The channel that resumes a session does not log in again. It keeps what the
+%% login of the client returned, and takes the fields of the transport, such
+%% as the peer address, from its own connection.
 merge_takeover_clientinfo(ReqClientId, ClientInfo0, ResumeClientInfo) ->
     BaseClientInfo = ClientInfo0#{clientid => ReqClientId},
     lists:foldl(
@@ -573,7 +576,15 @@ merge_takeover_clientinfo(ReqClientId, ClientInfo0, ResumeClientInfo) ->
             end
         end,
         BaseClientInfo,
-        [username, is_superuser, auth_expire_at, mountpoint, enable_authn]
+        [
+            username,
+            is_superuser,
+            auth_expire_at,
+            mountpoint,
+            enable_authn,
+            acl,
+            client_attrs
+        ]
     ).
 
 invalid_token_reply(Msg, Channel) ->
