@@ -564,6 +564,21 @@ update(Type, Name, Config, TCConfig, Opts) ->
         })
     end).
 
+probe(Type, Name, Config, TCConfig) ->
+    Node = emqx_bridge_v2_testlib:get_value(node, TCConfig),
+    ?ON(Node, begin
+        AuthHeader = auth_header(TCConfig),
+        emqx_bridge_v2_testlib:simple_request(#{
+            method => post,
+            url => emqx_mgmt_api_test_util:api_path(["connectors_probe"]),
+            body => Config#{
+                <<"type">> => Type,
+                <<"name">> => Name
+            },
+            auth_header => AuthHeader
+        })
+    end).
+
 delete(Type, Name, TCConfig) ->
     delete(Type, Name, TCConfig, _Opts = #{}).
 
@@ -1934,6 +1949,63 @@ audit_entries_since(OperationId, StartAt) ->
     Data.
 
 namespace_of(#{<<"http_request">> := #{<<"namespace">> := Ns}}) -> Ns.
+
+-doc """
+A namespaced user cannot set a secret field to a `file://` path: in a create, an update or a
+probe. The request fails before the file is read. A namespaced config update that does not come
+through the API, for example from a data import, is rejected too. A global user can still use a
+`file://` secret, and a namespaced user can use `file://` text in a field that is not a secret.
+""".
+t_namespaced_file_secret(TCConfig) ->
+    clear_mocks(TCConfig),
+    Node = emqx_bridge_v2_testlib:get_value(node, TCConfig),
+    NS1 = <<"ns1">>,
+    AuthHeaderNS1 = ensure_namespaced_api_key(NS1, TCConfig),
+    TCConfigNS1 = [{auth_header, AuthHeaderNS1} | TCConfig],
+    Type = <<"http">>,
+    Name = <<"conn1">>,
+    FileSecret = <<"file:///etc/hostname">>,
+    WithFileSecret = http_connector_config(#{
+        <<"ssl">> => #{<<"enable">> => false, <<"password">> => FileSecret}
+    }),
+    ok = ?ON(Node, meck:new(emqx_secret_loader, [passthrough, no_link])),
+    on_exit(fun() -> ?ON(Node, catch meck:unload(emqx_secret_loader)) end),
+    IsDenied = fun
+        ({400, #{<<"message">> := #{<<"path">> := <<"root.ssl.password">>, <<"reason">> := R}}}) ->
+            nomatch =/= binary:match(R, <<"'file://' secret is not allowed in a namespace">>);
+        (Other) ->
+            ct:pal("unexpected response: ~p", [Other]),
+            false
+    end,
+
+    ?assert(IsDenied(create(Type, Name, WithFileSecret, TCConfigNS1))),
+    ?assertMatch({200, []}, list(TCConfigNS1)),
+    ?assert(IsDenied(probe(Type, Name, WithFileSecret, TCConfigNS1))),
+
+    %% `file://' text in a field that is not a secret is accepted.
+    Plain = http_connector_config(#{<<"description">> => FileSecret}),
+    ?assertMatch({201, #{<<"description">> := FileSecret}}, create(Type, Name, Plain, TCConfigNS1)),
+    ?assert(IsDenied(update(Type, Name, WithFileSecret, TCConfigNS1))),
+    {200, #{<<"ssl">> := SSL}} = get(Type, Name, TCConfigNS1),
+    ?assertNotEqual(FileSecret, maps:get(<<"password">>, SSL, undefined)),
+    ?assertEqual(0, ?ON(Node, meck:num_calls(emqx_secret_loader, load, '_'))),
+
+    %% A namespaced update that does not come through the API.
+    ?assertMatch(
+        {error, _},
+        ?ON(
+            Node,
+            emqx_conf:update([connectors, Type, Name], WithFileSecret, #{
+                namespace => NS1, override_to => cluster
+            })
+        )
+    ),
+    ?assertEqual(0, ?ON(Node, meck:num_calls(emqx_secret_loader, load, '_'))),
+    ?assertMatch({200, #{<<"description">> := FileSecret}}, get(Type, Name, TCConfigNS1)),
+
+    %% A global user can still use a `file://' secret.
+    ?assertMatch({201, _}, create(Type, Name, WithFileSecret, TCConfig)),
+    ok.
 
 -doc """
 Checks that we correctly load and unload connectors already in the config when a node
