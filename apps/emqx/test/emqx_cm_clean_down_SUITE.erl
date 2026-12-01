@@ -16,8 +16,6 @@
 
 -define(N_CLIENTS, 100).
 -define(CORE_RPC, {mria_lib, rpc_call_nothrow, 4}).
-%% The same value as in emqx_cm.
--define(MAX_BATCH_SIZE, 1000).
 
 suite() -> [{timetrap, {minutes, 3}}].
 
@@ -33,6 +31,10 @@ init_per_suite(Config) ->
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
     [Core, Repl] = emqx_cth_cluster:start(Specs),
+    %% `emqx_cth_cluster` starts a node with one scheduler, so the replicant has
+    %% one `emqx_cm_pool` worker. The cases rely on it: they know how many `DOWN`
+    %% messages that worker has queued.
+    ?assertEqual(1, erpc:call(Repl, emqx_cm_worker, pool_size, [])),
     [{core, Core}, {repl, Repl}, {specs, Specs} | Config].
 
 end_per_suite(Config) ->
@@ -48,7 +50,6 @@ end_per_testcase(_TestCase, Config) ->
     _ = erpc:call(Repl, erlang, trace_pattern, [?CORE_RPC, false, [call_count]]),
     _ = erpc:call(Repl, meck, unload, []),
     ok = resume_pool(Repl),
-    ok = set_batch_size(Repl, ?MAX_BATCH_SIZE),
     ok = set_history_retain(Config, 0),
     %% A failed case can leave channels on the replicant.
     ok = erpc:call(Repl, ?MODULE, kill_all_channels, []),
@@ -60,25 +61,23 @@ end_per_testcase(_TestCase, Config) ->
 %%--------------------------------------------------------------------
 
 -doc """
-The clean-down tasks that are queued in an `emqx_cm_pool` worker on a replicant
-remove their channels from the global registry in one batch, not one call to a
-core node for each channel.
+An `emqx_cm_pool` worker on a replicant removes the down channels that are queued
+in its mailbox from the global registry in one batch, not with one call to a core
+node for each channel.
 """.
 t_batch_unregister(Config) ->
     Core = ?config(core, Config),
     Repl = ?config(repl, Config),
     ClientIds = client_ids(<<"batch">>),
-    Workers = disconnect_with_pool_suspended(Repl, ClientIds),
+    ok = disconnect_with_pool_suspended(Repl, ClientIds),
     %% Count the calls from the replicant to a core node during the clean-down.
     _ = erpc:call(Repl, erlang, trace_pattern, [?CORE_RPC, true, [call_count]]),
     ok = wait_clean_down(Repl, Core),
     {call_count, Rpcs} = erpc:call(Repl, erlang, trace_info, [?CORE_RPC, call_count]),
     _ = erpc:call(Repl, erlang, trace_pattern, [?CORE_RPC, false, [call_count]]),
-    Batches = ?of_kind(emqx_cm_registry_unregister_channels, snabbkaffe:collect_trace()),
-    ct:pal("core RPCs: ~p, batches: ~p, pool workers: ~p", [Rpcs, length(Batches), Workers]),
+    ct:pal("core RPCs: ~p", [Rpcs]),
     ?assert(Rpcs < ?N_CLIENTS div 2, #{rpcs => Rpcs, clients => ?N_CLIENTS}),
-    ?assertEqual(?N_CLIENTS, lists:sum([C || #{count := C} <- Batches])),
-    ?assert(length(Batches) =< Workers, #{batches => length(Batches), workers => Workers}).
+    ?assertEqual([?N_CLIENTS], batch_counts()).
 
 -doc """
 A client that reconnects to another node while its old channel on the
@@ -125,36 +124,17 @@ t_batch_unregister_history(Config) ->
     ).
 
 -doc """
-`node.channel_cleanup_batch_size` limits the channels of one registry call:
-a clean-down task stops taking queued tasks at this number.
+One registry call removes at most the batch size of channels. The replicant has
+the default batch size.
 """.
-t_batch_size_config(Config) ->
+t_batch_size(Config) ->
     Core = ?config(core, Config),
     Repl = ?config(repl, Config),
-    BatchSize = 10,
-    ok = set_batch_size(Repl, BatchSize),
-    ok = fake_channels_down_with_pool_suspended(Repl, <<"small">>, ?N_CLIENTS),
+    BatchSize = erpc:call(Repl, emqx_cm_worker, batch_size, []),
+    Rest = BatchSize div 2,
+    ok = fake_channels_down_with_pool_suspended(Repl, <<"size">>, 2 * BatchSize + Rest),
     ok = wait_clean_down(Repl, Core),
-    Counts = batch_counts(),
-    ct:pal("batches: ~w", [Counts]),
-    ?assertEqual(?N_CLIENTS, lists:sum(Counts)),
-    ?assert(lists:max(Counts) =< 2 * BatchSize, #{counts => Counts}).
-
--doc """
-A configured batch size above the maximum, such as the default of an older
-release, is capped. One registry call holds at most two times the maximum.
-""".
-t_batch_size_cap(Config) ->
-    Core = ?config(core, Config),
-    Repl = ?config(repl, Config),
-    N = 2 * ?MAX_BATCH_SIZE + 500,
-    ok = set_batch_size(Repl, 100_000),
-    ok = fake_channels_down_with_pool_suspended(Repl, <<"cap">>, N),
-    ok = wait_clean_down(Repl, Core),
-    Counts = batch_counts(),
-    ct:pal("batches: ~w", [Counts]),
-    ?assertEqual(N, lists:sum(Counts)),
-    ?assert(lists:max(Counts) =< 2 * ?MAX_BATCH_SIZE, #{counts => Counts}).
+    ?assertEqual([BatchSize, BatchSize, Rest], batch_counts()).
 
 -doc """
 When the registry call fails, the clean-down still removes the local rows of
@@ -166,7 +146,7 @@ t_unregister_failure(Config) ->
     Repl = ?config(repl, Config),
     ok = erpc:call(Repl, meck, new, [emqx_cm_registry, [passthrough, no_link, no_history]]),
     ok = erpc:call(Repl, meck, expect, [
-        emqx_cm_registry, unregister_channels, 1, {error, simulated}
+        emqx_cm_registry, unregister_channels, 1, meck:raise(error, simulated)
     ]),
     ok = fake_channels_down_with_pool_suspended(Repl, <<"fail">>, ?N_CLIENTS),
     ok = resume_pool(Repl),
@@ -191,6 +171,41 @@ t_subscriber_clean_down_failure(Config) ->
     ok = wait_clean_down(Repl, Core),
     ?assertEqual(0, erpc:call(Repl, ets, info, [?CHAN_CONN_TAB, size])).
 
+-doc """
+A worker that starts again monitors its channels again. It cleans up after the
+channels whose `DOWN` messages were lost with the old process, and after the
+channels that exit later.
+""".
+t_worker_restart(Config) ->
+    Core = ?config(core, Config),
+    Repl = ?config(repl, Config),
+    Pids = erpc:call(Repl, ?MODULE, start_fake_channels, [<<"restart">>, ?N_CLIENTS]),
+    ok = erpc:call(Repl, emqx_cm_worker, sync, []),
+    [Worker] = pool_workers(Repl),
+    {Lost, _} = lists:split(?N_CLIENTS div 2, Pids),
+    %% The worker exits with the `DOWN` messages of some of its channels queued.
+    ok = erpc:call(Repl, sys, suspend, [Worker]),
+    ok = erpc:call(Repl, ?MODULE, kill_all, [Lost]),
+    ok = erpc:call(Repl, ?MODULE, wait_down, [Lost]),
+    ?retry(100, 50, ?assert(length(Lost) =< queue_len(Repl, Worker))),
+    true = erpc:call(Repl, erlang, exit, [Worker, kill]),
+    ?retry(100, 50, ?assertMatch([NewWorker] when NewWorker =/= Worker, pool_workers(Repl))),
+    %% The new process cleans up after them.
+    ?retry(
+        100,
+        50,
+        ?assertEqual(
+            ?N_CLIENTS - length(Lost), erpc:call(Repl, ets, info, [?CHAN_CONN_TAB, size])
+        )
+    ),
+    ?assertEqual(
+        [], [P || P <- Lost, erpc:call(Repl, ets, member, [?CHAN_CONN_TAB, P])]
+    ),
+    %% It also monitors the channels that are still alive.
+    ok = erpc:call(Repl, ?MODULE, kill_all, [Pids -- Lost]),
+    ok = wait_clean_down(Repl, Core),
+    ?assertEqual(0, erpc:call(Repl, ets, info, [?CHAN_CONN_TAB, size])).
+
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
@@ -198,38 +213,48 @@ t_subscriber_clean_down_failure(Config) ->
 client_ids(Prefix) ->
     [<<Prefix/binary, "-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, ?N_CLIENTS)].
 
-%% Connect the clients to the replicant, suspend the clean-down workers, and
-%% disconnect the clients. Return when every clean-down task is queued.
+%% Connect the clients to the replicant, suspend the workers, and disconnect
+%% the clients. Return when the workers have the `DOWN` message of every channel.
 disconnect_with_pool_suspended(Repl, ClientIds) ->
     Port = emqx_cth_cluster:get_tcp_mqtt_port(Repl),
     Clients = [connect(Id, Port) || Id <- ClientIds],
     N = length(ClientIds),
     ?retry(100, 50, ?assertEqual(N, erpc:call(Repl, ets, info, [?CHAN_LIVE_TAB, size]))),
     ChanPids = [Pid || {_, Pid} <- erpc:call(Repl, ets, tab2list, [?CHAN_TAB])],
-    Workers = pool_workers(Repl),
-    ok = lists:foreach(fun(W) -> ok = erpc:call(Repl, sys, suspend, [W]) end, Workers),
+    ok = suspend_pool(Repl),
     lists:foreach(fun emqtt:stop/1, Clients),
-    ok = wait_clean_down_queued(Repl, ChanPids),
-    length(Workers).
+    ok = wait_clean_down_queued(Repl, ChanPids).
 
-%% Return when emqx_cm has queued the clean-down task of every pid. A channel
-%% process removes its own row from the live table before it exits, so that
-%% table does not tell when emqx_cm got the DOWN message. Wait for the processes
-%% to exit instead: their DOWN messages are then in the mailbox of emqx_cm, in
-%% front of the system message of sys:get_state/1.
+%% Return when the suspended workers have the `DOWN` message of every pid in
+%% their mailboxes. They have no other message: suspend_pool/1 lets them handle
+%% what was queued before.
 wait_clean_down_queued(Repl, Pids) ->
     ok = erpc:call(Repl, ?MODULE, wait_down, [Pids]),
-    _ = erpc:call(Repl, sys, get_state, [emqx_cm]),
-    ?assertEqual(0, erpc:call(Repl, ets, info, [?CHAN_LIVE_TAB, size])),
-    ?assertEqual(length(Pids), erpc:call(Repl, ets, info, [?CHAN_TAB, size])),
+    N = length(Pids),
+    ?retry(
+        100,
+        50,
+        ?assert(N =< lists:sum([queue_len(Repl, W) || W <- pool_workers(Repl)]))
+    ),
+    ?assertEqual(N, erpc:call(Repl, ets, info, [?CHAN_TAB, size])),
     ok.
 
-%% Register N processes as channels on the replicant, suspend the clean-down
-%% workers, and kill the processes. Return when every clean-down task is queued.
+%% Suspend the workers after they have set the monitors of the channels that
+%% are registered now.
+suspend_pool(Node) ->
+    ok = erpc:call(Node, emqx_cm_worker, sync, []),
+    lists:foreach(fun(W) -> ok = erpc:call(Node, sys, suspend, [W]) end, pool_workers(Node)).
+
+queue_len(Node, Pid) ->
+    {message_queue_len, Len} = erpc:call(Node, erlang, process_info, [Pid, message_queue_len]),
+    Len.
+
+%% Register N processes as channels on the replicant, suspend the workers, and
+%% kill the processes. Return when the workers have the `DOWN` message of every
+%% channel.
 fake_channels_down_with_pool_suspended(Repl, Prefix, N) ->
     Pids = erpc:call(Repl, ?MODULE, start_fake_channels, [Prefix, N]),
-    ?retry(100, 50, ?assertEqual(N, erpc:call(Repl, ets, info, [?CHAN_LIVE_TAB, size]))),
-    ok = lists:foreach(fun(W) -> ok = erpc:call(Repl, sys, suspend, [W]) end, pool_workers(Repl)),
+    ok = suspend_pool(Repl),
     ok = erpc:call(Repl, ?MODULE, kill_all, [Pids]),
     ok = wait_clean_down_queued(Repl, Pids).
 
@@ -286,9 +311,6 @@ batch_counts() ->
             emqx_cm_registry_unregister_channels, snabbkaffe:collect_trace()
         )
     ].
-
-set_batch_size(Node, Size) ->
-    ok = erpc:call(Node, emqx_config, put, [[node, channel_cleanup_batch_size], Size]).
 
 connect(ClientId, Port) ->
     {ok, C} = emqtt:start_link([{clientid, ClientId}, {port, Port}]),
