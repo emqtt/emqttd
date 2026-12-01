@@ -445,7 +445,7 @@ has_dot_segment(<<"/", Rest/binary>>, Dots) ->
     is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
 has_dot_segment(<<".", Rest/binary>>, Dots) when Dots >= 0 ->
     has_dot_segment(Rest, Dots + 1);
-has_dot_segment(<<"%2", E, Rest/binary>>, Dots) when Dots >= 0, (E =:= $e orelse E =:= $E) ->
+has_dot_segment(<<"%2", E, Rest/binary>>, Dots) when Dots >= 0 andalso (E =:= $e orelse E =:= $E) ->
     has_dot_segment(Rest, Dots + 1);
 has_dot_segment(<<_, Rest/binary>>, _Dots) ->
     has_dot_segment(Rest, -1).
