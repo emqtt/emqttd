@@ -298,8 +298,16 @@ delete_ca_cert(Namespace, BundleName, Fingerprint) ->
         Entries = public_key:pem_decode(Existing),
         Remaining = [E || E <- Entries, not is_cert_with_fingerprint(E, Fingerprint)],
         case length(Remaining) < length(Entries) of
-            true -> remove_ca_entry(Namespace, BundleName, Remaining);
-            false -> repair_ca_file(Namespace, BundleName, Existing)
+            true ->
+                remove_ca_entry(Namespace, BundleName, Remaining);
+            false ->
+                %% Not in the local file. The call can be a retry after a removal
+                %% that failed on other nodes, so the local file is sent to all
+                %% nodes first.
+                case sync_ca_file(Namespace, BundleName, Existing) of
+                    ok -> {error, cert_not_found};
+                    {error, _} = Error -> Error
+                end
         end
     end.
 
@@ -309,18 +317,10 @@ remove_ca_entry(Namespace, BundleName, Remaining) ->
         {ok, #{total => length([E || {'Certificate', _, _} = E <- Remaining])}}
     end.
 
-%% The certificate is not in the local file. The call can be a retry after a
-%% removal that failed on other nodes, so the local file is sent to all nodes
-%% before `cert_not_found' is returned.
-repair_ca_file(Namespace, BundleName, Existing) ->
-    case sync_ca_file(Namespace, BundleName, Existing) of
-        ok -> {error, cert_not_found};
-        {error, _} = Error -> Error
-    end.
-
 sync_ca_file(Namespace, BundleName, <<>>) ->
-    %% No `ca' file on this node. While a configuration refers to the bundle,
-    %% the file is not deleted on the other nodes.
+    %% No `ca' file on this node, so there is nothing to delete here. While a
+    %% configuration refers to the bundle, the other nodes keep their file,
+    %% and the caller answers `cert_not_found' instead of `referenced'.
     case find_references(Namespace, BundleName) of
         [] -> delete_managed_file(Namespace, BundleName, ?FILE_KIND_CA);
         [_ | _] -> ok
