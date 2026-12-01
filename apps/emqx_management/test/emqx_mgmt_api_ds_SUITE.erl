@@ -18,9 +18,12 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
+    %% The assertions below expect the `messages' DB to be replicated
+    %% across both sites of the two-node cluster; `durable_storage.n_sites'
+    %% defaults to 1, which keeps every shard on a single site.
     AppSpecs = [
         emqx_conf,
-        {emqx, "durable_sessions.enable = true"},
+        {emqx, "durable_sessions.enable = true\n durable_storage.n_sites = 2"},
         emqx_management
     ],
     DashboardSpecs = [
