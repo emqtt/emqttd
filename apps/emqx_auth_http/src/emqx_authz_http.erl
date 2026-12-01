@@ -157,8 +157,15 @@ handle_response(Response, State) ->
                 resource => maps:get(resource_id, State, undefined),
                 reason => Reason
             }),
-            emqx_authz_utils:backend_failure_result()
+            request_generation_failed_result(Reason)
     end.
+
+%% A dot segment in the request path denies the action. The configured
+%% `no_match` result does not apply.
+request_generation_failed_result({invalid_url_path, dot_segment}) ->
+    {matched, deny};
+request_generation_failed_result(_Reason) ->
+    emqx_authz_utils:backend_failure_result().
 
 format_for_api(#{<<"headers">> := Headers} = Source) ->
     NewHeaders =
