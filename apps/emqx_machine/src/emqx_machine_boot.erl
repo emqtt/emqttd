@@ -4,6 +4,7 @@
 -module(emqx_machine_boot).
 
 -include_lib("emqx/include/logger.hrl").
+-include_lib("emqx/include/emqx_machine_rl.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 -export([post_boot/0]).
@@ -81,6 +82,8 @@ stop_apps() ->
     ok = stop_listeners(),
     _ = emqx_alarm_handler:unload(),
     ok = emqx_conf_app:unset_config_loaded(),
+    %% Also covers a reboot at a constant run level, where the leave
+    %% action of the plugins level does not run:
     ok = emqx_plugins:ensure_stopped(),
     lists:foreach(fun stop_one_app/1, lists:reverse(sorted_reboot_apps())).
 
@@ -136,15 +139,18 @@ ensure_apps_started() ->
     %% so no client connects before plugin hooks are registered.
     ok = emqx_node_readiness:mark_not_ready(),
     lists:foreach(fun start_one_app/1, sorted_reboot_apps()),
-    %% Start plugin applications only after all EMQX applications are up,
-    %% so a plugin may depend on any of them.  Plugin apps are not part of
-    %% `sorted_reboot_apps/0'; `stop_apps/0' stops them explicitly via
-    %% `emqx_plugins:ensure_stopped/0'.
-    %% Note: this function is also the ekka cluster join/leave callback,
-    %% so plugins restart after a join as well (see `start_autocluster/0').
-    ok = emqx_plugins:ensure_started(),
-    ok = emqx_node_readiness:mark_ready(),
+    %% `emqx_machine:on_run_level/2' marks the node ready when the node
+    %% passes the accept-traffic level.  When the reboot happens without
+    %% a run level change, no hook fires, but `emqx_plugins_app' has
+    %% replayed the plugin start already:
+    ok = maybe_mark_ready(),
     ?tp(emqx_machine_boot_apps_started, #{}).
+
+maybe_mark_ready() ->
+    case classy:run_level() >= ?emqx_rl_accept_traffic of
+        true -> emqx_node_readiness:mark_ready();
+        false -> ok
+    end.
 
 start_one_app(App) ->
     ?SLOG(debug, #{msg => "starting_app", app => App}),

@@ -155,6 +155,10 @@ on_run_level(enter, ?emqx_rl_joinable) ->
 on_run_level(leave, ?emqx_rl_joinable) ->
     optvar:set(?ready_to_cluster, false),
     optvar:unset(?ready_to_cluster);
+on_run_level(enter, ?emqx_rl_accept_traffic) ->
+    ok = emqx_node_readiness:mark_ready();
+on_run_level(leave, ?emqx_rl_accept_traffic) ->
+    ok = emqx_node_readiness:mark_not_ready();
 on_run_level(_, _) ->
     ok.
 

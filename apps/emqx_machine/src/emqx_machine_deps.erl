@@ -26,7 +26,7 @@ Instructions:
 4. Build EMQX and run
 
    ```
-   emqx_machine_deps:generate("<path-to-repo>/emqx/apps/emqx_machine/include/emqx_machine_rl.hrl").
+   emqx_machine_deps:generate("<path-to-repo>/emqx/apps/emqx/include/emqx_machine_rl.hrl").
    ```
 
 """.
@@ -62,7 +62,9 @@ descr(emqx_rl_joinable) ->
 descr(emqx_rl_ready) ->
     "EMQX system is fully up";
 descr(emqx_rl_plugins_started) ->
-    "Plugins are started".
+    "Plugins are started";
+descr(emqx_rl_accept_traffic) ->
+    "The node is ready to accept client traffic".
 
 -doc """
 List of vertices.
@@ -76,7 +78,8 @@ vertices() ->
         emqx_rl_cluster_rpc,
         emqx_rl_joinable,
         emqx_rl_ready,
-        emqx_rl_plugins_started
+        emqx_rl_plugins_started,
+        emqx_rl_accept_traffic
     ].
 
 -doc """
@@ -115,7 +118,9 @@ edges() ->
         {emqx_rl_boot, emqx_rl_cluster_rpc, []},
         {emqx_rl_boot, emqx_rl_ready, []},
         {emqx_rl_boot, emqx_rl_joinable, []},
-        {emqx_rl_boot, emqx_rl_plugins_started, []}
+        {emqx_rl_boot, emqx_rl_plugins_started, []},
+        {emqx_rl_plugins_started, emqx_rl_accept_traffic, []},
+        {emqx_rl_cluster_rpc, emqx_rl_accept_traffic, []}
     ].
 
 -doc """
