@@ -40,7 +40,6 @@
 %% Type declarations
 %%------------------------------------------------------------------------------
 
--include_lib("kernel/include/file.hrl").
 -include("emqx_managed_certs.hrl").
 -include("emqx_config.hrl").
 
@@ -446,7 +445,8 @@ write_files_staged(Dir, Namespace, BundleName, Files) ->
                     Acc;
                 false ->
                     Tmp = tmp_filename(Path),
-                    Acc#{Kind => {Path, Tmp, write_tmp_file(Path, Tmp, Contents)}}
+                    %% `sync': the content is on disk before the rename makes it visible.
+                    Acc#{Kind => {Path, Tmp, file:write_file(Tmp, Contents, [sync])}}
             end
         end,
         #{},
@@ -466,35 +466,6 @@ has_contents(Path, Contents) when is_binary(Contents) ->
     file:read_file(Path) =:= {ok, Contents};
 has_contents(_Path, _Contents) ->
     false.
-
-%% The temporary file is made owner-only before any content is written to it.
-%% Before the rename, it gets the mode of the file that it replaces. A new file
-%% gets the mode that the process umask gives, as with `file:write_file/2'.
-write_tmp_file(Path, Tmp, Contents) ->
-    maybe
-        {ok, Fd} ?= file:open(Tmp, [write, exclusive, raw, binary]),
-        Written =
-            try
-                maybe
-                    {ok, #file_info{mode = NewFileMode}} ?= file:read_file_info(Tmp),
-                    ok ?= file:change_mode(Tmp, 8#600),
-                    ok ?= file:write(Fd, Contents),
-                    %% The content must be on disk before the rename makes it visible.
-                    ok ?= file:sync(Fd),
-                    {ok, NewFileMode}
-                end
-            after
-                file:close(Fd)
-            end,
-        {ok, DefaultMode} ?= Written,
-        file:change_mode(Tmp, target_mode(Path, DefaultMode))
-    end.
-
-target_mode(Path, DefaultMode) ->
-    case file:read_file_info(Path) of
-        {ok, #file_info{mode = Mode}} -> Mode band 8#7777;
-        {error, _} -> DefaultMode band 8#7777
-    end.
 
 rename_staged([], Errors) when map_size(Errors) =:= 0 ->
     ok;
