@@ -59,90 +59,107 @@ or a private `eredis_cluster` pool with one connection per master.
 -define(SCRIPT_KEY(Name), {?MODULE, script, Name}).
 %% Seconds before a cluster node pool reconnects.
 -define(RECONNECT_INTERVAL, 2).
-%% Number of slabs of a namespace. Changing it moves topics to other slabs.
+%% Number of slabs of a namespace in Redis Cluster. Changing it moves topics to other slabs.
 -define(CLUSTER_SLABS, 64).
 %% Entries that one age cutoff call reads at most.
 -define(AGE_SCAN_LIMIT, 1000).
 
-%% Creates the topic when missing and appends the messages at consecutive offsets.
+%% Creates the topic when missing and appends the messages with consecutive offsets.
+%% Returns the topic ID and the offset of the first message.
 %% KEYS: meta, log. ARGV: topic, new topic ID, message count, then 8 fields per message.
 -define(APPEND,
     ~"""
-local id_field, next_field = 'id:' .. ARGV[1], 'next:' .. ARGV[1]
-local id = redis.call('HGET', KEYS[1], id_field)
+local meta_key, log_key = KEYS[1], KEYS[2]
+local topic, new_id, count = ARGV[1], ARGV[2], tonumber(ARGV[3])
+local id_field, next_field = 'id:' .. topic, 'next:' .. topic
+local id = redis.call('HGET', meta_key, id_field)
 if not id then
-  id = ARGV[2]
-  redis.call('HSET', KEYS[1], id_field, id, next_field, 1)
+  id = new_id
+  redis.call('HSET', meta_key, id_field, id, next_field, 1)
 end
-local n = tonumber(ARGV[3])
-local first = redis.call('HINCRBY', KEYS[1], next_field, n) - n
-for i = 0, n - 1 do
-  local b = 4 + i * 8
-  redis.call('XADD', KEYS[2], string.format('%d-0', first + i),
-    'mid', ARGV[b], 'snd', ARGV[b + 1], 'qos', ARGV[b + 2], 'ret', ARGV[b + 3],
-    'pay', ARGV[b + 4], 'prp', ARGV[b + 5], 'pub', ARGV[b + 6], 'exp', ARGV[b + 7])
+-- Reserve the offsets, then add one entry per message with the entry ID <offset>-0.
+local first = redis.call('HINCRBY', meta_key, next_field, count) - count
+for i = 0, count - 1 do
+  local f = 4 + i * 8
+  redis.call('XADD', log_key, string.format('%d-0', first + i),
+    'mid', ARGV[f], 'snd', ARGV[f + 1], 'qos', ARGV[f + 2], 'ret', ARGV[f + 3],
+    'pay', ARGV[f + 4], 'prp', ARGV[f + 5], 'pub', ARGV[f + 6], 'exp', ARGV[f + 7])
 end
 return {id, first}
 """
 ).
 
-%% Creates the topic when missing, then the subscription when missing, and stores its options.
+%% Creates the topic and the subscription when missing, and stores the subscription options.
+%% Returns the topic ID, the subscription ID and the acknowledged offset.
 %% KEYS: meta, subs, opts, acks, and the client hash outside Redis Cluster.
 %% ARGV: topic, new topic ID, client ID, new subscription ID, start, options.
 -define(SUBSCRIBE,
     ~"""
-local id_field, next_field = 'id:' .. ARGV[1], 'next:' .. ARGV[1]
-local id = redis.call('HGET', KEYS[1], id_field)
+local meta_key, subs_key = KEYS[1], KEYS[2]
+local opts_key, acks_key, client_key = KEYS[3], KEYS[4], KEYS[5]
+local topic, new_id, client_id = ARGV[1], ARGV[2], ARGV[3]
+local new_sub, start, options = ARGV[4], ARGV[5], ARGV[6]
+local id_field, next_field = 'id:' .. topic, 'next:' .. topic
+local id = redis.call('HGET', meta_key, id_field)
 if not id then
-  id = ARGV[2]
-  redis.call('HSET', KEYS[1], id_field, id, next_field, 1)
+  id = new_id
+  redis.call('HSET', meta_key, id_field, id, next_field, 1)
 end
-local sub = redis.call('HGET', KEYS[2], ARGV[3])
-local cursor
+-- An existing subscription keeps its progress. A new one starts before the first message,
+-- or with 'latest' after the last stored one.
+local sub = redis.call('HGET', subs_key, client_id)
+local acked
 if sub then
-  cursor = redis.call('ZSCORE', KEYS[4], sub)
+  acked = redis.call('ZSCORE', acks_key, sub)
 else
-  sub = ARGV[4]
-  cursor = 0
-  if ARGV[5] == 'latest' then
-    cursor = redis.call('HGET', KEYS[1], next_field) - 1
+  sub = new_sub
+  acked = 0
+  if start == 'latest' then
+    acked = redis.call('HGET', meta_key, next_field) - 1
   end
-  redis.call('HSET', KEYS[2], ARGV[3], sub)
-  redis.call('ZADD', KEYS[4], cursor, sub)
+  redis.call('HSET', subs_key, client_id, sub)
+  redis.call('ZADD', acks_key, acked, sub)
 end
-redis.call('HSET', KEYS[3], ARGV[3], ARGV[6])
-if KEYS[5] then
-  redis.call('HSET', KEYS[5], ARGV[1], ARGV[6])
+redis.call('HSET', opts_key, client_id, options)
+if client_key then
+  redis.call('HSET', client_key, topic, options)
 end
-return {id, sub, cursor}
+return {id, sub, acked}
 """
 ).
 
+%% Returns the topic ID, the subscription ID and the acknowledged offset, or false when the
+%% topic or the subscription does not exist.
 %% KEYS: meta, subs, acks. ARGV: topic, client ID.
 -define(SUBSCRIPTION_CURSOR,
     ~"""
-local id = redis.call('HGET', KEYS[1], 'id:' .. ARGV[1])
-local sub = redis.call('HGET', KEYS[2], ARGV[2])
+local meta_key, subs_key, acks_key = KEYS[1], KEYS[2], KEYS[3]
+local topic, client_id = ARGV[1], ARGV[2]
+local id = redis.call('HGET', meta_key, 'id:' .. topic)
+local sub = redis.call('HGET', subs_key, client_id)
 if not id or not sub then
   return false
 end
-return {id, sub, redis.call('ZSCORE', KEYS[3], sub)}
+return {id, sub, redis.call('ZSCORE', acks_key, sub)}
 """
 ).
 
+%% Deletes the subscription of a client. Returns 1 when it existed, 0 otherwise.
 %% KEYS: subs, opts, acks, and the client hash outside Redis Cluster. ARGV: client ID, topic.
 -define(UNSUBSCRIBE,
     ~"""
-if KEYS[4] then
-  redis.call('HDEL', KEYS[4], ARGV[2])
+local subs_key, opts_key, acks_key, client_key = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local client_id, topic = ARGV[1], ARGV[2]
+if client_key then
+  redis.call('HDEL', client_key, topic)
 end
-local sub = redis.call('HGET', KEYS[1], ARGV[1])
+local sub = redis.call('HGET', subs_key, client_id)
 if not sub then
   return 0
 end
-redis.call('HDEL', KEYS[1], ARGV[1])
-redis.call('HDEL', KEYS[2], ARGV[1])
-redis.call('ZREM', KEYS[3], sub)
+redis.call('HDEL', subs_key, client_id)
+redis.call('HDEL', opts_key, client_id)
+redis.call('ZREM', acks_key, sub)
 return 1
 """
 ).
@@ -151,11 +168,15 @@ return 1
 %% KEYS: meta, log. ARGV: topic, topic ID, cursor, count.
 -define(PAGE,
     ~"""
-local meta = redis.call('HMGET', KEYS[1], 'id:' .. ARGV[1], 'next:' .. ARGV[1])
-if meta[1] ~= ARGV[2] then
+local meta_key, log_key = KEYS[1], KEYS[2]
+local topic, id, cursor, count = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
+local current = redis.call('HMGET', meta_key, 'id:' .. topic, 'next:' .. topic)
+-- Another ID means that the topic was deleted, and possibly created again.
+if current[1] ~= id then
   return {}
 end
-return {meta[2] - 1, redis.call('XRANGE', KEYS[2], '(' .. ARGV[3] .. '-0', '+', 'COUNT', ARGV[4])}
+-- The tip is the last assigned offset. '(' starts after the cursor.
+return {current[2] - 1, redis.call('XRANGE', log_key, '(' .. cursor .. '-0', '+', 'COUNT', count)}
 """
 ).
 
@@ -164,28 +185,36 @@ return {meta[2] - 1, redis.call('XRANGE', KEYS[2], '(' .. ARGV[3] .. '-0', '+', 
 %% KEYS: log. ARGV: oldest published_at, scan limit.
 -define(AGE_CUTOFF,
     ~"""
-local rows = redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', ARGV[2])
-for _, row in ipairs(rows) do
-  if tonumber(row[2][14]) >= tonumber(ARGV[1]) then
-    return {1, row[1]}
+local log_key = KEYS[1]
+local oldest, limit = tonumber(ARGV[1]), ARGV[2]
+local entries = redis.call('XRANGE', log_key, '-', '+', 'COUNT', limit)
+for _, entry in ipairs(entries) do
+  local id, fields = entry[1], entry[2]
+  -- fields[14] is the value of 'pub', the publication time.
+  if tonumber(fields[14]) >= oldest then
+    return {1, id}
   end
 end
-if #rows == 0 then
+if #entries == 0 then
   return {0, false}
 end
-return {0, rows[#rows][1]}
+return {0, entries[#entries][1]}
 """
 ).
 
 %% Deletes the keys and the slab fields of a topic without messages and subscriptions.
+%% Returns 1 when the topic was deleted, 0 when it is still used.
 %% KEYS: meta, log, subs, opts, acks. ARGV: topic.
 -define(DROP_TOPIC,
     ~"""
-if redis.call('HLEN', KEYS[3]) > 0 or redis.call('XLEN', KEYS[2]) > 0 then
+local meta_key, log_key = KEYS[1], KEYS[2]
+local subs_key, opts_key, acks_key = KEYS[3], KEYS[4], KEYS[5]
+local topic = ARGV[1]
+if redis.call('HLEN', subs_key) > 0 or redis.call('XLEN', log_key) > 0 then
   return 0
 end
-redis.call('DEL', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
-redis.call('HDEL', KEYS[1], 'id:' .. ARGV[1], 'next:' .. ARGV[1])
+redis.call('DEL', log_key, subs_key, opts_key, acks_key)
+redis.call('HDEL', meta_key, 'id:' .. topic, 'next:' .. topic)
 return 1
 """
 ).
