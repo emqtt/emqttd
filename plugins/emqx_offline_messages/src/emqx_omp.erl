@@ -42,7 +42,6 @@ PostgreSQL, MySQL and Redis share the delivery runtime.
 
 -export_type([backend_id/0, config/0, update/0]).
 
--define(BACKENDS, [postgresql, mysql, redis]).
 -define(METRICS, [
     write_failed, rejected, skipped, live_delivered, live_buffered, live_dropped, pages_read
 ]).
@@ -175,8 +174,7 @@ config(BackendId) ->
 -doc "Return the backend configurations from one consistent snapshot.".
 -spec configs() -> [emqx_omp_backend:config()].
 configs() ->
-    Configs = configs_map(),
-    [Config || Id <- ?BACKENDS, #{Id := Config} <- [Configs]].
+    maps:values(configs_map()).
 
 -doc "Find the backend that owns an exact topic.".
 -spec find(emqx_types:topic()) -> emqx_omp_backend:config() | undefined.
