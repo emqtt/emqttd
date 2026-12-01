@@ -98,7 +98,9 @@ Subscription behavior changes for MySQL-managed topics:
 
 - An acknowledgement advances the progress of one subscriber. It does not delete the message for others.
 - Authorization denies exact-topic subscriptions to managed topics with QoS other than 1, and
-  subscriptions from durable sessions or with client IDs longer than 2048 bytes.
+  subscriptions with client IDs longer than 2048 bytes.
+- With a durable session, a message counts as acknowledged when it is sent to the client (see
+  POSTGRESQL.md).
 - Exact-topic subscriptions receive messages at QoS 1.
 - Wildcard filters that overlap managed topics are accepted at any QoS. They are stored and
   restored on connect, and they receive live messages only. Stored messages are not replayed to them.

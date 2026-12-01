@@ -33,7 +33,6 @@ PostgreSQL, MySQL and Redis share the delivery runtime.
     on_publish/1,
     on_publish_ack/4,
     on_connected/2,
-    on_session/2,
     on_authorize/4,
     on_info/3,
     on_subscribed/3,
@@ -270,14 +269,8 @@ on_publish_ack(_PacketId, #message{headers = #{omp_publish_failed := true}}, _Pu
 on_publish_ack(_PacketId, _Msg, _PubRes, RC) ->
     {ok, RC}.
 
--doc "Remember the session implementation for the authorization and connect hooks.".
--spec on_session(emqx_types:clientinfo(), #{impl := module(), _ => _}) -> ok.
-on_session(_ClientInfo, #{impl := Impl}) ->
-    put(omp_session_impl, Impl),
-    ok.
-
 -doc """
-Restore stored subscriptions for MQTT clients with in-memory sessions.
+Restore stored subscriptions for MQTT clients.
 A wildcard filter over the topics of both backends is stored in both and restored once.
 """.
 -spec on_connected(emqx_types:clientinfo(), emqx_types:conninfo()) -> ok.
@@ -287,7 +280,7 @@ on_connected(#{clientid := ClientId, protocol := mqtt} = ClientInfo, _ConnInfo) 
 on_connected(_ClientInfo, _ConnInfo) ->
     ok.
 
--doc "Store the subscription of an in-memory session in each backend that manages the topic.".
+-doc "Store the subscription of an MQTT client in each backend that manages the topic.".
 -spec on_subscribed(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) -> ok.
 on_subscribed(ClientInfo, Topic, Options) ->
     #{clientid := ClientId} = ClientInfo,
@@ -315,7 +308,7 @@ on_subscribed(ClientInfo, Topic, Options) ->
         subscription_backends(ClientInfo, Topic)
     ).
 
--doc "Delete the subscription of an in-memory session from each backend that manages the topic.".
+-doc "Delete the subscription of an MQTT client from each backend that manages the topic.".
 -spec on_unsubscribed(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) -> ok.
 on_unsubscribed(#{clientid := ClientId} = ClientInfo, Topic, _Options) ->
     lists:foreach(
@@ -364,17 +357,12 @@ persisted(Msg) ->
     emqx_message:set_headers(#{allow_publish => false, message_persisted => true}, Msg).
 
 subscription_backends(#{clientid := ClientId, protocol := mqtt}, Topic) when is_binary(Topic) ->
-    case get(omp_session_impl) of
-        emqx_session_mem ->
-            [
-                Config
-             || Config <- configs(),
-                is_client_id_supported(ClientId, Config),
-                is_restorable(Topic, Config)
-            ];
-        _ ->
-            []
-    end;
+    [
+        Config
+     || Config <- configs(),
+        is_client_id_supported(ClientId, Config),
+        is_restorable(Topic, Config)
+    ];
 subscription_backends(_, _) ->
     [].
 
@@ -388,12 +376,9 @@ subscription_result(Operation, #{backend_id := BackendId}, {error, Reason}) ->
         reason => Reason
     }).
 
--doc "Return the stored subscriptions of in-memory sessions whose client ID the backend can store.".
+-doc "Return the stored subscriptions of a client whose client ID the backend can store.".
 restore(ClientId, ClientInfo, #{namespace := Namespace, backend_id := BackendId} = Config) ->
-    CanRestore =
-        get(omp_session_impl) =:= emqx_session_mem andalso
-            is_client_id_supported(ClientId, Config),
-    case CanRestore of
+    case is_client_id_supported(ClientId, Config) of
         true ->
             case emqx_omp_store:restore(Namespace, ClientId, Config) of
                 {ok, Rows} ->
@@ -489,8 +474,6 @@ hooks() ->
         {'session.unsubscribed', on_unsubscribed, ?HP_HIGHEST},
         {'client.handle_info', on_info, ?HP_LOWEST},
         {'client.connected', on_connected, ?HP_LOWEST},
-        {'session.created', on_session, ?HP_LOWEST + 1},
-        {'session.resumed', on_session, ?HP_LOWEST + 1},
         {'client.authorize', on_authorize, ?HP_AUTHZ + 1}
     ].
 
@@ -509,7 +492,7 @@ is_unsupported(
     #{max_topic_length := Max} = Config
 ) ->
     (QoS =/= ?QOS_1 andalso not emqx_topic:wildcard(Topic)) orelse
-        get(omp_session_impl) =/= emqx_session_mem orelse byte_size(Topic) > Max orelse
+        byte_size(Topic) > Max orelse
         not is_client_id_supported(ClientId, Config);
 is_unsupported(_ClientInfo, _Action, _Topic, _Config) ->
     true.

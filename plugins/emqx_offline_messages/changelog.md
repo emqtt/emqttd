@@ -24,7 +24,8 @@ Breaking changes:
 - MySQL no longer accepts custom SQL settings.
 - A MySQL acknowledgement advances the progress of one subscriber instead of deleting the message.
 - Authorization denies exact-topic subscriptions to MySQL-managed topics with QoS other than 1,
-  and subscriptions from durable sessions or with client IDs longer than 2048 bytes. Exact-topic
+  and subscriptions with client IDs longer than 2048 bytes. With a durable session, a message
+  counts as acknowledged when it is sent to the client. Exact-topic
   subscriptions receive messages at QoS 1. Wildcard subscriptions receive live messages only.
 - MySQL requires MySQL 8.0 or MariaDB 10.6 or later.
 - MySQL TLS verifies the server certificate and host name by default. Without `cacertfile`, it

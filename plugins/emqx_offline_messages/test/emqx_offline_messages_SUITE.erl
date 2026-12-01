@@ -397,7 +397,6 @@ t_long_client_id(Config) ->
     lists:foreach(
         fun(#{length := Length, expected := Expected}) ->
             ClientInfo = #{clientid => binary:copy(<<"c">>, Length), protocol => mqtt},
-            ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_session_mem}),
             Context = #{
                 message_target => make_ref(), clientinfo => ClientInfo, subopts => #{qos => 1}
             },
@@ -1708,36 +1707,22 @@ t_http_publish(Config) ->
     ),
     ?assertEqual([{1, <<"http">>}], messages(Config, Topic)).
 
--doc "Check that managed subscriptions from durable sessions are denied.".
-t_durable_session_policy(_Config) ->
-    %% Reject a durable session's managed-topic subscription.
-    ClientInfo = #{clientid => <<"durable">>, protocol => mqtt},
-    ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_persistent_session_ds}),
-    ?assertMatch(
-        {stop, #{result := deny}},
-        emqx_omp:on_authorize(
-            ClientInfo,
-            #{action_type => subscribe, qos => 1},
-            <<"offline/durable">>,
-            #{result => allow}
-        )
-    ),
-    ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_session_mem}),
-    %% Allow the same subscription after selecting an in-memory session.
+-doc "Check that authorization allows a managed QoS 1 subscription of any MQTT session.".
+t_session_policy(_Config) ->
+    %% The session implementation is not part of the decision, so no session is set up.
     ?assertMatch(
         {ok, #{result := allow}},
         emqx_omp:on_authorize(
-            ClientInfo,
+            #{clientid => <<"any-session">>, protocol => mqtt},
             #{action_type => subscribe, qos => 1},
-            <<"offline/durable">>,
+            <<"offline/any-session">>,
             #{result => allow}
         )
     ).
 
 -doc "Check that managed subscriptions from gateways are denied without caching the denial.".
 t_gateway_policy(_Config) ->
-    %% Reject each gateway protocol even when the session implementation is in memory.
-    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
+    %% Reject each gateway protocol.
     lists:foreach(
         fun(Protocol) ->
             ?assertMatch(

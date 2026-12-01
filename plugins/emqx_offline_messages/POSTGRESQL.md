@@ -61,12 +61,17 @@ Clients that were connected before the backend started must connect or subscribe
 
 A subscription that overlaps the managed topics must meet these conditions:
 
-- The client uses MQTT and a regular in-memory session. Durable sessions are not supported.
+- The client uses MQTT.
 - The topic or filter is not longer than `max_topic_length`.
 - A subscription to an exact topic, without `+` or `#`, uses QoS 1.
 
 The broker rejects other subscriptions that overlap the managed topics with reason code `0x87` (not authorized).
-This includes exact-topic subscriptions with QoS 0 or QoS 2, gateway clients and durable sessions.
+This includes exact-topic subscriptions with QoS 0 or QoS 2, and gateway clients.
+
+Durable sessions do not report the client's acknowledgements to the plugin. For them, a message
+counts as acknowledged when it is sent to the client, so progress advances on the send. A message
+that was sent but not acknowledged when the client disconnects can be lost: the session does not
+keep it, and the plugin does not deliver it again.
 
 The two kinds of subscription behave differently:
 

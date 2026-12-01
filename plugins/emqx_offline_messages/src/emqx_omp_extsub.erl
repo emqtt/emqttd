@@ -69,9 +69,10 @@
 %% Handler callbacks
 %%------------------------------------------------------------------------------
 
--doc "Create a reader for an exact managed QoS 1 subscription that reports acknowledgements.".
-handle_subscribe(_Type, #{can_receive_acks := false}, _State, _Topic) ->
-    ignore;
+-doc """
+Create a reader for an exact managed QoS 1 subscription. Durable sessions do not report
+acknowledgements, so their messages count as acknowledged when they are sent to the client.
+""".
 handle_subscribe(_Type, _Context, _State, #share{}) ->
     ignore;
 handle_subscribe(_Type, #{subopts := #{qos := QoS}}, _State, _Topic) when QoS =/= ?QOS_1 ->
