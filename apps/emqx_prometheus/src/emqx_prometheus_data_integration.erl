@@ -401,8 +401,7 @@ mk_labels(Namespace, Id) ->
 
 get_metric(#{enable := Bool} = Rule) ->
     RuleResId = emqx_rule_engine:rule_resource_id(Rule),
-    #{counters := Counters} =
-        emqx_metrics_worker:get_metrics(rule_metrics, RuleResId),
+    Counters = emqx_metrics_worker:get_counters(rule_metrics, RuleResId),
     #{
         emqx_rule_enable => emqx_prometheus_cluster:boolean_to_number(Bool),
         emqx_rule_matched => ?MG(matched, Counters),

@@ -62,7 +62,10 @@ t_get_metrics(_) ->
             rate => #{
                 a => #{current => +0.0, max => +0.0, last5m => +0.0}
             },
-            gauges => #{},
+            gauges => #{
+                inflight => 0,
+                queuing => 0
+            },
             counters => #{
                 a => 0,
                 b => 0,
@@ -142,6 +145,10 @@ t_clear_metrics(_Config) ->
         {gauge, queuing}
     ],
     Id = <<"testid">>,
+    ?assertError(
+        {worker_not_found, unknown_name},
+        emqx_metrics_worker:get_metrics(unknown_name, Id)
+    ),
     ?assertEqual(
         #{rate => #{}, counters => #{}, gauges => #{}, slides => #{}, hists => #{}},
         emqx_metrics_worker:get_metrics(?NAME, Id)
@@ -157,7 +164,10 @@ t_clear_metrics(_Config) ->
             rate => #{
                 a => #{current => +0.0, max => +0.0, last5m => +0.0}
             },
-            gauges => #{},
+            gauges => #{
+                inflight => 0,
+                queuing => 0
+            },
             slides => #{},
             counters => #{
                 a => 0,
@@ -186,8 +196,7 @@ t_clear_metrics(_Config) ->
     ?assertEqual(
         #{rate => #{}, counters => #{}, gauges => #{}, slides => #{}, hists => #{}},
         emqx_metrics_worker:get_metrics(?NAME, Id)
-    ),
-    ok.
+    ).
 
 t_reset_metrics(_) ->
     Metrics = [
@@ -206,7 +215,10 @@ t_reset_metrics(_) ->
             rate => #{
                 a => #{current => +0.0, max => +0.0, last5m => +0.0}
             },
-            gauges => #{},
+            gauges => #{
+                inflight => 0,
+                queuing => 0
+            },
             counters => #{
                 a => 0,
                 b => 0,
@@ -248,7 +260,10 @@ t_reset_metrics(_) ->
             rate => #{
                 a => #{current => +0.0, max => +0.0, last5m => +0.0}
             },
-            gauges => #{},
+            gauges => #{
+                inflight => 0,
+                queuing => 0
+            },
             counters => #{
                 a => 0,
                 b => 0,
@@ -385,7 +400,7 @@ t_add_metrics(_) ->
 
 -doc """
 * Named, indexed and bulk reads agree after setting and incrementing counters.
-* Unknown metric names and invalid indexes retain their errors.
+* Unknown counter names and invalid numeric indexes report errors.
 """.
 t_counter_access(_) ->
     Id = <<"testid">>,
@@ -397,27 +412,53 @@ t_counter_access(_) ->
     ?assertEqual(37, emqx_metrics_worker:get(?NAME, Id, 1)),
     ?assertEqual(11, emqx_metrics_worker:get(?NAME, Id, 2)),
     ?assertEqual(#{a => 37, b => 11}, emqx_metrics_worker:get_counters(?NAME, Id)),
-    ?assertError({badkey, unknown_metric}, emqx_metrics_worker:get(?NAME, Id, unknown_metric)),
+    ?assertError(
+        {metric_not_found, ?NAME, Id, {counter, unknown_metric}},
+        emqx_metrics_worker:get(?NAME, Id, unknown_metric)
+    ),
     ?assertError(badarg, emqx_metrics_worker:get(?NAME, Id, 0)).
 
 -doc """
-Reads return zero or an empty map when the handler or metric ID is absent, including
-before metrics are created and after they are cleared.
+Counter reads return zero or an empty map for an absent group.
 """.
 t_missing_counter_reads(_) ->
     Id = <<"testid">>,
-    Check = fun(Name, MissingId) ->
-        ?assertEqual(0, emqx_metrics_worker:get(Name, MissingId, a)),
-        ?assertEqual(0, emqx_metrics_worker:get(Name, MissingId, 1)),
-        ?assertEqual(#{}, emqx_metrics_worker:get_counters(Name, MissingId)),
-        ?assertNot(emqx_metrics_worker:has_metrics(Name, MissingId))
+    Check = fun(MissingId) ->
+        ?assertEqual(0, emqx_metrics_worker:get(?NAME, MissingId, a)),
+        ?assertEqual(0, emqx_metrics_worker:get(?NAME, MissingId, 1)),
+        ?assertEqual(#{}, emqx_metrics_worker:get_counters(?NAME, MissingId)),
+        ?assertNot(emqx_metrics_worker:has_metrics(?NAME, MissingId))
     end,
-    Check(unknown_name, Id),
-    Check(?NAME, Id),
-    ok = emqx_metrics_worker:create_metrics(?NAME, Id, [{counter, a}]),
-    Check(?NAME, <<"missing">>),
+    ?assertError(
+        {worker_not_found, unknown_name},
+        emqx_metrics_worker:get(unknown_name, Id, a)
+    ),
+    ?assertError(
+        {worker_not_found, unknown_name},
+        emqx_metrics_worker:get_counters(unknown_name, Id)
+    ),
+    Check(Id),
+    ok = emqx_metrics_worker:create_metrics(?NAME, Id, [{gauge, g}]),
+    ?assertEqual(#{}, emqx_metrics_worker:get_counters(?NAME, Id)),
+    ?assertError(
+        {metric_not_found, ?NAME, Id, {counter, g}}, emqx_metrics_worker:get(?NAME, Id, g)
+    ),
+    Check(<<"missing">>),
     ok = emqx_metrics_worker:clear_metrics(?NAME, Id),
-    Check(?NAME, Id).
+    Check(Id).
+
+-doc "Histogram reads return an empty map for an absent group or one without histograms.".
+t_get_hists_missing_group(_) ->
+    Id = <<"testid">>,
+    ?assertError(
+        {worker_not_found, unknown_name},
+        emqx_metrics_worker:get_hists(unknown_name, Id)
+    ),
+    ?assertEqual(#{}, emqx_metrics_worker:get_hists(?NAME, Id)),
+    ok = emqx_metrics_worker:create_metrics(?NAME, Id, [{counter, a}]),
+    ?assertEqual(#{}, emqx_metrics_worker:get_hists(?NAME, Id)),
+    ok = emqx_metrics_worker:clear_metrics(?NAME, Id),
+    ?assertEqual(#{}, emqx_metrics_worker:get_hists(?NAME, Id)).
 
 -doc "Conflicting definitions leave existing metrics and values intact.".
 t_conflicting_metrics(_) ->
@@ -463,7 +504,6 @@ t_inc_matched(_) ->
     ok = emqx_metrics_worker:inc(?NAME, <<"rule2">>, 'rules.matched'),
     ?assertEqual(1, emqx_metrics_worker:get(?NAME, <<"rule1">>, 'rules.matched')),
     ?assertEqual(2, emqx_metrics_worker:get(?NAME, <<"rule2">>, 'rules.matched')),
-    ?assertEqual(0, emqx_metrics_worker:get(?NAME, <<"rule3">>, 'rules.matched')),
     ok = emqx_metrics_worker:clear_metrics(?NAME, <<"rule1">>),
     ok = emqx_metrics_worker:clear_metrics(?NAME, <<"rule2">>).
 
@@ -504,22 +544,37 @@ t_rate(_) ->
 
 t_get_gauge(_Config) ->
     Metric = 'queueing',
-    %% unknown handler name (inexistent table)
-    ?assertEqual(0, emqx_metrics_worker:get_gauge(unknown_name, unknown_id, Metric)),
-    %% unknown resource id
+    ?assertError(
+        {worker_not_found, unknown_name},
+        emqx_metrics_worker:get_gauge(unknown_name, unknown_id, Metric)
+    ),
     ?assertEqual(0, emqx_metrics_worker:get_gauge(?NAME, unknown_id, Metric)),
 
     Id = <<"some id">>,
-    ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 2),
+    ?assertError(
+        {group_not_found, ?NAME, Id},
+        emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 2)
+    ),
     ?assertEqual(false, emqx_metrics_worker:has_metrics(?NAME, Id)),
     ?assertEqual(0, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
 
     ok = emqx_metrics_worker:create_metrics(?NAME, Id, [{counter, c}]),
-    ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 2),
-    ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, c, 2),
+    ?assertError(
+        {metric_not_found, ?NAME, Id, {gauge, Metric}},
+        emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 2)
+    ),
+    ?assertError(
+        {metric_not_found, ?NAME, Id, {gauge, c}},
+        emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, c, 2)
+    ),
+    ?assertError(
+        {metric_not_found, ?NAME, Id, {gauge, c}},
+        emqx_metrics_worker:get_gauge(?NAME, Id, c)
+    ),
     ?assertEqual(#{}, emqx_metrics_worker:get_gauges(?NAME, Id)),
 
     ok = emqx_metrics_worker:create_metrics(?NAME, Id, [{gauge, Metric}]),
+    ?assertEqual(0, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
     ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 2),
     ?assertEqual(2, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
     ?assertEqual(0, emqx_metrics_worker:get_gauge(?NAME, unknown, Metric)),
@@ -530,14 +585,16 @@ t_get_gauge(_Config) ->
     ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 1),
     ?assertEqual(4, emqx_metrics_worker:get_gauge(?NAME, Id, Metric)),
 
-    ?assertEqual(0, emqx_metrics_worker:get_gauge(?NAME, Id, another_metric)),
-
-    ok.
+    ?assertError(
+        {metric_not_found, ?NAME, Id, {gauge, another_metric}},
+        emqx_metrics_worker:get_gauge(?NAME, Id, another_metric)
+    ).
 
 t_get_gauges(_Config) ->
-    %% unknown handler name (inexistent table)
-    ?assertEqual(#{}, emqx_metrics_worker:get_gauges(unknown_name, unknown_id)),
-    %% unknown resource id
+    ?assertError(
+        {worker_not_found, unknown_name},
+        emqx_metrics_worker:get_gauges(unknown_name, unknown_id)
+    ),
     ?assertEqual(#{}, emqx_metrics_worker:get_gauges(?NAME, unknown_id)),
 
     Metric = 'queuing',
@@ -547,26 +604,21 @@ t_get_gauges(_Config) ->
         {gauge, Metric},
         {gauge, AnotherMetric}
     ]),
+    ?assertEqual(#{queuing => 0, inflight => 0}, emqx_metrics_worker:get_gauges(?NAME, Id)),
     ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 2),
 
-    ?assertEqual(#{queuing => 2}, emqx_metrics_worker:get_gauges(?NAME, Id)),
-    ?assertEqual(#{}, emqx_metrics_worker:get_gauges(?NAME, unknown)),
-
+    ?assertEqual(#{queuing => 2, inflight => 0}, emqx_metrics_worker:get_gauges(?NAME, Id)),
     ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id1, Metric, 3),
-    ?assertEqual(#{queuing => 5}, emqx_metrics_worker:get_gauges(?NAME, Id)),
+    ?assertEqual(#{queuing => 5, inflight => 0}, emqx_metrics_worker:get_gauges(?NAME, Id)),
 
     ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, Metric, 1),
     ok = emqx_metrics_worker:set_gauge(?NAME, Id, worker_id0, AnotherMetric, 10),
     ?assertEqual(#{queuing => 4, inflight => 10}, emqx_metrics_worker:get_gauges(?NAME, Id)),
 
-    ok.
+    ok = emqx_metrics_worker:clear_metrics(?NAME, Id),
+    ?assertEqual(#{}, emqx_metrics_worker:get_gauges(?NAME, Id)).
 
-t_delete_gauge(_Config) ->
-    %% unknown handler name (inexistent table)
-    ?assertEqual(ok, emqx_metrics_worker:delete_gauges(unknown_name, unknown_id)),
-    %% unknown resource id
-    ?assertEqual(ok, emqx_metrics_worker:delete_gauges(?NAME, unknown_id)),
-
+t_reset_gauges(_Config) ->
     Metric = 'queuing',
     AnotherMetric = 'inflight',
     Id = <<"some id">>,
@@ -584,9 +636,9 @@ t_delete_gauge(_Config) ->
     ok = emqx_metrics_worker:set_gauge(?NAME, AnotherId, worker_id1, AnotherMetric, 10),
     ?assertEqual(#{queuing => 5, inflight => 10}, emqx_metrics_worker:get_gauges(?NAME, Id)),
 
-    ?assertEqual(ok, emqx_metrics_worker:delete_gauges(?NAME, Id)),
+    ok = emqx_metrics_worker:reset_metrics(?NAME, Id),
 
-    ?assertEqual(#{}, emqx_metrics_worker:get_gauges(?NAME, Id)),
+    ?assertEqual(#{queuing => 0, inflight => 0}, emqx_metrics_worker:get_gauges(?NAME, Id)),
     ?assertEqual(#{inflight => 10}, emqx_metrics_worker:get_gauges(?NAME, AnotherId)),
 
     ok.
@@ -628,8 +680,7 @@ t_create_metrics(_) ->
     ?assertEqual(#{c1 => 0, c2 => 0, c3 => 0}, emqx_metrics_worker:get_counters(?NAME, Id)),
     ?assertMatch(#{h2 := #{count := 0}}, emqx_metrics_worker:get_hists(?NAME, Id)).
 
-%% Verifies that we don't crash if name, id or metric cannot be found when increasing or
-%% setting metrics.  Instead, we throw an error with more detailed context.
+-doc "Counter writes and observations report the missing group or metric.".
 t_unknown_metrics(_TCConfig) ->
     Metrics = [{counter, a}],
     Id0 = <<"testid">>,
@@ -637,33 +688,19 @@ t_unknown_metrics(_TCConfig) ->
     lists:foreach(
         fun({Name, Id, Metric}) ->
             ct:pal("~p", [#{name => Name, id => Id, metric => Metric}]),
-            Reason =
+            ExpectedError =
                 case Name of
                     ?NAME when Id == Id0 ->
-                        metric_not_found;
+                        {metric_not_found, Name, Id, {counter, Metric}};
                     _ ->
-                        no_ref
+                        {group_not_found, Name, Id}
                 end,
-            ?assertThrow(
-                {failed_to_update_counter, #{
-                    action := inc,
-                    val := 1,
-                    reason := Reason,
-                    name := Name,
-                    id := Id,
-                    metric := Metric
-                }},
+            ?assertError(
+                ExpectedError,
                 emqx_metrics_worker:inc(Name, Id, Metric)
             ),
-            ?assertThrow(
-                {failed_to_update_counter, #{
-                    action := set,
-                    val := 0,
-                    reason := Reason,
-                    name := Name,
-                    id := Id,
-                    metric := Metric
-                }},
+            ?assertError(
+                ExpectedError,
                 emqx_metrics_worker:set(Name, Id, Metric, 0)
             )
         end,
@@ -676,4 +713,19 @@ t_unknown_metrics(_TCConfig) ->
             not (Name == ?NAME andalso Id == Id0 andalso Metric == a)
         ]
     ),
-    ok.
+    ?assertError(
+        {group_not_found, ?NAME, <<"missing">>},
+        emqx_metrics_worker:observe(?NAME, <<"missing">>, a, 1)
+    ),
+    ?assertError(
+        {metric_not_found, ?NAME, Id0, {slide, a}},
+        emqx_metrics_worker:observe(?NAME, Id0, a, 1)
+    ),
+    ?assertError(
+        {group_not_found, ?NAME, <<"missing">>},
+        emqx_metrics_worker:observe_hist(?NAME, <<"missing">>, a, 1)
+    ),
+    ?assertError(
+        {metric_not_found, ?NAME, Id0, {hist, a}},
+        emqx_metrics_worker:observe_hist(?NAME, Id0, a, 1)
+    ).
