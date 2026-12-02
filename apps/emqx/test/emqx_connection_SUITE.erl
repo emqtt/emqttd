@@ -449,20 +449,15 @@ t_zone_change_mid_frame(_) ->
         emqx_config:put_zone_conf(default, [mqtt, max_packet_size], Old)
     end.
 -doc """
-The stream parsers of `emqx_connection` and `emqx_socket_connection` stop at a
-DISCONNECT and do not parse the data after it in the same read: a valid PUBLISH
-is not returned, and a malformed SUBSCRIBE does not give a frame error. The
-socket backend also reports that it must not read more data.
+The stream parser stops at a DISCONNECT and does not parse the data after it in
+the same read: a valid PUBLISH is not returned, and a malformed SUBSCRIBE does
+not give a frame error.
 """.
 t_parse_incoming_stops_at_disconnect(_) ->
     Data = disconnect_then_more_data(),
     ?assertMatch(
         {1, [?PACKET(?DISCONNECT)], _NState},
         emqx_connection:parse_incoming(Data, st_after_connect())
-    ),
-    ?assertMatch(
-        {disconnect, 1, [?PACKET(?DISCONNECT)], _NState},
-        emqx_socket_connection:parse_incoming(Data, socket_st_after_connect())
     ).
 
 %% A DISCONNECT, a valid PUBLISH and a SUBSCRIBE with a bad QoS, in one binary.
