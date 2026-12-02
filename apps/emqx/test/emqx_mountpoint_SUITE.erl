@@ -12,7 +12,8 @@
     [
         mount/2,
         unmount/2,
-        replvar/2
+        replvar/2,
+        check/1
     ]
 ).
 
@@ -81,6 +82,21 @@ t_unmount_share(_) ->
     ?assertEqual(
         #share{group = <<"group">>, topic = <<"topic">>},
         unmount(<<"device/1/">>, MountedTopicFilter)
+    ).
+
+-doc "A level that is exactly `+` or `#` fails the check; `+` or `#` inside a level passes.".
+t_check(_) ->
+    lists:foreach(
+        fun(MountPoint) ->
+            ?assertEqual({error, wildcard_in_mountpoint}, check(MountPoint), MountPoint)
+        end,
+        [<<"+/">>, <<"#/">>, <<"a/+/">>, <<"a/#/b/">>, <<"a/+">>, <<"+">>, <<"#">>]
+    ),
+    lists:foreach(
+        fun(MountPoint) ->
+            ?assertEqual(ok, check(MountPoint), MountPoint)
+        end,
+        [undefined, <<>>, <<"a+b/">>, <<"a#b/">>, <<"a/b/">>, <<"prefix">>, <<"a/b+">>]
     ).
 
 t_replvar(_) ->

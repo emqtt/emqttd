@@ -14,7 +14,7 @@
     unmount/2
 ]).
 
--export([replvar/2]).
+-export([replvar/2, check/1]).
 
 -export([lookup/2]).
 
@@ -90,6 +90,20 @@ replvar(MountPoint, Vars) ->
     Template = parse(MountPoint),
     {String, _Errors} = emqx_template:render(Template, {?MODULE, Vars}),
     unicode:characters_to_binary(String).
+
+-doc """
+Check a rendered mountpoint.
+Return an error when a level of the mountpoint is exactly `+` or `#`.
+A `+` or `#` inside a level (for example `a+b/`) is not a wildcard, and the check accepts it.
+""".
+-spec check(option(mountpoint())) -> ok | {error, wildcard_in_mountpoint}.
+check(undefined) ->
+    ok;
+check(MountPoint) when is_binary(MountPoint) ->
+    case emqx_topic:wildcard(MountPoint) of
+        true -> {error, wildcard_in_mountpoint};
+        false -> ok
+    end.
 
 lookup([<<?VAR_CLIENTID>>], #{clientid := ClientId}) when is_binary(ClientId) ->
     {ok, ClientId};

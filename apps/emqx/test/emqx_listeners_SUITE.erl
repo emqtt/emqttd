@@ -144,6 +144,81 @@ t_client_attr_as_mountpoint(_Config) ->
     emqx_config:put_zone_conf(default, [mqtt, client_attrs_init], []),
     ok.
 
+-doc """
+A listener whose mountpoint renders to a level `+` or `#` refuses the client.
+A `+` or `#` inside a level is not a wildcard, and such a client works normally.
+""".
+t_mountpoint_wildcard_level_refused(_Config) ->
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    ListenerConf = #{
+        <<"bind">> => format_bind({"127.0.0.1", Port}),
+        <<"mountpoint">> => <<"t/${clientid}/">>
+    },
+    with_listener(tcp, ?FUNCTION_NAME, ListenerConf, fun() ->
+        ?assertMatch(
+            {error, {not_authorized, _}},
+            mqtt_connect(Port, #{clientid => <<"+">>, proto_ver => v5})
+        ),
+        ?assertMatch(
+            {error, {unauthorized_client, _}},
+            mqtt_connect(Port, #{clientid => <<"#">>, proto_ver => v4})
+        ),
+        ?assertEqual([], emqx_cm:lookup_channels(<<"+">>)),
+        ok = assert_mounted_pubsub(Port, #{clientid => <<"a+b">>}, <<"t/a+b/data">>),
+        ok = assert_mounted_pubsub(Port, #{clientid => <<"a#b">>}, <<"t/a#b/data">>),
+        ok = assert_mounted_pubsub(Port, #{clientid => <<"abc">>}, <<"t/abc/data">>)
+    end).
+
+-doc "Same as `t_mountpoint_wildcard_level_refused`, with the username in the mountpoint.".
+t_mountpoint_wildcard_level_refused_username(_Config) ->
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    ListenerConf = #{
+        <<"bind">> => format_bind({"127.0.0.1", Port}),
+        <<"mountpoint">> => <<"${username}/">>
+    },
+    with_listener(tcp, ?FUNCTION_NAME, ListenerConf, fun() ->
+        ?assertMatch(
+            {error, {not_authorized, _}},
+            mqtt_connect(Port, #{clientid => <<"c1">>, username => <<"+">>, proto_ver => v5})
+        ),
+        ?assertMatch(
+            {error, {unauthorized_client, _}},
+            mqtt_connect(Port, #{clientid => <<"c2">>, username => <<"#">>, proto_ver => v4})
+        ),
+        ok = assert_mounted_pubsub(
+            Port,
+            #{clientid => <<"c3">>, username => <<"u+1@example.com">>},
+            <<"u+1@example.com/data">>
+        )
+    end).
+
+mqtt_connect(Port, Opts) ->
+    {ok, Client} = emqtt:start_link(Opts#{hosts => [{"127.0.0.1", Port}]}),
+    unlink(Client),
+    case emqtt:connect(Client) of
+        {ok, _} ->
+            {ok, Client};
+        Error ->
+            catch emqtt:stop(Client),
+            Error
+    end.
+
+assert_mounted_pubsub(Port, Opts, MountedTopic) ->
+    {ok, Client} = mqtt_connect(Port, Opts),
+    try
+        {ok, _, [1]} = emqtt:subscribe(Client, <<"data">>, 1),
+        ?assertMatch([_], emqx_router:match_routes(MountedTopic)),
+        {ok, _} = emqtt:publish(Client, <<"data">>, <<"hello">>, 1),
+        receive
+            {publish, #{topic := Topic, payload := Payload}} ->
+                ?assertEqual({<<"data">>, <<"hello">>}, {Topic, Payload})
+        after 1000 ->
+            ct:fail({no_message_received, Opts})
+        end
+    after
+        emqtt:stop(Client)
+    end.
+
 t_current_conns_tcp(_Config) ->
     Port = emqx_common_test_helpers:select_free_port(tcp),
     Conf = #{
