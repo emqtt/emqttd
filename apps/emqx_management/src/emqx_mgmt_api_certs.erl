@@ -650,7 +650,7 @@ handle_list_ca_certs(Namespace, BundleName) ->
 %% The fingerprint is computed over the DER, so it is there also for an entry that
 %% does not decode as X.509. The caller can then still delete that entry.
 trusted_cert_out(Der) ->
-    Fingerprint = #{fingerprint => binary:encode_hex(crypto:hash(sha256, Der))},
+    Fingerprint = #{fingerprint => binary:encode_hex(emqx_tls_lib:cert_fingerprint(Der))},
     try public_key:pkix_decode_cert(Der, otp) of
         #'OTPCertificate'{tbsCertificate = TBS} ->
             maps:merge(Fingerprint, tbs_cert_out(Der, TBS))

@@ -28,7 +28,8 @@
     ssl_file_conf_keypaths/0,
     pem_dir/1,
     is_managed_ssl_file/1,
-    resolve_cacertfile_path/1
+    resolve_cacertfile_path/1,
+    cert_fingerprint/1
 ]).
 
 -export([
@@ -632,6 +633,14 @@ is_valid_pem_file(Path0, Type, Password) ->
 %% the input is always string for this function
 is_valid_filename(Path) ->
     lists:all(fun(C) -> C >= 32 end, Path).
+
+-doc """
+Returns the fingerprint of a certificate: the SHA-256 digest of its DER
+encoding, as 32 raw bytes. The DER does not have to decode as X.509.
+""".
+-spec cert_fingerprint(public_key:der_encoded()) -> binary().
+cert_fingerprint(DER) when is_binary(DER) ->
+    crypto:hash(sha256, DER).
 
 %% @doc Input and output are both HOCON-checked maps, with invalid SSL
 %% file options dropped.

@@ -353,7 +353,7 @@ sync_ca_file(Namespace, BundleName, Existing) ->
     add_managed_files(Namespace, BundleName, #{?FILE_KIND_CA => Existing}).
 
 is_cert_with_fingerprint({'Certificate', Der, _}, Fingerprint) ->
-    crypto:hash(sha256, Der) =:= Fingerprint;
+    emqx_tls_lib:cert_fingerprint(Der) =:= Fingerprint;
 is_cert_with_fingerprint(_Entry, _Fingerprint) ->
     false.
 
