@@ -68,7 +68,7 @@ def main() -> None:
         root = Path(__file__).resolve().parent.parent
         app_path = Path(os.path.abspath(args.app))
         try:
-            app = app_path.relative_to(root).as_posix()
+            app = app_path.resolve().relative_to(root).as_posix()
         except ValueError:
             app = str(app_path)
         relative = [Path(os.path.abspath(suite)).relative_to(app_path).as_posix() for suite in args.suites]

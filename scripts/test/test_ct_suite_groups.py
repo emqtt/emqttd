@@ -141,6 +141,12 @@ def test_symlink_suite(project, tmp_path):
     assert_coverage(project, "apps/emqx", partition(project, "apps/emqx", 9))
 
 
+def test_app_through_repo_symlink(project, tmp_path):
+    alias = tmp_path / "repo-link"
+    alias.symlink_to(project, target_is_directory=True)
+    assert select(project, str(alias / "apps/emqx"), "1_9", relative=True) == [CORE[0]]
+
+
 def test_external_app(project, tmp_path):
     app = tmp_path / "external app"
     (app / "test").mkdir(parents=True)
