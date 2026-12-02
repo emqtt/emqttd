@@ -361,8 +361,9 @@ websocket_handle(Frame, State) when Frame =:= ping; Frame =:= pong ->
 websocket_handle({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
     {ok, State};
 websocket_handle({Frame, _}, State) ->
-    %% TODO: should not close the ws connection
-    ?LOG(error, #{msg => "unexpected_frame", frame => Frame}),
+    %% A client must send MQTT packets in binary data frames. The server must
+    %% close the connection when it receives any other data frame [MQTT-6.0.0-1].
+    ?TRACE("WS-MQTT", "unexpected_frame", #{frame => Frame}),
     {[{shutdown, unexpected_ws_frame}], State}.
 
 websocket_info({call, From, Req}, State) ->
@@ -579,6 +580,10 @@ parse_incoming(Data, Packets, State = #state{parse_state = ParseState, channel =
     try emqx_frame:parse(Data, ParseState) of
         {_More, NParseState} ->
             {lists:reverse(Packets), State#state{parse_state = NParseState}};
+        {?PACKET(?DISCONNECT) = Packet, _Rest, NParseState} ->
+            %% A client must not send more packets after DISCONNECT.
+            %% Do not parse the rest of the data.
+            {lists:reverse(Packets, [Packet]), State#state{parse_state = NParseState}};
         {Packet, Rest, NParseState} ->
             NState = State#state{parse_state = NParseState},
             parse_incoming(Rest, [Packet | Packets], NState)

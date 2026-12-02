@@ -845,6 +845,31 @@ assert_unauthorized(Header) ->
     {ok, 401, Body} = request_api(get, api_path(["nodes"]), Header),
     ?assertMatch(#{<<"code">> := <<"AUTHORIZATION_HEADER_ERROR">>}, json(Body), Header).
 
+-doc """
+A request with a method that the path does not handle returns 405 with an
+`allow` header. This also holds for `OPTIONS` and for a method that is not a
+standard HTTP method.
+
+For these two methods the request process used to exit, and cowboy answered
+500 with an empty body. The 405 asserted here is reachable only when the
+request process does not exit.
+""".
+t_method_not_allowed(_Config) ->
+    {ok, _} = application:ensure_all_started(hackney),
+    URL = api_path(["nodes"]),
+    lists:foreach(
+        fun(Method) ->
+            {ok, Status, Headers, _Body} =
+                hackney:request(Method, URL, [], <<>>, [with_body]),
+            ?assertEqual({Method, 405}, {Method, Status}),
+            ?assertEqual(
+                {Method, <<"GET">>},
+                {Method, proplists:get_value(<<"allow">>, Headers)}
+            )
+        end,
+        [<<"POST">>, <<"OPTIONS">>, <<"PROPFIND">>]
+    ).
+
 bearer_header(Token) ->
     {"Authorization", "Bearer " ++ binary_to_list(Token)}.
 
