@@ -10,6 +10,7 @@
     delete_bundle/2,
     delete_managed_file/3,
     add_managed_files/3,
+    list_ca_certs/2,
     merge_ca_certs/3,
     delete_ca_cert/3,
     install_files/3,
@@ -239,6 +240,30 @@ install_files(Namespace, BundleName, Files) ->
     end.
 
 -doc """
+Returns the DER of each certificate in the `ca` file of a bundle, in file
+order. A bundle without a `ca` file has no certificate.
+
+Reads the file of the local node only. The other nodes hold the same file,
+because every write sends it to all nodes.
+
+Entries that are not certificates are left out. The DER is returned as it is
+in the file: the caller must not assume that it decodes as X.509, because the
+file upload API does not check the content of the `ca` file.
+""".
+-spec list_ca_certs(maybe_namespace(), bundle_name()) ->
+    {ok, [binary()]}
+    | {error, bad_namespace}
+    | {error, bundle_not_found}
+    | {error, {read_ca_file, file:posix()}}.
+list_ca_certs(Namespace, BundleName) ->
+    maybe
+        ok ?= check_namespace(Namespace),
+        true ?= filelib:is_dir(dir(Namespace, BundleName)) orelse {error, bundle_not_found},
+        {ok, Contents} ?= read_ca_file(filename(Namespace, BundleName, ?FILE_KIND_CA)),
+        {ok, [Der || {'Certificate', Der, _} <- public_key:pem_decode(Contents)]}
+    end.
+
+-doc """
 Adds CA certificates to the `ca` file of an existing bundle on all nodes.
 
 `PEM` must hold one or more X.509 certificates and nothing else. Certificates
@@ -328,7 +353,7 @@ sync_ca_file(Namespace, BundleName, Existing) ->
     add_managed_files(Namespace, BundleName, #{?FILE_KIND_CA => Existing}).
 
 is_cert_with_fingerprint({'Certificate', Der, _}, Fingerprint) ->
-    crypto:hash(sha256, Der) =:= Fingerprint;
+    emqx_tls_lib:cert_fingerprint(Der) =:= Fingerprint;
 is_cert_with_fingerprint(_Entry, _Fingerprint) ->
     false.
 

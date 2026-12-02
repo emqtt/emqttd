@@ -13,6 +13,7 @@
 -include_lib("emqx/include/emqx_config.hrl").
 -include_lib("emqx/include/emqx_managed_certs.hrl").
 -include_lib("emqx_utils/include/emqx_api_key_scopes.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 %% `minirest' and `minirest_trails' API
 -export([
@@ -36,11 +37,18 @@
 ]).
 -export([ns_bundle_filter/2]).
 
+-ifdef(TEST).
+-export([trusted_cert_out/1]).
+-endif.
+
 %%-------------------------------------------------------------------------------------------------
 %% Type definitions
 %%-------------------------------------------------------------------------------------------------
 
 -define(TAGS, [<<"TLS Management">>]).
+
+%% Seconds from 0000-01-01 to 1970-01-01, as `calendar:datetime_to_gregorian_seconds/1' counts.
+-define(EPOCH_START, 62167219200).
 
 %%-------------------------------------------------------------------------------------------------
 %% `minirest' and `minirest_trails' API
@@ -128,6 +136,22 @@ schema("/certs/global/name/:name") ->
 schema("/certs/global/name/:name/trusts") ->
     #{
         'operationId' => '/certs/global/name/:name/trusts',
+        get => #{
+            tags => ?TAGS,
+            description => ?DESC("global_trusts_list"),
+            parameters => [param_path_bundle_name()],
+            responses =>
+                #{
+                    200 =>
+                        emqx_dashboard_swagger:schema_with_examples(
+                            array(ref(trusted_cert_out)),
+                            example_trusted_cert_list()
+                        ),
+                    400 => bad_request(?DESC("bad_request")),
+                    404 => not_found(?DESC("bundle_not_found")),
+                    500 => internal_error(?DESC("internal_error"))
+                }
+        },
         post => #{
             tags => ?TAGS,
             description => ?DESC("global_trusts_merge"),
@@ -260,6 +284,16 @@ fields(trusts_merge_out) ->
     ];
 fields(trusts_delete_out) ->
     [{total, mk(non_neg_integer(), #{desc => ?DESC("trusts_merge_total")})}];
+fields(trusted_cert_out) ->
+    [
+        {fingerprint, mk(binary(), #{required => true, desc => ?DESC("trusted_cert_fingerprint")})},
+        {subject, mk(binary(), #{required => false, desc => ?DESC("trusted_cert_subject")})},
+        {issuer, mk(binary(), #{required => false, desc => ?DESC("trusted_cert_issuer")})},
+        {serial_number,
+            mk(binary(), #{required => false, desc => ?DESC("trusted_cert_serial_number")})},
+        {not_before, mk(binary(), #{required => false, desc => ?DESC("trusted_cert_not_before")})},
+        {not_after, mk(binary(), #{required => false, desc => ?DESC("trusted_cert_not_after")})}
+    ];
 fields(bundle_out) ->
     [{name, mk(binary(), #{})}];
 fields(file_out) ->
@@ -384,6 +418,8 @@ internal_error(Desc) -> emqx_dashboard_swagger:error_codes([?INTERNAL_ERROR], De
             handle_delete_bundle(?global_ns, BundleName)
     end.
 
+'/certs/global/name/:name/trusts'(get, #{bindings := #{name := BundleName}} = _Req) ->
+    handle_list_ca_certs(?global_ns, BundleName);
 '/certs/global/name/:name/trusts'(post, #{bindings := #{name := BundleName}} = Req) ->
     #{body := #{?FILE_KIND_CA := PEM}} = Req,
     handle_merge_ca_certs(?global_ns, BundleName, PEM).
@@ -452,6 +488,25 @@ example_file_list() ->
                     key_password => #{path => <<"/path/to/bundle/key-password.pem">>},
                     acc_key => #{path => <<"/path/to/bundle/acc-key.pem">>}
                 }
+            }
+    }.
+
+example_trusted_cert_list() ->
+    #{
+        <<"list">> =>
+            #{
+                summary => <<"List">>,
+                value => [
+                    #{
+                        fingerprint =>
+                            <<"9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08">>,
+                        subject => <<"CN=Example Root CA,O=Example,C=SE">>,
+                        issuer => <<"CN=Example Root CA,O=Example,C=SE">>,
+                        serial_number => <<"5A0C3E8F2B71D94C">>,
+                        not_before => <<"2026-01-01T00:00:00Z">>,
+                        not_after => <<"2036-01-01T00:00:00Z">>
+                    }
+                ]
             }
     }.
 
@@ -579,6 +634,53 @@ handle_merge_ca_certs(Namespace, BundleName, PEM) ->
         {error, Errors} ->
             ?INTERNAL_ERROR(Errors)
     end.
+
+handle_list_ca_certs(Namespace, BundleName) ->
+    case emqx_managed_certs:list_ca_certs(Namespace, BundleName) of
+        {ok, Ders} ->
+            ?OK(lists:map(fun trusted_cert_out/1, Ders));
+        {error, bundle_not_found} ->
+            ?NOT_FOUND(<<"Bundle not found">>);
+        {error, bad_namespace} ->
+            ?BAD_REQUEST(bad_namespace_msg());
+        {error, {read_ca_file, Reason}} ->
+            ?INTERNAL_ERROR(emqx_utils:explain_posix(Reason))
+    end.
+
+%% The fingerprint is computed over the DER, so it is there also for an entry that
+%% does not decode as X.509. The caller can then still delete that entry.
+trusted_cert_out(Der) ->
+    Fingerprint = #{fingerprint => binary:encode_hex(emqx_tls_lib:cert_fingerprint(Der))},
+    try public_key:pkix_decode_cert(Der, otp) of
+        #'OTPCertificate'{tbsCertificate = TBS} ->
+            maps:merge(Fingerprint, tbs_cert_out(Der, TBS))
+    catch
+        _:_ ->
+            Fingerprint
+    end.
+
+tbs_cert_out(Der, #'OTPTBSCertificate'{
+    serialNumber = Serial,
+    validity = #'Validity'{notBefore = NotBefore, notAfter = NotAfter}
+}) ->
+    #{
+        subject => esockd_ssl:peer_cert_subject(Der),
+        issuer => esockd_ssl:peer_cert_issuer(Der),
+        serial_number => serial_number_hex(Serial),
+        not_before => cert_time_rfc3339(NotBefore),
+        not_after => cert_time_rfc3339(NotAfter)
+    }.
+
+%% As `openssl x509 -serial' prints it: two uppercase hex digits for each byte.
+serial_number_hex(Serial) when Serial >= 0 ->
+    binary:encode_hex(binary:encode_unsigned(Serial));
+serial_number_hex(Serial) ->
+    <<"-", (serial_number_hex(-Serial))/binary>>.
+
+%% UTC, so the value does not depend on the time zone of the node that answers.
+cert_time_rfc3339(Time) ->
+    Seconds = pubkey_cert:time_str_2_gregorian_sec(Time) - ?EPOCH_START,
+    bin(calendar:system_time_to_rfc3339(Seconds, [{unit, second}, {offset, "Z"}])).
 
 handle_delete_ca_cert(Namespace, BundleName, Fingerprint0) ->
     maybe
