@@ -93,19 +93,24 @@ replvar(MountPoint, Vars) ->
 
 -doc """
 Check a rendered mountpoint.
-Return an error when the mountpoint contains `#`, or when a level of the mountpoint is
-exactly `+`. A `+` inside a level (for example `a+b/`) is not a wildcard, and the check
-accepts it.
+Return an error when the mountpoint is not a valid MQTT topic name, for example when it
+contains `+` or `#` in any position.
+An empty mountpoint is accepted.
 """.
--spec check(option(mountpoint())) -> ok | {error, wildcard_in_mountpoint}.
+-spec check(option(mountpoint()) | term()) -> ok | {error, term()}.
 check(undefined) ->
     ok;
+check(<<>>) ->
+    ok;
 check(MountPoint) when is_binary(MountPoint) ->
-    HasHash = binary:match(MountPoint, <<"#">>) =/= nomatch,
-    case HasHash orelse emqx_topic:wildcard(MountPoint) of
-        true -> {error, wildcard_in_mountpoint};
-        false -> ok
-    end.
+    try emqx_topic:validate(name, MountPoint) of
+        true -> ok
+    catch
+        error:Reason -> {error, Reason}
+    end;
+check(_NotBinary) ->
+    %% replvar/2 returns an error tuple when a rendered value is not valid UTF-8
+    {error, invalid_utf8}.
 
 lookup([<<?VAR_CLIENTID>>], #{clientid := ClientId}) when is_binary(ClientId) ->
     {ok, ClientId};

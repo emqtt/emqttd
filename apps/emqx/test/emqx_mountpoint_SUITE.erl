@@ -84,11 +84,11 @@ t_unmount_share(_) ->
         unmount(<<"device/1/">>, MountedTopicFilter)
     ).
 
--doc "A `#` anywhere or a level that is exactly `+` fails the check; `+` inside a level passes.".
+-doc "A mountpoint that is not a valid topic name fails the check.".
 t_check(_) ->
     lists:foreach(
         fun(MountPoint) ->
-            ?assertEqual({error, wildcard_in_mountpoint}, check(MountPoint), MountPoint)
+            ?assertMatch({error, _}, check(MountPoint), MountPoint)
         end,
         [
             <<"+/">>,
@@ -100,14 +100,19 @@ t_check(_) ->
             <<"#">>,
             <<"a#b/">>,
             <<"a/b#">>,
-            <<"#a/">>
+            <<"#a/">>,
+            <<"a+b/">>,
+            <<"a/b+">>,
+            <<"+a/">>,
+            <<"a", 0, "b/">>,
+            replvar(<<"t/${clientid}/">>, #{clientid => <<255, $a>>})
         ]
     ),
     lists:foreach(
         fun(MountPoint) ->
             ?assertEqual(ok, check(MountPoint), MountPoint)
         end,
-        [undefined, <<>>, <<"a+b/">>, <<"a/b/">>, <<"prefix">>, <<"a/b+">>, <<"+a/">>]
+        [undefined, <<>>, <<"a/b/">>, <<"prefix">>, <<"/">>, <<"a b/">>, <<"a@example.com/">>]
     ).
 
 t_replvar(_) ->

@@ -116,7 +116,7 @@ t_mountpoint_after_authn(_) ->
     ),
     ok.
 
--doc "A client whose rendered mountpoint has a `#` or a level `+` fails to authenticate.".
+-doc "A client whose rendered mountpoint has `+` or `#` fails to authenticate.".
 t_mountpoint_wildcard_level_refused(_) ->
     Ctx = #{gwname => mqttsn, cm => self()},
     Refuse = fun(ClientId) ->
@@ -140,8 +140,8 @@ t_mountpoint_wildcard_level_refused(_) ->
         Reports
     ),
     ?assertEqual({error, not_authorized}, Refuse(<<"a#b">>)),
-    %% `+` inside a level is not a wildcard
-    ?assertMatch({ok, #{mountpoint := <<"mqttsn/a+b/">>}}, Refuse(<<"a+b">>)),
+    ?assertEqual({error, not_authorized}, Refuse(<<"a+b">>)),
+    ?assertMatch({ok, #{mountpoint := <<"mqttsn/a-b/">>}}, Refuse(<<"a-b">>)),
     %% a value from the authentication result is checked too
     Info = #{
         mountpoint => <<"mqttsn/${client_attrs.tenant}/">>,
