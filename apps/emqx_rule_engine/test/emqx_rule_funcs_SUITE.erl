@@ -205,19 +205,21 @@ t_proc_dict_put_get_del(_) ->
     emqx_rule_funcs:proc_dict_del(<<"abc">>),
     ?assertEqual(undefined, emqx_rule_funcs:proc_dict_get(<<"abc">>)).
 
-t_term_encode(_) ->
-    TestData = [<<"abc">>, #{a => 1}, #{<<"3">> => [1, 2, 4]}],
-    lists:foreach(
-        fun(Data) ->
-            ?assertEqual(
-                Data,
-                emqx_rule_funcs:term_decode(
-                    emqx_rule_funcs:term_encode(Data)
-                )
-            )
-        end,
-        TestData
+-doc """
+`term_encode` and `term_decode` are removed. A call fails like a call to a
+function that never existed, so a rule that still uses them reports
+`sql_function_not_supported`.
+""".
+t_term_codec_removed(_) ->
+    ?assertError(
+        {sql_function_not_supported, <<"term_encode(#{a => 1})">>},
+        apply_func(term_encode, [#{a => 1}])
+    ),
+    ?assertError(
+        {sql_function_not_supported, _},
+        apply_func(term_decode, [term_to_binary(#{a => 1})])
     ).
+
 t_float2str(_) ->
     ?assertEqual(<<"20.2">>, emqx_rule_funcs:float2str(20.2, 1)),
     ?assertEqual(<<"20.2">>, emqx_rule_funcs:float2str(20.2, 10)),

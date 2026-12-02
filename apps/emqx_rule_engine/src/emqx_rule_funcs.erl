@@ -241,9 +241,7 @@
     base64_decode/2,
     base64_decode/3,
     json_decode/1,
-    json_encode/1,
-    term_decode/1,
-    term_encode/1
+    json_encode/1
 ]).
 
 %% Date functions
@@ -772,7 +770,7 @@ hexstr2bin(Str) ->
 hexstr2bin(Str, undefined) ->
     emqx_variform_bif:hexstr2bin(Str);
 hexstr2bin(Str, Prefix) when is_binary(Prefix) ->
-    Length = size(Prefix),
+    Length = byte_size(Prefix),
     case Str of
         <<Prefix:Length/binary, Rest/binary>> ->
             emqx_variform_bif:hexstr2bin(Rest);
@@ -1194,12 +1192,6 @@ json_encode(Data) ->
 
 json_decode(Data) ->
     emqx_utils_json:decode(Data, [return_maps]).
-
-term_encode(Term) ->
-    erlang:term_to_binary(Term).
-
-term_decode(Data) when is_binary(Data) ->
-    erlang:binary_to_term(Data, [safe]).
 
 %%------------------------------------------------------------------------------
 %% Random Funcs
