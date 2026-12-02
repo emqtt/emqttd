@@ -3020,8 +3020,8 @@ t_connect_hook_rejection(Config) ->
     check_hook_register(Socket, 13, {ok, created}, <<>>).
 
 -doc """
-REGISTER fails when the endpoint name renders a level `+` or `#` into the mountpoint.
-An endpoint name with `+` inside a level registers normally.
+REGISTER fails when the endpoint name renders a `#`, or a level that is exactly `+`, into the
+mountpoint. An endpoint name with `+` inside a level registers normally.
 """.
 t_register_mountpoint_wildcard_level_refused(Config) ->
     Socket = ?config(sock, Config),
@@ -3029,8 +3029,9 @@ t_register_mountpoint_wildcard_level_refused(Config) ->
     %% the query value is URI-decoded by the test helper
     ok = check_epn_register(Socket, "%2B", 12, {error, bad_request}, LoginFailed),
     ok = check_epn_register(Socket, "%23", 13, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "a%23b", 14, {error, bad_request}, LoginFailed),
     ?assertEqual([], lwm2m_channels()),
-    ok = check_epn_register(Socket, "a%2Bb", 14, {ok, created}, <<>>),
+    ok = check_epn_register(Socket, "a%2Bb", 15, {ok, created}, <<>>),
     ?assertMatch([{<<"a+b">>, _}], lwm2m_channels()).
 
 check_epn_register(Socket, Epn, MsgId, Method, Payload) ->

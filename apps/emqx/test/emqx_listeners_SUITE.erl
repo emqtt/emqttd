@@ -145,8 +145,8 @@ t_client_attr_as_mountpoint(_Config) ->
     ok.
 
 -doc """
-A listener whose mountpoint renders to a level `+` or `#` refuses the client.
-A `+` or `#` inside a level is not a wildcard, and such a client works normally.
+A listener whose mountpoint renders to a `#`, or to a level that is exactly `+`, refuses the
+client. A `+` inside a level is not a wildcard, and such a client works normally.
 """.
 t_mountpoint_wildcard_level_refused(_Config) ->
     Port = emqx_common_test_helpers:select_free_port(tcp),
@@ -163,9 +163,13 @@ t_mountpoint_wildcard_level_refused(_Config) ->
             {error, {unauthorized_client, _}},
             mqtt_connect(Port, #{clientid => <<"#">>, proto_ver => v4})
         ),
+        ?assertMatch(
+            {error, {not_authorized, _}},
+            mqtt_connect(Port, #{clientid => <<"a#b">>, proto_ver => v5})
+        ),
         ?assertEqual([], emqx_cm:lookup_channels(<<"+">>)),
+        ?assertEqual([], emqx_cm:lookup_channels(<<"a#b">>)),
         ok = assert_mounted_pubsub(Port, #{clientid => <<"a+b">>}, <<"t/a+b/data">>),
-        ok = assert_mounted_pubsub(Port, #{clientid => <<"a#b">>}, <<"t/a#b/data">>),
         ok = assert_mounted_pubsub(Port, #{clientid => <<"abc">>}, <<"t/abc/data">>)
     end).
 

@@ -84,19 +84,30 @@ t_unmount_share(_) ->
         unmount(<<"device/1/">>, MountedTopicFilter)
     ).
 
--doc "A level that is exactly `+` or `#` fails the check; `+` or `#` inside a level passes.".
+-doc "A `#` anywhere or a level that is exactly `+` fails the check; `+` inside a level passes.".
 t_check(_) ->
     lists:foreach(
         fun(MountPoint) ->
             ?assertEqual({error, wildcard_in_mountpoint}, check(MountPoint), MountPoint)
         end,
-        [<<"+/">>, <<"#/">>, <<"a/+/">>, <<"a/#/b/">>, <<"a/+">>, <<"+">>, <<"#">>]
+        [
+            <<"+/">>,
+            <<"#/">>,
+            <<"a/+/">>,
+            <<"a/#/b/">>,
+            <<"a/+">>,
+            <<"+">>,
+            <<"#">>,
+            <<"a#b/">>,
+            <<"a/b#">>,
+            <<"#a/">>
+        ]
     ),
     lists:foreach(
         fun(MountPoint) ->
             ?assertEqual(ok, check(MountPoint), MountPoint)
         end,
-        [undefined, <<>>, <<"a+b/">>, <<"a#b/">>, <<"a/b/">>, <<"prefix">>, <<"a/b+">>]
+        [undefined, <<>>, <<"a+b/">>, <<"a/b/">>, <<"prefix">>, <<"a/b+">>, <<"+a/">>]
     ).
 
 t_replvar(_) ->

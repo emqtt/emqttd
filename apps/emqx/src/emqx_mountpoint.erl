@@ -93,14 +93,16 @@ replvar(MountPoint, Vars) ->
 
 -doc """
 Check a rendered mountpoint.
-Return an error when a level of the mountpoint is exactly `+` or `#`.
-A `+` or `#` inside a level (for example `a+b/`) is not a wildcard, and the check accepts it.
+Return an error when the mountpoint contains `#`, or when a level of the mountpoint is
+exactly `+`. A `+` inside a level (for example `a+b/`) is not a wildcard, and the check
+accepts it.
 """.
 -spec check(option(mountpoint())) -> ok | {error, wildcard_in_mountpoint}.
 check(undefined) ->
     ok;
 check(MountPoint) when is_binary(MountPoint) ->
-    case emqx_topic:wildcard(MountPoint) of
+    HasHash = binary:match(MountPoint, <<"#">>) =/= nomatch,
+    case HasHash orelse emqx_topic:wildcard(MountPoint) of
         true -> {error, wildcard_in_mountpoint};
         false -> ok
     end.
