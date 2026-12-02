@@ -88,11 +88,12 @@ check_source(Source, #{}) ->
 %% A closure is an already converted secret: check the source it was made from.
 %% A closure that `emqx_secret` did not make has no source to check.
 check_closure(Secret, #{?FILE_SECRET_OPT := deny} = Opts) ->
-    try unicode:characters_to_binary(source(Secret)) of
-        Source -> _ = check_source(Source, Opts)
-    catch
-        error:badarg -> ok
-    end,
+    _ =
+        try unicode:characters_to_binary(source(Secret)) of
+            Source -> _ = check_source(Source, Opts)
+        catch
+            error:badarg -> ok
+        end,
     Secret;
 check_closure(Secret, #{}) ->
     Secret.
