@@ -968,6 +968,53 @@ t_asleep_pingreq_resume_rearms_auth_expiry(_) ->
         gen_udp:close(Socket2)
     end.
 
+-doc """
+A client logs in and the login returns ACL rules. The client goes to sleep and
+wakes up from a new UDP source with a PINGREQ. The channel that resumes the
+session applies the same rules.
+""".
+t_asleep_pingreq_resume_keeps_acl(_) ->
+    ClientId = <<"asleep-resume-acl">>,
+    SleepDuration = 5,
+    QoS = 1,
+    Allowed = <<"al">>,
+    Denied = <<"dn">>,
+    Rules = [emqx_authz_rule:compile({deny, all, publish, [Denied]})],
+    {ok, Socket1} = gen_udp:open(0, [binary]),
+    {ok, Socket2} = gen_udp:open(0, [binary]),
+    ok = meck:new(emqx_access_control, [passthrough, no_history]),
+    ok = meck:expect(
+        emqx_access_control,
+        authenticate,
+        fun(_) ->
+            {ok, #{is_superuser => false, acl => #{rules => Rules}}}
+        end
+    ),
+    PubAck = fun(Topic, MsgId, ReturnCode) ->
+        <<7, ?SN_PUBACK, Topic/binary, MsgId:16, ReturnCode>>
+    end,
+    try
+        send_connect_msg(Socket1, ClientId),
+        ?assertEqual(<<3, ?SN_CONNACK, ?SN_RC_ACCEPTED>>, receive_response(Socket1)),
+        send_publish_msg_short_topic(Socket1, QoS, 1, Denied, <<"x">>),
+        ?assertEqual(PubAck(Denied, 1, ?SN_RC2_NOT_AUTHORIZE), receive_response(Socket1)),
+        send_disconnect_msg(Socket1, SleepDuration),
+        ?assertEqual(<<2, ?SN_DISCONNECT>>, receive_response(Socket1)),
+        timer:sleep(100),
+
+        send_pingreq_msg(Socket2, ClientId),
+        ?assertEqual(<<2, ?SN_PINGRESP>>, receive_response(Socket2)),
+        send_publish_msg_short_topic(Socket2, QoS, 2, Allowed, <<"x">>),
+        ?assertEqual(PubAck(Allowed, 2, ?SN_RC_ACCEPTED), receive_response(Socket2)),
+        send_publish_msg_short_topic(Socket2, QoS, 3, Denied, <<"x">>),
+        ?assertEqual(PubAck(Denied, 3, ?SN_RC2_NOT_AUTHORIZE), receive_response(Socket2))
+    after
+        _ = catch meck:unload(emqx_access_control),
+        _ = catch emqx_gateway_cm:kick_session(mqttsn, ClientId),
+        gen_udp:close(Socket1),
+        gen_udp:close(Socket2)
+    end.
+
 t_asleep_pingreq_resume_drains_takeover_deliveries(_) ->
     QoS = 1,
     SleepDuration = 5,
