@@ -2329,7 +2329,7 @@ fix_mountpoint(_PipelineOutput, #channel{clientinfo = ClientInfo0} = Channel0) -
                 clientid => maps:get(clientid, ClientInfo, undefined),
                 mountpoint => MountPoint
             }),
-            {error, ?RC_NOT_AUTHORIZED, Channel}
+            {error, ?RC_NOT_AUTHORIZED, Channel0}
     end.
 
 %%--------------------------------------------------------------------
