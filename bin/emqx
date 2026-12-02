@@ -115,7 +115,7 @@ usage() {
         echo "Passing it the --iex flag will run an IEx (Elixir console)"
         ;;
     ertspath)
-        echo "Print path to Erlang runtime bin dir"
+        echo "Print path to the bundled Erlang runtime (ERTS) directory"
         ;;
     rpc)
         echo "Usage: $progname rpc MODULE FUNCTION [ARGS, ...]"
@@ -220,10 +220,6 @@ case "${COMMAND}" in
     start|console|console_clean|foreground|check_config)
         IS_BOOT_COMMAND='yes'
         ;;
-    ertspath)
-        echo "$ERTS_DIR"
-        exit 0
-        ;;
     root_dir)
         echo "$RUNNER_ROOT_DIR"
         exit 0
@@ -302,6 +298,12 @@ export EMU="beam"
 export PROGNAME="erl"
 export ERTS_LIB_DIR="$RUNNER_ROOT_DIR/lib"
 DYNLIBS_DIR="$RUNNER_ROOT_DIR/dynlibs"
+
+## ERTS_VSN is defined in emqx_vars, so this command cannot run before the file is sourced
+if [ "$COMMAND" = 'ertspath' ]; then
+    echo "$ERTS_DIR"
+    exit 0
+fi
 
 assert_node_alive() {
     if ! relx_nodetool "ping" > /dev/null; then
