@@ -436,17 +436,14 @@ observe(Name, Id, Metric, Val) ->
 -spec observe_hist(worker_name(), metric_group(), metric_name(), integer()) -> ok.
 observe_hist(Name, Id, Metric, Val) ->
     case get_pterm_group(Name, Id) of
-        #group{ref = CRef, hists = #{Metric := Hist}} ->
-            observe_hist(CRef, Hist, Val);
+        #group{ref = CRef, hists = #{Metric := {Index, Buckets}}} ->
+            %% Update sum:
+            counters:add(CRef, Index, Val),
+            %% Update bucket counter:
+            update_hist_bucket(CRef, Index + 1, Buckets, Val);
         #group{} ->
             error({metric_not_found, Name, Id, {hist, Metric}})
     end.
-
-observe_hist(CRef, {Index, Buckets}, Val) ->
-    %% Update sum:
-    counters:add(CRef, Index, Val),
-    %% Update bucket counter:
-    update_hist_bucket(CRef, Index + 1, Buckets, Val).
 
 update_hist_bucket(CRef, Index, [Bucket | _Rest], Val) when Val =< Bucket ->
     counters:add(CRef, Index, 1);
@@ -688,9 +685,11 @@ create_metric_indexes([{hist, Id, Buckets} | Rest], Index, Counters, Slides, His
 delete_counters(Name, Id) ->
     persistent_term:put(?PTERM_WORKER(Name), maps:remove(Id, get_pterm(Name))).
 
+-compile({inline, [get_pterm/1]}).
 get_pterm(Name) ->
     persistent_term:get(?PTERM_WORKER(Name), #{}).
 
+-compile({inline, [get_pterm_group/2]}).
 get_pterm_group(Name, Id) ->
     case get_pterm(Name) of
         #{Id := Group} ->
