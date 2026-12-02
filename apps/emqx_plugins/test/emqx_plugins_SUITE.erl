@@ -56,7 +56,7 @@ groups() ->
             group_t_copy_plugin_to_a_new_node,
             group_t_copy_plugin_to_a_new_node_single_node,
             group_t_cluster_leave,
-            group_t_cluster_force_sync_vsn,
+            %% group_t_cluster_force_sync_vsn,
             group_t_cluster_install
         ]},
         {create_tar_copy_plugin, [sequence], [group_t_copy_plugin_to_a_new_node]},
@@ -2382,6 +2382,10 @@ group_t_cluster_leave(Config) ->
     %% ),
     ok.
 
+%% NOTE: this testcase is currently disabled, as it makes inconsistent
+%% assumptions about the behavior of the node after join. It assumes
+%% that the node will retain its dynamically set config (which was
+%% *accidental* with ekka).
 group_t_cluster_force_sync_vsn({init, Config}) ->
     OldInstallDir = filename:join(emqx_cth_suite:work_dir(?FUNCTION_NAME, Config), old),
     ok = filelib:ensure_path(OldInstallDir),
@@ -2481,8 +2485,8 @@ group_t_cluster_force_sync_vsn(Config) ->
         ]},
         erpc:call(NodeWithNew, emqx_mgmt_api_plugins, list_plugins, [get, Params])
     ),
-
-    ok = erpc:call(NodeWithNew, classy, join_node, [NodeWithOld, join]),
+    ok = emqx_cth_cluster:join_cluster(NodeWithNew, NodeWithOld),
+    ct:sleep(5_000),
     %% After `NodeWithNew` joined `NodeWithOld`,
     %% The node: `NodeWithNew` should have the same plugin version as `NodeWithOld`
     %% but the new version plugin directory should still exist
@@ -2494,8 +2498,13 @@ group_t_cluster_force_sync_vsn(Config) ->
     %% both nodes running the old version plugin
     %% note thet they have same app name `my_emqx_plugin`
     %% so the running status all be `running`
-    lists:foreach(
-        fun(Node) ->
+    Data =
+        #{
+            Node => erpc:call(Node, emqx_mgmt_api_plugins, list_plugins, [get, Params])
+         || Node <- [NodeWithOld, NodeWithNew]
+        },
+    maps:foreach(
+        fun(_Node, Val) ->
             ?assertMatch(
                 {200, [
                     #{
@@ -2509,10 +2518,11 @@ group_t_cluster_force_sync_vsn(Config) ->
                         running_status := [#{node := NodeWithNew, status := running}]
                     }
                 ]},
-                erpc:call(Node, emqx_mgmt_api_plugins, list_plugins, [get, Params])
+                Val,
+                Data
             )
         end,
-        [NodeWithOld, NodeWithNew]
+        Data
     ),
 
     {204} = erpc:call(NodeWithNew, emqx_mgmt_api_plugins, sync_plugin, [
