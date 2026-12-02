@@ -226,20 +226,9 @@ publish_batch(post, #{body := Body}) ->
             {?BAD_REQUEST, make_bad_req_reply(Reason)}
     end.
 
-publish_message(#message{topic = <<"$delayed/", _/binary>>} = Message) ->
-    case emqx_mgmt:publish(Message, #{hook_prohibition_as_error => true}) of
-        {blocked, #message{headers = #{delayed_publish_accepted := true}}} ->
-            {?ALL_IS_WELL, make_publish_response(Message)};
-        Routes when is_list(Routes) ->
-            publish_result_to_http_reply(Message, Routes);
-        _Rejected ->
-            {?PUBLISH_REJECTED,
-                make_publish_error_response(
-                    ?RC_IMPLEMENTATION_SPECIFIC_ERROR, delayed_publish_rejected
-                )}
-    end;
 publish_message(Message) ->
-    publish_result_to_http_reply(Message, emqx_mgmt:publish(Message)).
+    Result = emqx_mgmt:publish(Message, #{hook_prohibition_as_error => true}),
+    publish_result_to_http_reply(Message, Result).
 
 make_bad_req_reply(invalid_topic_name) ->
     make_publish_error_response(?RC_TOPIC_NAME_INVALID);
@@ -278,6 +267,20 @@ is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
 %% No preceding payload format indicator to compare against.
 %% Content-Type check should be done at HTTP layer but not here.
 %% 153                Payload format invalid                  400
+publish_result_to_http_reply(
+    Message, {blocked, #message{headers = #{delayed_publish_accepted := true}}}
+) ->
+    {?ALL_IS_WELL, make_publish_response(Message)};
+publish_result_to_http_reply(
+    _Message, {blocked, #message{headers = #{delayed_publish_rejected := true}}}
+) ->
+    delayed_publish_rejected();
+publish_result_to_http_reply(_Message, {blocked, #message{topic = <<"$delayed/", _/binary>>}}) ->
+    delayed_publish_rejected();
+publish_result_to_http_reply(#message{topic = <<"$delayed/", _/binary>>}, disconnect) ->
+    delayed_publish_rejected();
+publish_result_to_http_reply(Message, {blocked, _}) ->
+    publish_result_to_http_reply(Message, []);
 publish_result_to_http_reply(_Message, []) ->
     %% matched no subscriber
     {?PARTIALLY_OK, make_publish_error_response(?RC_NO_MATCHING_SUBSCRIBERS)};
@@ -303,6 +306,10 @@ publish_result_to_http_reply(Message, PublishResult) ->
             }),
             {?DISPATCH_ERROR, ErrorBody}
     end.
+
+delayed_publish_rejected() ->
+    {?PUBLISH_REJECTED,
+        make_publish_error_response(?RC_IMPLEMENTATION_SPECIFIC_ERROR, delayed_publish_rejected)}.
 
 publish_results_to_http_reply([_ | _] = ResList) ->
     {Codes, Bodies} = lists:unzip(ResList),
