@@ -646,7 +646,6 @@ t_reset_gauges(_Config) ->
 -doc "Adds missing metrics and accepts equivalent definitions.".
 t_create_metrics(_) ->
     Id = <<"id">>,
-    ?assertError(function_clause, emqx_metrics_worker:create_metrics(?NAME, Id, [c1])),
     ?assertEqual(
         ok,
         emqx_metrics_worker:create_metrics(?NAME, Id, [

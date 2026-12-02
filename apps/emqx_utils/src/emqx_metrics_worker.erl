@@ -147,6 +147,8 @@ reads raise `{metric_not_found, Name, Id, {Kind, Metric}}`, same as writes.
     metric_full_spec()
     %% counter w/o rate tracking
     | {counter, metric_name()}
+    %% legacy shorthand for `{counter, Name},`w/o rate tracking
+    | metric_name()
     %% histogram with default buckets
     | {hist, metric_name()}.
 
@@ -820,6 +822,8 @@ precision(Float, N) ->
 desugar(Metrics) ->
     lists:map(
         fun
+            (Name) when is_atom(Name) ->
+                {counter, Name, []};
             ({counter, Name}) ->
                 {counter, Name, []};
             ({hist, Name}) ->
