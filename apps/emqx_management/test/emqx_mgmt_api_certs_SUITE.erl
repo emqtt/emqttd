@@ -8,6 +8,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
+-include_lib("public_key/include/public_key.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx/include/emqx_config.hrl").
 -include_lib("emqx/include/emqx_managed_certs.hrl").
@@ -346,6 +347,10 @@ merge_ca_multipart_global(BundleName, Contents) ->
     }),
     emqx_mgmt_api_test_util:simplify_decode_result(Res).
 
+list_trusted_certs_global(BundleName) ->
+    URL = emqx_mgmt_api_test_util:api_path(["certs", "global", "name", BundleName, "trusts"]),
+    simple_request(#{method => get, url => URL}).
+
 delete_trusted_cert_global(BundleName, Fingerprint) ->
     URL = emqx_mgmt_api_test_util:api_path(
         ["certs", "global", "name", BundleName, "trusts", Fingerprint]
@@ -360,6 +365,37 @@ fingerprint(PEM) ->
 colon_fingerprint(PEM) ->
     Hex = string:lowercase(fingerprint(PEM)),
     iolist_to_binary(lists:join($:, [<<B:2/binary>> || <<B:2/binary>> <= Hex])).
+
+assert_trusted_cert_entry(Der, CommonName, {From, To}, Entry) ->
+    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{serialNumber = Serial}} =
+        public_key:pkix_decode_cert(Der, otp),
+    CN = <<"CN=", (list_to_binary(CommonName))/binary>>,
+    ?assertMatch(
+        #{
+            <<"fingerprint">> := _,
+            <<"subject">> := _,
+            <<"issuer">> := _,
+            <<"serial_number">> := _,
+            <<"not_before">> := _,
+            <<"not_after">> := _
+        },
+        Entry
+    ),
+    #{<<"subject">> := Subject, <<"issuer">> := Issuer} = Entry,
+    ?assertMatch({_, _}, binary:match(Subject, CN), Subject),
+    %% Self-signed.
+    ?assertEqual(Subject, Issuer),
+    ?assertEqual(binary:encode_hex(crypto:hash(sha256, Der)), maps:get(<<"fingerprint">>, Entry)),
+    ?assertEqual(
+        Serial,
+        binary:decode_unsigned(binary:decode_hex(maps:get(<<"serial_number">>, Entry)))
+    ),
+    ?assertEqual(utc_midnight_rfc3339(From), maps:get(<<"not_before">>, Entry)),
+    ?assertEqual(utc_midnight_rfc3339(To), maps:get(<<"not_after">>, Entry)),
+    ok.
+
+utc_midnight_rfc3339({Y, M, D}) ->
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0BT00:00:00Z", [Y, M, D])).
 
 cert_ders(PEM) ->
     [Der || {'Certificate', Der, _} <- public_key:pem_decode(PEM)].
@@ -1261,6 +1297,87 @@ t_merge_ca_certs(TCConfig) when is_list(TCConfig) ->
     ok.
 
 -doc """
+Verifies that the trusted-certificate list API returns the certificates of the `ca` file of a
+global bundle in file order, and that the fingerprint it returns deletes the certificate.
+""".
+t_list_trusted_certs() ->
+    [{matrix, true}].
+t_list_trusted_certs(matrix) ->
+    [[?local], [?cluster]];
+t_list_trusted_certs(TCConfig) when is_list(TCConfig) ->
+    Validity1 = {{2026, 1, 1}, {2036, 1, 1}},
+    Validity2 = {{2025, 6, 30}, {2027, 12, 31}},
+    #{cert_pem := CA1, cert_key := RootKey1} = gen_cert(#{
+        key => ec,
+        issuer => root,
+        subject => #{name => "Trusts Root CA 1"},
+        validity => Validity1
+    }),
+    #{cert_pem := CA2} = gen_cert(#{
+        key => ec,
+        issuer => root,
+        subject => #{name => "Trusts Root CA 2"},
+        validity => Validity2
+    }),
+    #{cert_pem := Cert1, key_pem := Key1} = gen_cert(#{key => ec, issuer => RootKey1}),
+    [Der1] = cert_ders(CA1),
+    [Der2] = cert_ders(CA2),
+    Bundle1 = <<"bundle1">>,
+
+    ?assertMatch({404, _}, list_trusted_certs_global(Bundle1)),
+
+    %% A bundle without a `ca` file has no trusted certificate.
+    ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_CHAIN, Cert1)),
+    ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_KEY, Key1)),
+    ?assertEqual({200, []}, list_trusted_certs_global(Bundle1)),
+
+    ?assertMatch({200, #{<<"total">> := 2}}, merge_ca_global(Bundle1, <<CA2/binary, CA1/binary>>)),
+    {200, [Entry2, Entry1]} = list_trusted_certs_global(Bundle1),
+    assert_trusted_cert_entry(Der2, "Trusts Root CA 2", Validity2, Entry2),
+    assert_trusted_cert_entry(Der1, "Trusts Root CA 1", Validity1, Entry1),
+    ?assertEqual(fingerprint(CA1), maps:get(<<"fingerprint">>, Entry1)),
+
+    %% The returned fingerprint is accepted by the delete API as it is.
+    #{<<"fingerprint">> := Fingerprint2} = Entry2,
+    ?assertEqual(
+        {200, #{<<"total">> => 1}},
+        delete_trusted_cert_global(Bundle1, Fingerprint2)
+    ),
+    ?assertEqual({200, [Entry1]}, list_trusted_certs_global(Bundle1)),
+    assert_same_bundles(?global_ns, TCConfig),
+    ok.
+
+-doc """
+Verifies that a `ca` file entry which is not a valid X.509 certificate is listed with its
+fingerprint only, and that this fingerprint deletes the entry. The file upload API does not
+check the content of a `ca` file, so such an entry can be in a bundle.
+""".
+t_list_trusted_certs_malformed_entry() ->
+    [{matrix, true}].
+t_list_trusted_certs_malformed_entry(matrix) ->
+    [[?local]];
+t_list_trusted_certs_malformed_entry(TCConfig) when is_list(TCConfig) ->
+    #{cert_pem := CA1} = gen_cert(#{key => ec, issuer => root}),
+    BadDer = <<"not a certificate">>,
+    BadPEM = public_key:pem_encode([{'Certificate', BadDer, not_encrypted}]),
+    Bundle1 = <<"bundle1">>,
+    ?assertMatch(
+        {204, _},
+        upload_file_global(Bundle1, ?FILE_KIND_CA, <<BadPEM/binary, CA1/binary>>)
+    ),
+    BadFingerprint = binary:encode_hex(crypto:hash(sha256, BadDer)),
+    {200, [BadEntry, #{<<"fingerprint">> := _, <<"subject">> := _}]} =
+        list_trusted_certs_global(Bundle1),
+    ?assertEqual(#{<<"fingerprint">> => BadFingerprint}, BadEntry),
+    ?assertEqual(
+        {200, #{<<"total">> => 1}},
+        delete_trusted_cert_global(Bundle1, BadFingerprint)
+    ),
+    ?assertMatch({200, [#{<<"subject">> := _}]}, list_trusted_certs_global(Bundle1)),
+    assert_same_bundles(?global_ns, TCConfig),
+    ok.
+
+-doc """
 Verifies that sending two files for one file kind is refused with a message, and that the
 message does not carry the uploaded file back to the caller.
 """.
@@ -1289,7 +1406,8 @@ t_multipart_repeated_kind(TCConfig) when is_list(TCConfig) ->
     ok.
 
 -doc """
-Verifies that only a global administrator may call the CA merge API.
+Verifies that only a global administrator may call the CA merge and delete APIs, and that a
+global viewer and a namespaced administrator may list the trusted certificates.
 """.
 t_merge_ca_certs_rbac() ->
     [{matrix, true}].
@@ -1310,12 +1428,15 @@ t_merge_ca_certs_rbac(TCConfig) when is_list(TCConfig) ->
         <<"ns:", Ns1/binary, "::", ?ROLE_SUPERUSER/binary>>
     ),
     put_auth_header(NsAdminHeader),
+    %% A namespaced administrator may read anything, like the bundle file list.
+    ?assertMatch({200, [#{<<"fingerprint">> := _}]}, list_trusted_certs_global(Bundle1)),
     ?assertMatch({403, _}, merge_ca_global(Bundle1, CA2)),
     ?assertMatch({403, _}, merge_ca_multipart_global(Bundle1, CA2)),
     ?assertMatch({403, _}, delete_trusted_cert_global(Bundle1, fingerprint(CA1))),
 
     ViewerHeader = create_user_and_login(GlobalAdminHeader, <<"viewer1">>, ?ROLE_VIEWER),
     put_auth_header(ViewerHeader),
+    ?assertMatch({200, [#{<<"fingerprint">> := _}]}, list_trusted_certs_global(Bundle1)),
     ?assertMatch({403, _}, merge_ca_global(Bundle1, CA2)),
     ?assertMatch({403, _}, delete_trusted_cert_global(Bundle1, fingerprint(CA1))),
 

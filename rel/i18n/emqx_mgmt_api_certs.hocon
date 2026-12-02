@@ -35,6 +35,52 @@ emqx_mgmt_api_certs {
         label: "Upload File"
     }
 
+    global_trusts_list {
+        desc: """~
+            List the CA certificates in the `ca` file of a global namespace bundle, in file order.
+            The list is empty when the bundle has no `ca` file.
+            An entry that is not a valid X.509 certificate has only the `fingerprint` field.~"""
+        label: "List Trusted CA Certificates"
+    }
+
+    trusted_cert_fingerprint {
+        desc: """~
+            SHA-256 fingerprint of the DER-encoded certificate: 64 uppercase hexadecimal digits, without colons.
+            Use this value to delete the certificate from the bundle.~"""
+        label: "Fingerprint"
+    }
+
+    trusted_cert_subject {
+        desc: """~
+            Subject distinguished name of the certificate, in RFC 4514 format.~"""
+        label: "Subject"
+    }
+
+    trusted_cert_issuer {
+        desc: """~
+            Issuer distinguished name of the certificate, in RFC 4514 format.~"""
+        label: "Issuer"
+    }
+
+    trusted_cert_serial_number {
+        desc: """~
+            Serial number of the certificate in uppercase hexadecimal, two digits for each byte.
+            This is the format of `openssl x509 -noout -serial`.~"""
+        label: "Serial Number"
+    }
+
+    trusted_cert_not_before {
+        desc: """~
+            Start of the validity period of the certificate, in RFC 3339 format, UTC.~"""
+        label: "Not Before"
+    }
+
+    trusted_cert_not_after {
+        desc: """~
+            End of the validity period of the certificate, in RFC 3339 format, UTC.~"""
+        label: "Not After"
+    }
+
     global_trusts_merge {
         desc: """~
             Add CA certificates to the `ca` file of an existing global namespace bundle.

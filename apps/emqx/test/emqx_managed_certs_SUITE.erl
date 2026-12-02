@@ -52,6 +52,9 @@ gen_ca_pem() ->
     #{cert_pem := PEM} = emqx_cth_tls:gen_cert_pem(#{key => ec, issuer => root}),
     PEM.
 
+pem_cert_ders(PEM) ->
+    [Der || {'Certificate', Der, _} <- public_key:pem_decode(PEM)].
+
 mk_managed_certs_struct(?global_ns, Bundle) ->
     #{<<"bundle_name">> => Bundle};
 mk_managed_certs_struct(Ns, Bundle) when is_binary(Ns) ->
@@ -210,6 +213,32 @@ t_rename_failure_reported(_TCConfig) ->
     ),
     ?assertEqual(["ca.pem", "chain.pem"], list_dir(Ns, Bundle)),
     ?assertEqual(<<"new ca">>, read_file(Ns, Bundle, "ca.pem")),
+    ok.
+
+-doc """
+Verifies that `list_ca_certs/2` returns the certificates of the `ca` file in file order,
+an empty list for a bundle without a `ca` file, and an error for a missing bundle.
+""".
+t_list_ca_certs(_TCConfig) ->
+    Bundle = <<"list_ca">>,
+    CA1 = gen_ca_pem(),
+    CA2 = gen_ca_pem(),
+    #{key_pem := Key} = emqx_cth_tls:gen_cert_pem(#{key => ec, issuer => root}),
+    ?assertEqual(
+        {error, bundle_not_found},
+        emqx_managed_certs:list_ca_certs(?global_ns, Bundle)
+    ),
+    ?assertEqual({error, bad_namespace}, emqx_managed_certs:list_ca_certs(<<"..">>, Bundle)),
+    ok = emqx_managed_certs:install_files(?global_ns, Bundle, #{key => Key}),
+    ?assertEqual({ok, []}, emqx_managed_certs:list_ca_certs(?global_ns, Bundle)),
+    %% Entries that are not certificates are left out; the order of the file is kept.
+    ok = emqx_managed_certs:install_files(?global_ns, Bundle, #{
+        ca => <<CA2/binary, Key/binary, CA1/binary>>
+    }),
+    ?assertEqual(
+        {ok, pem_cert_ders(CA2) ++ pem_cert_ders(CA1)},
+        emqx_managed_certs:list_ca_certs(?global_ns, Bundle)
+    ),
     ok.
 
 -doc """
