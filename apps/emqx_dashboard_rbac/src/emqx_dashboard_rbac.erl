@@ -253,34 +253,32 @@ do_check_rbac(#{?role := ?ROLE_SUPERUSER, ?namespace := ?global_ns}, _, _) ->
     %% Global administrator
     true;
 do_check_rbac(#{?namespace := Namespace}, _, ?CLIENTS_API(get, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == mqueue_msgs orelse Fn == inflight_msgs)
+    is_binary(Namespace), Fn == mqueue_msgs;
+    is_binary(Namespace), Fn == inflight_msgs
 ->
     %% Whole-endpoint visibility policy belongs in RBAC. These endpoints
     %% expose MQTT payloads for arbitrary clients and cannot be safely scoped
     %% by a generic route filter.
     {error, <<"Per-client message endpoints are not available to namespaced users">>};
 do_check_rbac(#{?namespace := Namespace}, _, ?RETAINER_API(_, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == '/messages' orelse Fn == with_topic_warp)
+    is_binary(Namespace), Fn == '/messages';
+    is_binary(Namespace), Fn == with_topic_warp
 ->
     %% The retained message store is global. Listing, fetching, or deleting by
     %% topic would expose or mutate messages outside the caller's namespace.
     {error, <<"Retained message endpoints are not available to namespaced users">>};
 do_check_rbac(#{?namespace := Namespace}, _, ?DELAYED_API(_, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == delayed_messages orelse
-            Fn == delayed_message orelse
-            Fn == delayed_message_topic)
+    is_binary(Namespace), Fn == delayed_messages;
+    is_binary(Namespace), Fn == delayed_message;
+    is_binary(Namespace), Fn == delayed_message_topic
 ->
     %% Delayed message records are global and include MQTT payloads. Keep the
     %% coarse global-only endpoint decision here; filters should resolve or
     %% validate a namespace, not define the static RBAC surface.
     {error, <<"Delayed message endpoints are not available to namespaced users">>};
 do_check_rbac(#{?namespace := Namespace}, _, ?FT_API(get, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == '/file_transfer/files' orelse
-            Fn == '/file_transfer/files/:clientid/:fileid')
+    is_binary(Namespace), Fn == '/file_transfer/files';
+    is_binary(Namespace), Fn == '/file_transfer/files/:clientid/:fileid'
 ->
     %% The File Transfer store is global and holds client-uploaded file content.
     %% Listing or downloading would expose files uploaded outside the caller's
@@ -298,7 +296,7 @@ do_check_rbac(#{?namespace := Namespace}, _, ?AUDIT_API(get, audit)) when
     %% caller's namespace.
     {error, <<"The audit log is not available to namespaced users">>};
 do_check_rbac(ActorContext, _, ?PLUGINS_API(get, Fn)) when
-    (Fn == plugin_config orelse Fn == download_plugin_config)
+    Fn == plugin_config; Fn == download_plugin_config
 ->
     case ActorContext of
         #{?namespace := Namespace} when is_binary(Namespace) ->
@@ -310,7 +308,7 @@ do_check_rbac(ActorContext, _, ?PLUGINS_API(get, Fn)) when
             {error, <<"Plugin configuration is only available to the global administrator">>}
     end;
 do_check_rbac(#{?role := Role}, Req, ?CONFIGS_API(get, configs)) when
-    Role == ?ROLE_SUPERUSER orelse Role == ?ROLE_VIEWER
+    Role == ?ROLE_SUPERUSER; Role == ?ROLE_VIEWER
 ->
     %% `GET /configs' negotiated to `text/plain' is the HOCON export that pairs with
     %% `PUT /configs'. It is not fully redacted, so only the global administrator
@@ -391,7 +389,8 @@ do_check_rbac(
     Req,
     ?DASHBOARD_API(post, Fn)
 ) when
-    is_binary(Namespace) andalso (Fn == change_pwd orelse Fn == change_mfa)
+    is_binary(Namespace), Fn == change_pwd;
+    is_binary(Namespace), Fn == change_mfa
 ->
     %% Namespaced administrators may manage their own password and MFA
     %% only -- never another user's, even within their namespace.  The
@@ -471,8 +470,8 @@ do_check_rbac(
 do_check_rbac(
     #{?role := ?ROLE_SUPERUSER, ?namespace := Namespace}, _Req, ?AUTHN_API(_, Fn)
 ) when
-    is_binary(Namespace) andalso
-        (Fn == authenticator_users orelse Fn == authenticator_user)
+    is_binary(Namespace), Fn == authenticator_users;
+    is_binary(Namespace), Fn == authenticator_user
 ->
     %% Authentication management.
     %%

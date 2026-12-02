@@ -579,7 +579,7 @@ retry_inflight_sync(Ref, SeqNo, ?QUERY(_, _, _, _, _, _) = Query, Data0) ->
     ?tp(buffer_worker_retry_inflight, #{query_or_batch => Query, ref => Ref}),
     IsSimpleQuery = false,
     QueryOpts = #{simple_query => IsSimpleQuery, seq_no => SeqNo},
-    ?QUERY(ReplyTo, _, HasBeenSent, _ExpireAt, RequestContext, TraceCtx) = Query,
+    ?QUERY(ReplyTo, _, HasBeenSent, _, RequestContext, TraceCtx) = Query,
     Result = call_query(force_sync, Id, ChanKey, Index, Ref, Query, QueryOpts),
     Reply = ?REPLY(ReplyTo, HasBeenSent, Result, RequestContext, TraceCtx),
     {Decision, PostFn, DeltaCounters0} =
@@ -2130,7 +2130,7 @@ handle_async_batch_reply2([], _, _, _) ->
     %% this usually should never happen unless the async callback is being evaluated concurrently
     ok;
 handle_async_batch_reply2([Inflight], ReplyContext, Results0, Now) ->
-    ?INFLIGHT_ITEM(_, SeqNoInflight, RealBatch, _IsRetriable, _AsyncWorkerMRef) = Inflight,
+    ?INFLIGHT_ITEM(_, SeqNoInflight, RealBatch, _, _) = Inflight,
     #{seq_no := SeqNoCtx} = ReplyContext,
     case SeqNoCtx =:= SeqNoInflight of
         false ->
@@ -2459,7 +2459,7 @@ inflight_get_first_retriable(InflightTID, Now) ->
     MatchSpec =
         ets:fun2ms(
             fun(?INFLIGHT_ITEM(Ref, SeqNo, BatchOrQuery, IsRetriable, _AsyncWorkerMRef)) when
-                IsRetriable =:= true
+                IsRetriable
             ->
                 {Ref, SeqNo, BatchOrQuery}
             end

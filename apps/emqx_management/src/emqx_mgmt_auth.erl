@@ -299,7 +299,10 @@ do_authorize(HandlerInfo, Req, ApiKey, ApiSecret) ->
 %% Shared by authorize/4 so the set of API-key-rejecting endpoints has one definition.
 -spec is_api_key_allowed(map()) -> boolean().
 is_api_key_allowed(HandlerInfo) ->
-    not_allowed_resource(HandlerInfo) =:= false.
+    case not_allowed_resource(HandlerInfo) of
+        false -> true;
+        _ -> false
+    end.
 
 not_allowed_resource(#{module := emqx_dashboard_api, function := user}) ->
     {true, <<"users">>};

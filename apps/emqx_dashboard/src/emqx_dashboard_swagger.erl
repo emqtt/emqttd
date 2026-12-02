@@ -4,6 +4,8 @@
 
 -module(emqx_dashboard_swagger).
 
+-elvis([{elvis_style, no_invalid_dynamic_calls, #{ignore => [emqx_dashboard_swagger]}}]).
+
 -include_lib("typerefl/include/types.hrl").
 -include_lib("hocon/include/hoconsc.hrl").
 -include_lib("kernel/include/logger.hrl").
@@ -306,7 +308,7 @@ gen_api_schema_json_iodata(SchemaMod, SchemaInfo, Converter) ->
         #{},
         ApiSpec0
     ),
-    Components = lists:foldl(fun(M, Acc) -> maps:merge(M, Acc) end, #{}, Components0),
+    Components = lists:foldl(fun maps:merge/2, #{}, Components0),
     emqx_utils_json:encode_proplist(
         #{
             info => SchemaInfo,
@@ -1149,7 +1151,10 @@ is_hidden(Hocon) ->
     hocon_schema:is_hidden(Hocon, #{include_importance_up_from => ?IMPORTANCE_NO_DOC}).
 
 is_required(Hocon) ->
-    hocon_schema:field_schema(Hocon, required) =:= true.
+    case hocon_schema:field_schema(Hocon, required) of
+        true -> true;
+        _ -> false
+    end.
 
 fix_empty_props([]) ->
     #{};

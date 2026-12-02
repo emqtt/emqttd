@@ -4,6 +4,8 @@
 
 -module(emqx_dashboard_sso_saml_api).
 
+-elvis([{elvis_style, no_invalid_dynamic_calls, #{ignore => [emqx_dashboard_sso_saml_api]}}]).
+
 -behaviour(minirest_api).
 
 -include_lib("hocon/include/hoconsc.hrl").
