@@ -211,6 +211,19 @@ EOF
         echo "Error: cannot locate emqx_vars"
         exit 1
     fi
+    ## The install-info commands print paths of the installation without
+    ## a running node, and without variables from the caller's environment.
+    local root_dir erts_dir
+    root_dir="$(cd "$(dirname "$emqx_env_vars")/.." && pwd -P)"
+    if [ "$(env -u ERTS_DIR "${bin_dir}/emqx" 'root_dir')" != "$root_dir" ]; then
+        echo "ERROR: unexpected_root_dir"
+        exit 1
+    fi
+    erts_dir="$(env -u ERTS_DIR "${bin_dir}/emqx" 'ertspath')"
+    if [ "$(dirname "$erts_dir")" != "$root_dir" ] || [ ! -x "$erts_dir/bin/erl" ]; then
+        echo "ERROR: unexpected_ertspath: ${erts_dir}"
+        exit 1
+    fi
     if ! "${bin_dir}/emqx" 'start' 'help'; then
         echo "ERROR: failed_to_call_help_command"
         exit 1

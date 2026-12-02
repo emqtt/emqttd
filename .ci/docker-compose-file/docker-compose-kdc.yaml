@@ -1,7 +1,7 @@
 services:
   kdc:
     hostname: kdc.emqx.net
-    image:  ghcr.io/emqx/emqx-builder/6.3-6:1.19.1-28.4.1-13-ubuntu24.04
+    image:  ghcr.io/emqx/emqx-builder/6.3-7:1.19.1-28.4.1-13-ubuntu24.04
     container_name: kdc.emqx.net
     expose:
       - 88 # kdc
