@@ -91,6 +91,10 @@ parse_dashboard_role(Role) ->
 %% gap cannot grant a deliberately restricted user an endpoint nobody
 %% scoped.
 %%
+%% `$deny_api_key' keeps API keys out of login-only endpoints. It is not a
+%% scope that a login user can hold, so this check ignores it. A handler
+%% that declares only `$deny_api_key' follows the unmapped rule above.
+%%
 %% This differs from API keys: emqx_mgmt_auth:check_scopes/2 allows
 %% unmapped handlers even for a key with an explicit scope list. CT
 %% t_all_endpoints_covered_by_scopes guards against accidentally
@@ -135,7 +139,7 @@ serialize_role(#{?role := Role, ?namespace := Namespace}) when is_binary(Namespa
     <<"ns:", Namespace/binary, "::", Role/binary>>.
 
 check_login_user_scopes_strict(Username, HandlerInfo) ->
-    case emqx_mgmt_api_key_scopes:classify_handler(HandlerInfo) of
+    case classify_handler_for_login_user(HandlerInfo) of
         %% Explicitly public endpoint — allow regardless of scopes.
         public ->
             true;
@@ -156,6 +160,20 @@ check_login_user_scopes_strict(Username, HandlerInfo) ->
             %% holding any one of them grants access.
             Scopes = emqx_dashboard_admin:effective_scopes_of(Username),
             emqx_mgmt_api_key_scopes:any_scope_granted(Declared, Scopes)
+    end.
+
+%% `$deny_api_key' applies to API keys only. Drop it from the declared scopes,
+%% so that a handler declared only `$deny_api_key' is unmapped for a login
+%% user, instead of mapped to a scope that no user holds.
+classify_handler_for_login_user(HandlerInfo) ->
+    case emqx_mgmt_api_key_scopes:classify_handler(HandlerInfo) of
+        {scopes, Declared} ->
+            case [S || S <- Declared, not emqx_mgmt_api_key_scopes:is_deny_api_key_scope(S)] of
+                [] -> not_found;
+                Scopes -> {scopes, Scopes}
+            end;
+        Other ->
+            Other
     end.
 
 parse_role(Type, Role0) ->
@@ -206,34 +224,32 @@ do_check_rbac(#{?role := ?ROLE_SUPERUSER, ?namespace := ?global_ns}, _, _) ->
     %% Global administrator
     true;
 do_check_rbac(#{?namespace := Namespace}, _, ?CLIENTS_API(get, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == mqueue_msgs orelse Fn == inflight_msgs)
+    is_binary(Namespace), Fn == mqueue_msgs;
+    is_binary(Namespace), Fn == inflight_msgs
 ->
     %% Whole-endpoint visibility policy belongs in RBAC. These endpoints
     %% expose MQTT payloads for arbitrary clients and cannot be safely scoped
     %% by a generic route filter.
     {error, <<"Per-client message endpoints are not available to namespaced users">>};
 do_check_rbac(#{?namespace := Namespace}, _, ?RETAINER_API(_, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == '/messages' orelse Fn == with_topic_warp)
+    is_binary(Namespace), Fn == '/messages';
+    is_binary(Namespace), Fn == with_topic_warp
 ->
     %% The retained message store is global. Listing, fetching, or deleting by
     %% topic would expose or mutate messages outside the caller's namespace.
     {error, <<"Retained message endpoints are not available to namespaced users">>};
 do_check_rbac(#{?namespace := Namespace}, _, ?DELAYED_API(_, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == delayed_messages orelse
-            Fn == delayed_message orelse
-            Fn == delayed_message_topic)
+    is_binary(Namespace), Fn == delayed_messages;
+    is_binary(Namespace), Fn == delayed_message;
+    is_binary(Namespace), Fn == delayed_message_topic
 ->
     %% Delayed message records are global and include MQTT payloads. Keep the
     %% coarse global-only endpoint decision here; filters should resolve or
     %% validate a namespace, not define the static RBAC surface.
     {error, <<"Delayed message endpoints are not available to namespaced users">>};
 do_check_rbac(#{?namespace := Namespace}, _, ?FT_API(get, Fn)) when
-    is_binary(Namespace) andalso
-        (Fn == '/file_transfer/files' orelse
-            Fn == '/file_transfer/files/:clientid/:fileid')
+    is_binary(Namespace), Fn == '/file_transfer/files';
+    is_binary(Namespace), Fn == '/file_transfer/files/:clientid/:fileid'
 ->
     %% The File Transfer store is global and holds client-uploaded file content.
     %% Listing or downloading would expose files uploaded outside the caller's
@@ -251,7 +267,7 @@ do_check_rbac(#{?namespace := Namespace}, _, ?AUDIT_API(get, audit)) when
     %% caller's namespace.
     {error, <<"The audit log is not available to namespaced users">>};
 do_check_rbac(ActorContext, _, ?PLUGINS_API(get, Fn)) when
-    (Fn == plugin_config orelse Fn == download_plugin_config)
+    Fn == plugin_config; Fn == download_plugin_config
 ->
     case ActorContext of
         #{?namespace := Namespace} when is_binary(Namespace) ->
@@ -263,7 +279,7 @@ do_check_rbac(ActorContext, _, ?PLUGINS_API(get, Fn)) when
             {error, <<"Plugin configuration is only available to the global administrator">>}
     end;
 do_check_rbac(#{?role := Role}, Req, ?CONFIGS_API(get, configs)) when
-    Role == ?ROLE_SUPERUSER orelse Role == ?ROLE_VIEWER
+    Role == ?ROLE_SUPERUSER; Role == ?ROLE_VIEWER
 ->
     %% `GET /configs' negotiated to `text/plain' is the HOCON export that pairs with
     %% `PUT /configs'. It is not fully redacted, so only the global administrator
@@ -407,9 +423,9 @@ do_check_rbac(
 do_check_rbac(
     #{?role := ?ROLE_SUPERUSER, ?namespace := Namespace}, _Req, ?AUTHN_API(_, Fn)
 ) when
-    is_binary(Namespace) andalso
-        (Fn == authenticator_users orelse Fn == authenticator_user orelse
-            Fn == authenticator_user_password_rotate)
+    is_binary(Namespace), Fn == authenticator_users;
+    is_binary(Namespace), Fn == authenticator_user;
+    is_binary(Namespace), Fn == authenticator_user_password_rotate
 ->
     %% Authentication management.
     %%

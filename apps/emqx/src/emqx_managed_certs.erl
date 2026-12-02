@@ -14,7 +14,8 @@
     merge_ca_certs/3,
     delete_ca_cert/3,
     install_files/3,
-    find_references/2
+    find_references/2,
+    ensure_private_file_modes/0
 ]).
 
 %% RPC targets (v1)
@@ -43,6 +44,7 @@
 
 -include("emqx_managed_certs.hrl").
 -include("emqx_config.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -define(path, path).
 
@@ -51,6 +53,9 @@
 -define(FILENAME_CA, "ca.pem").
 -define(FILENAME_ACC_KEY, "acc-key.pem").
 -define(FILENAME_KEY_PASSWORD, "key-password").
+
+%% Owner read and write only, for a file that holds private material.
+-define(PRIVATE_MODE, 8#600).
 
 -define(BPAPI, emqx_managed_certs).
 
@@ -467,11 +472,14 @@ write_files_staged(Dir, Namespace, BundleName, Files) ->
             Path = filename:join(Dir, filename:basename(filename(Namespace, BundleName, Kind))),
             case has_contents(Path, Contents) of
                 true ->
-                    Acc;
+                    case ensure_kind_mode(Kind, Path) of
+                        ok -> Acc;
+                        {error, _} = Error -> Acc#{Kind => {Path, undefined, Error}}
+                    end;
                 false ->
                     Tmp = tmp_filename(Path),
                     %% `sync': the content is on disk before the rename makes it visible.
-                    Acc#{Kind => {Path, Tmp, file:write_file(Tmp, Contents, [sync])}}
+                    Acc#{Kind => {Path, Tmp, write_file(Kind, Tmp, Contents)}}
             end
         end,
         #{},
@@ -481,9 +489,15 @@ write_files_staged(Dir, Namespace, BundleName, Files) ->
         Failed when map_size(Failed) =:= 0 ->
             rename_staged(maps:to_list(Staged), #{});
         Failed ->
-            maps:foreach(fun(_Kind, {_Path, Tmp, _Res}) -> _ = file:delete(Tmp) end, Staged),
+            maps:foreach(fun(_Kind, {_Path, Tmp, _Res}) -> delete_staged(Tmp) end, Staged),
             {error, maps:map(fun(_Kind, {_Path, _Tmp, Res}) -> Res end, Failed)}
     end.
+
+delete_staged(undefined) ->
+    ok;
+delete_staged(Tmp) ->
+    _ = file:delete(Tmp),
+    ok.
 
 %% A file that already holds `Contents' is not written again, so a repeated
 %% write does not change the file or its modification time.
@@ -510,6 +524,36 @@ rename_staged([{Kind, {Path, Tmp, ok}} | Rest], Errors) ->
 tmp_filename(Path) ->
     %% `Path' may be a binary: build the temporary name without assuming a list.
     iolist_to_binary([Path, ".tmp.", binary:encode_hex(crypto:strong_rand_bytes(8))]).
+
+-doc """
+Sets the owner-only mode on the private files of every managed bundle on this
+node: the key, the key password and the account key.
+
+An upload sets the mode when it writes the file. This function is for the files
+that got the default mode in another way: files written by an earlier release,
+and files that a node copied from another node when it joined the cluster. The
+files are local, so run it on each node:
+
+    emqx eval 'emqx_managed_certs:ensure_private_file_modes().'
+
+Returns the files whose mode could not be changed, with the reason.
+""".
+-spec ensure_private_file_modes() -> ok | {error, #{file:filename() => file:posix()}}.
+ensure_private_file_modes() ->
+    Failed = lists:foldl(
+        fun(Path, Acc) ->
+            case ensure_private_mode(Path) of
+                ok -> Acc;
+                {error, Reason} -> Acc#{Path => Reason}
+            end
+        end,
+        #{},
+        private_files()
+    ),
+    case map_size(Failed) > 0 of
+        true -> {error, Failed};
+        false -> ok
+    end.
 
 %%------------------------------------------------------------------------------
 %% RPC Targets
@@ -556,6 +600,59 @@ delete_bundle_v1(Namespace, BundleName) ->
 %%------------------------------------------------------------------------------
 %% Internal fns
 %%------------------------------------------------------------------------------
+
+write_file(Kind, Path, Contents) ->
+    case is_private(Kind) of
+        true -> write_private_file(Path, Contents);
+        false -> file:write_file(Path, Contents, [sync])
+    end.
+
+%% Set the mode before writing the staged file's contents.
+write_private_file(Path, Contents) ->
+    maybe
+        {ok, Fd} ?= file:open(Path, [write, raw, binary, sync]),
+        try
+            maybe
+                ok ?= file:change_mode(Path, ?PRIVATE_MODE),
+                file:write(Fd, Contents)
+            end
+        after
+            _ = file:close(Fd)
+        end
+    end.
+
+is_private(?FILE_KIND_KEY) -> true;
+is_private(?FILE_KIND_ACC_KEY) -> true;
+is_private(?FILE_KIND_KEY_PASSWORD) -> true;
+is_private(_Kind) -> false.
+
+ensure_kind_mode(Kind, Path) ->
+    case is_private(Kind) of
+        true -> ensure_private_mode(Path);
+        false -> ok
+    end.
+
+%% The private files of every bundle, global and namespaced.
+private_files() ->
+    DataDir = emqx:data_dir(),
+    BundleDirs = ["certs2/global/*", "certs2/ns/*/*"],
+    Names = [?FILENAME_KEY, ?FILENAME_ACC_KEY, ?FILENAME_KEY_PASSWORD],
+    %% The pattern is relative, so a special character in the data directory
+    %% path is not taken as a wildcard.
+    [
+        filename:join(DataDir, Rel)
+     || BundleDir <- BundleDirs,
+        Name <- Names,
+        Rel <- filelib:wildcard(filename:join(BundleDir, Name), DataDir)
+    ].
+
+ensure_private_mode(Path) ->
+    case file:read_file_info(Path) of
+        {ok, #file_info{type = regular, mode = Mode}} when Mode band 8#7777 =/= ?PRIVATE_MODE ->
+            file:change_mode(Path, ?PRIVATE_MODE);
+        _ ->
+            ok
+    end.
 
 filename(Namespace, BundleName, ?FILE_KIND_KEY) ->
     filename:join(dir(Namespace, BundleName), ?FILENAME_KEY);
