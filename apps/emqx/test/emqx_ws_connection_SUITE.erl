@@ -409,6 +409,22 @@ t_websocket_handle_packet_order(_) ->
         iolist_to_binary(emqx_frame:serialize(?PUBREC_PACKET(2)))
     ).
 
+-doc """
+The parser stops at a DISCONNECT and does not parse the data after it in the
+same WebSocket message: a valid PUBLISH is not returned, and a malformed
+SUBSCRIBE does not give a frame error.
+""".
+t_parse_incoming_stops_at_disconnect(_) ->
+    Data = iolist_to_binary([
+        emqx_frame:serialize(?DISCONNECT_PACKET()),
+        emqx_frame:serialize(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<"after">>)),
+        <<16#82, 16#06, 16#00, 16#01, 16#00, 16#01, $t, 16#03>>
+    ]),
+    ?assertMatch(
+        {[?PACKET(?DISCONNECT)], _},
+        ?ws_conn:parse_incoming(Data, [], st_after_connect())
+    ).
+
 %% The first frame marks the connection as active, which arms the hibernate
 %% timer. The frames themselves are ignored, so handling another one leaves the
 %% state as it is.
@@ -422,6 +438,21 @@ t_websocket_handle_pong(_) ->
 
 t_websocket_handle_bad_frame(_) ->
     {[{shutdown, unexpected_ws_frame}], _St} = ?ws_conn:websocket_handle({badframe, <<>>}, st()).
+
+-doc """
+A text frame closes the connection, because MQTT packets must be in binary frames.
+The client causes it, so the log is at the debug level, not an error.
+""".
+t_websocket_handle_text_frame_log(_) ->
+    St = st(),
+    SendTextFrame = fun() ->
+        {[{shutdown, unexpected_ws_frame}], _} = ?ws_conn:websocket_handle({text, <<"hi">>}, St)
+    end,
+    Capture = fun(Level) ->
+        [R || #{frame := text} = R <- emqx_cth_log_capture:capture(Level, SendTextFrame)]
+    end,
+    ?assertEqual([], Capture(info)),
+    ?assertMatch([#{msg := "unexpected_frame"}], Capture(debug)).
 
 t_websocket_info_call(_) ->
     From = {make_ref(), self()},

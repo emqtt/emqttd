@@ -7,6 +7,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
+-include_lib("kernel/include/file.hrl").
 -include_lib("emqx/include/asserts.hrl").
 -include("emqx_config.hrl").
 
@@ -39,9 +40,77 @@ mk_managed_certs_struct(?global_ns, Bundle) ->
 mk_managed_certs_struct(Ns, Bundle) when is_binary(Ns) ->
     #{<<"namespace">> => Ns, <<"bundle_name">> => Bundle}.
 
+file_mode(Path) ->
+    {ok, #file_info{mode = Mode}} = file:read_file_info(Path),
+    Mode band 8#7777.
+
+%% Writes a file with the mode that the process umask gives, as a release
+%% before the owner-only mode did.
+write_file_with_default_mode(Path, Contents) ->
+    ok = filelib:ensure_dir(Path),
+    ok = file:write_file(Path, Contents),
+    %% The default mode is wider than owner-only, unless the umask hides it.
+    ok = file:change_mode(Path, 8#644).
+
 %%------------------------------------------------------------------------------
 %% Test cases
 %%------------------------------------------------------------------------------
+
+-doc """
+Verifies that the key, the account key and the key password are written with
+mode 0600, also when the file they replace has a wider mode, and that the
+chain and the CA file get the default mode.
+""".
+t_private_files_owner_only(_TCConfig) ->
+    Ns = <<"ns1">>,
+    Bundle = <<"private_mode">>,
+    Dir = emqx_managed_certs:dir(Ns, Bundle),
+    KeyPath = filename:join(Dir, "key.pem"),
+    write_file_with_default_mode(KeyPath, <<"old key">>),
+    Files = #{
+        key => <<"key">>,
+        acc_key => <<"account key">>,
+        key_password => <<"secret">>,
+        chain => <<"chain">>,
+        ca => <<"ca">>
+    },
+    ?assertEqual(ok, emqx_managed_certs:add_managed_files_v1(Ns, Bundle, Files)),
+    ?assertEqual(8#600, file_mode(KeyPath)),
+    ?assertEqual(8#600, file_mode(filename:join(Dir, "acc-key.pem"))),
+    ?assertEqual(8#600, file_mode(filename:join(Dir, "key-password"))),
+    ?assertEqual({ok, <<"key">>}, file:read_file(KeyPath)),
+    Reference = filename:join(Dir, "reference"),
+    ok = file:write_file(Reference, <<"reference">>),
+    DefaultMode = file_mode(Reference),
+    ?assertEqual(DefaultMode, file_mode(filename:join(Dir, "chain.pem"))),
+    ?assertEqual(DefaultMode, file_mode(filename:join(Dir, "ca.pem"))),
+    ok.
+
+-doc """
+Verifies that the boot-time pass sets mode 0600 on the private files of every
+bundle, global and namespaced, and leaves the other files as they are.
+""".
+t_ensure_private_file_modes(_TCConfig) ->
+    GlobalDir = emqx_managed_certs:dir(?global_ns, <<"bundle_g">>),
+    NsDir = emqx_managed_certs:dir(<<"ns2">>, <<"bundle_ns">>),
+    Private = [
+        filename:join(GlobalDir, "key.pem"),
+        filename:join(NsDir, "key.pem"),
+        filename:join(NsDir, "acc-key.pem"),
+        filename:join(NsDir, "key-password")
+    ],
+    Public = [
+        filename:join(GlobalDir, "chain.pem"),
+        filename:join(NsDir, "ca.pem")
+    ],
+    lists:foreach(
+        fun(Path) -> write_file_with_default_mode(Path, <<"content">>) end,
+        Private ++ Public
+    ),
+    ?assertEqual(ok, emqx_managed_certs:ensure_private_file_modes()),
+    lists:foreach(fun(Path) -> ?assertEqual(8#600, file_mode(Path), Path) end, Private),
+    lists:foreach(fun(Path) -> ?assertEqual(8#644, file_mode(Path), Path) end, Public),
+    ok.
 
 t_find_references(_TCConfig) ->
     Ns1 = <<"ns1">>,

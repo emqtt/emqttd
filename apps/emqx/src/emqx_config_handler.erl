@@ -365,7 +365,8 @@ check_and_save_configs(ConfInfo, NewRawConf, OverrideConf, Opts) ->
     } = ConfInfo,
     Schema = schema(SchemaModule, ConfKeyPath),
     Kind = maps:get(kind, ClusterRPCOpts, ?KIND_INITIATE),
-    {AppEnvs, NewConf} = emqx_config:check_config(Schema, NewRawConf),
+    CheckOpts = check_opts(ConfInfo#conf_info.namespace, Kind),
+    {AppEnvs, NewConf} = emqx_config:check_config(Schema, NewRawConf, CheckOpts),
     OldConf = get_root(ConfKeyPath, ConfInfo#conf_info.namespace),
     PostUpCtx = #{old_conf => OldConf, new_conf => NewConf, app_envs => AppEnvs},
     case do_post_config_update(ConfInfo, PostUpCtx) of
@@ -378,6 +379,13 @@ check_and_save_configs(ConfInfo, NewRawConf, OverrideConf, Opts) ->
         {error, _} = Error ->
             Error
     end.
+
+%% The node that starts an update applies the namespace rules. A replica saves what the
+%% initiating node accepted.
+check_opts(Namespace, ?KIND_INITIATE) ->
+    emqx_schema_secret:check_opts(Namespace);
+check_opts(_Namespace, _Kind) ->
+    #{}.
 
 post_update_ok(
     #conf_info{namespace = ?global_ns} = ConfInfo,
