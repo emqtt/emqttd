@@ -251,12 +251,24 @@ on_run_level(RestSpecs) ->
         ),
         case {Action, Level} of
             {enter, ?emqx_rl_boot} ->
-                Result = ?tp_span(
-                    info,
-                    test_starting_business_apps,
-                    #{node => node(), specs => RestSpecs, peers => classy:nodes(all)},
-                    unsafe_start_appspecs(RestSpecs)
-                ),
+                Result =
+                    try
+                        ?tp_span(
+                            info,
+                            test_starting_business_apps,
+                            #{node => node(), specs => RestSpecs, peers => classy:nodes(all)},
+                            unsafe_start_appspecs(RestSpecs)
+                        )
+                    catch
+                        Class:Reason:Stacktrace ->
+                            ?tp(error, test_starting_business_apps_failed, #{
+                                class => Class, reason => Reason, stacktrace => Stacktrace
+                            }),
+                            {error, {Class, Reason, Stacktrace}}
+                    end,
+                %% This must be set even when the applications fail to start:
+                %% classy swallows hook exceptions, so otherwise the testcase
+                %% process would wait for the result forever.
                 optvar:set(?rest_started, Result);
             {leave, ?emqx_rl_boot} ->
                 maybe
@@ -285,6 +297,8 @@ wait_business_apps(Timeout) ->
             ok;
         {ok, {error, stopping}} ->
             exit(cth_suite_boot_aborted);
+        {ok, {error, Reason}} ->
+            exit({cth_suite_boot_failed, Reason});
         timeout when Timeout =:= 0 ->
             %% Handle cases when apps are started async-ly, e.g. in
             %% cluster suites:
