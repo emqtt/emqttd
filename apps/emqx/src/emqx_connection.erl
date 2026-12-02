@@ -750,8 +750,8 @@ maybe_raise_exception(#{
     stacktrace := Stacktrace
 }) ->
     %% proc_lib copies the mailbox to the crash report, and the pending
-    %% messages can hold payloads.
-    ok = emqx_utils_scrub:drop_mailbox(),
+    %% messages can hold payloads. Leave a count of them per kind instead.
+    ok = emqx_utils_scrub:mailbox(),
     erlang:raise(Exception, Context, Stacktrace);
 maybe_raise_exception({shutdown, normal}) ->
     ok;

@@ -109,12 +109,26 @@ real_exception_test() ->
             assert_no_secret(Scrubbed)
     end.
 
-drop_mailbox_test() ->
+mailbox_test() ->
     self() ! {deliver, <<"t">>, ?SECRET},
+    self() ! {timeout, make_ref(), keepalive},
     self() ! {deliver, <<"t">>, ?SECRET},
-    ?assertEqual(ok, emqx_utils_scrub:drop_mailbox()),
-    ?assertEqual({message_queue_len, 0}, process_info(self(), message_queue_len)),
-    ?assertEqual(ok, emqx_utils_scrub:drop_mailbox()).
+    self() ! stop,
+    self() ! {<<"not an atom">>, ?SECRET},
+    self() ! {},
+    self() ! ?SECRET,
+    ?assertEqual(ok, emqx_utils_scrub:mailbox()),
+    ?assertEqual(
+        {messages, [{dropped_messages, #{deliver => 2, timeout => 1, stop => 1, other => 3}}]},
+        process_info(self(), messages)
+    ),
+    receive
+        {dropped_messages, _} -> ok
+    end.
+
+empty_mailbox_test() ->
+    ?assertEqual(ok, emqx_utils_scrub:mailbox()),
+    ?assertEqual({messages, []}, process_info(self(), messages)).
 
 assert_no_secret(Term) ->
     Printed = iolist_to_binary(io_lib:format("~0p", [Term])),

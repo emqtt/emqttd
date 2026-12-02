@@ -20,7 +20,7 @@ here keep what is needed to find the failing clause and drop the data:
 A map key is treated like a value. Keys that become equal are merged.
 """.
 
--export([term/1, stacktrace/1, drop_mailbox/0]).
+-export([term/1, stacktrace/1, mailbox/0]).
 
 -define(DEPTH, 4).
 -define(WIDTH, 16).
@@ -43,24 +43,37 @@ stacktrace(NotStacktrace) ->
     term(NotStacktrace).
 
 -doc """
-Drop the messages that are in the mailbox of the calling process now.
+Replace the messages in the mailbox of the calling process with a summary of
+them: one `{dropped_messages, Counts}` message, where `Counts` maps a message
+kind to the number of dropped messages of that kind. An empty mailbox stays
+empty.
 
-`proc_lib` copies the mailbox to the crash report. Call this function in a
-process that is about to exit with an exception, when the pending messages can
-hold client data. These messages are lost with the process in any case.
+The kind of a message is the message itself when it is an atom, its first
+element when it is a tuple that starts with an atom, and `other` in all other
+cases.
+
+`proc_lib` copies the mailbox to the crash report. Call this function once in
+a process that is about to exit with an exception, when the pending messages
+can hold client data. These messages are lost with the process in any case.
 """.
--spec drop_mailbox() -> ok.
-drop_mailbox() ->
-    {message_queue_len, Len} = process_info(self(), message_queue_len),
-    drop_messages(Len).
+-spec mailbox() -> ok.
+mailbox() ->
+    Counts = drop_messages(#{}),
+    _ = map_size(Counts) > 0 andalso (self() ! {dropped_messages, Counts}),
+    ok.
 
-drop_messages(0) ->
-    ok;
-drop_messages(N) ->
+drop_messages(Counts) ->
     receive
-        _ -> drop_messages(N - 1)
-    after 0 -> ok
+        Message ->
+            Kind = message_kind(Message),
+            drop_messages(maps:update_with(Kind, fun(N) -> N + 1 end, 1, Counts))
+    after 0 ->
+        Counts
     end.
+
+message_kind(Message) when is_atom(Message) -> Message;
+message_kind(Message) when is_atom(element(1, Message)) -> element(1, Message);
+message_kind(_Message) -> other.
 
 frame({M, F, Args, Location}) when is_atom(M), is_atom(F), is_list(Args), is_list(Location) ->
     {M, F, [term(Arg) || Arg <- Args], location(Location)};

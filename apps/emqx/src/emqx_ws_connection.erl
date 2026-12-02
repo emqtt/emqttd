@@ -442,15 +442,15 @@ websocket_close(Reason, State) ->
 terminate(Reason, _Req, #state{channel = Channel}) ->
     ?TRACE("SOCKET", "websocket_terminated", #{reason => Reason}),
     _ = emqx_channel:terminate(Reason, Channel),
-    drop_mailbox_on_crash(Reason);
+    scrub_mailbox_on_crash(Reason);
 terminate(_Reason, _Req, _UnExpectedState) ->
     ok.
 
 %% After a crash, proc_lib copies the mailbox to the crash report, and the
-%% pending messages can hold payloads.
-drop_mailbox_on_crash({crash, _Class, _Reason}) ->
-    emqx_utils_scrub:drop_mailbox();
-drop_mailbox_on_crash(_Reason) ->
+%% pending messages can hold payloads. Leave a count of them per kind instead.
+scrub_mailbox_on_crash({crash, _Class, _Reason}) ->
+    emqx_utils_scrub:mailbox();
+scrub_mailbox_on_crash(_Reason) ->
     ok.
 
 -compile({inline, [commands/1]}).
