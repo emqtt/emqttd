@@ -538,7 +538,7 @@ When the file matches no pattern, EMQX does not read it. The secret is then empt
 Nothing clears this alarm automatically. Find the denied reads in the error log, fix the cause, then deactivate the alarm manually.
 
 Two more rules do not depend on this setting. They also write the error log and raise the alarm:
-- A connector, an action or a source in a namespace does not read `file://` secrets.
+- A connector, an action or a source in a namespace does not read `file://` secrets. The config of a namespace does not accept such a secret, so this rule applies to a secret that an earlier version saved.
 - The file that `node.cookie` points to is never read as a secret.
 
 A connectivity test of a connector, an action or a source does not run with an empty secret. It fails with an error that gives the reason.
