@@ -115,6 +115,17 @@ get_prometheus_stats(Mode) ->
             {Status, Response}
     end.
 
+get_namespaced_stats(Mode) ->
+    QueryString = uri_string:compose_query([{"mode", atom_to_binary(Mode)}]),
+    URL = emqx_mgmt_api_test_util:api_path(["prometheus", "namespaced_stats"]),
+    emqx_mgmt_api_test_util:simple_request(#{
+        method => get,
+        url => URL,
+        extra_headers => [],
+        query_params => QueryString,
+        auth_header => {"no", "auth"}
+    }).
+
 parse_prometheus(RawData) ->
     lists:foldl(
         fun
@@ -359,6 +370,57 @@ t_listener_accept_result_mixed_version(TCConfig) ->
     wait_prometheus_version(Nodes, 4),
     ?assertNotEqual(#{}, accept_result_points(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
     ?assertNotEqual(#{}, accept_result_points(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
+    ok.
+
+-doc """
+While a node announces `emqx_prometheus` BPAPI version 3, nodes leave the
+stats and message metrics added with version 4 out of the data they send to
+each other, so the older node can still aggregate it. The `node` mode keeps
+them, and the aggregated and unaggregated scrapes of `/prometheus/stats` and
+`/prometheus/namespaced_stats` still succeed. The metrics return after every
+node supports version 4.
+""".
+t_v4_metrics_mixed_version(TCConfig) ->
+    [N1, N2] =
+        Nodes = mk_cluster(
+            ?FUNCTION_NAME,
+            #{
+                n => 2,
+                prometheus_conf =>
+                    "prometheus { enable_basic_auth = false,"
+                    " namespaced_metrics_limiter.rate = infinity }"
+            },
+            TCConfig
+        ),
+    ok = announce_prometheus_version(N2, 3),
+    wait_prometheus_version(Nodes, 3),
+    Fetch = fun(Mode) ->
+        {_, #{stats_data := Stats, emqx_message_data := Messages}} = ?ON(
+            N1, emqx_prometheus:fetch_from_local_node(Mode)
+        ),
+        {_, #{message_data_ns := MessagesNs}} = ?ON(
+            N1, emqx_prometheus:fetch_namespaced_metrics_v1(all, Mode)
+        ),
+        #{
+            disconnected_sessions => is_map_key(emqx_disconnected_sessions_count, Stats),
+            rejected => is_map_key(emqx_messages_rejected_quota_exceeded, Messages),
+            rejected_ns => is_map_key(emqx_messages_rejected_quota_exceeded, MessagesNs)
+        }
+    end,
+    None = #{disconnected_sessions => false, rejected => false, rejected_ns => false},
+    All = #{disconnected_sessions => true, rejected => true, rejected_ns => true},
+    ?assertEqual(None, Fetch(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+    ?assertEqual(None, Fetch(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
+    ?assertEqual(All, Fetch(?PROM_DATA_MODE__NODE)),
+    %% The scrapes collect only the keys that the nodes send.
+    ?assertMatch({200, _}, get_prometheus_stats(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+    ?assertMatch({200, _}, get_prometheus_stats(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
+    ?assertMatch({200, _}, get_namespaced_stats(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+    ?assertMatch({200, _}, get_namespaced_stats(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
+    ok = announce_prometheus_version(N2, 4),
+    wait_prometheus_version(Nodes, 4),
+    ?assertEqual(All, Fetch(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+    ?assertEqual(All, Fetch(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
     ok.
 
 -doc """
