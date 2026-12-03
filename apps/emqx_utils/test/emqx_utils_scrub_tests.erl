@@ -74,7 +74,9 @@ stacktrace_test() ->
         {mod_a, fun_a, [#{payload => ?SECRET}, 1], [
             {file, "mod_a.erl"}, {line, 10}, {error_info, #{cause => ?SECRET}}
         ]},
-        {mod_b, fun_b, 2, [{file, "mod_b.erl"}, {line, 20}]},
+        %% The runtime puts arguments only in the top frame,
+        %% but `erlang:raise/3` accepts them in any frame.
+        {mod_b, fun_b, [?SECRET, 2], [{file, "mod_b.erl"}, {line, 20}]},
         {mod_c, fun_c, 0, []}
     ],
     Scrubbed = emqx_utils_scrub:stacktrace(Stacktrace),
@@ -83,7 +85,7 @@ stacktrace_test() ->
             {mod_a, fun_a, [#{payload => <<"...(14 bytes)">>}, 1], [
                 {file, "mod_a.erl"}, {line, 10}
             ]},
-            {mod_b, fun_b, 2, [{file, "mod_b.erl"}, {line, 20}]},
+            {mod_b, fun_b, [<<"...(14 bytes)">>, 2], [{file, "mod_b.erl"}, {line, 20}]},
             {mod_c, fun_c, 0, []}
         ],
         Scrubbed

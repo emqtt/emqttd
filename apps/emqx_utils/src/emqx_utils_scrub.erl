@@ -33,6 +33,13 @@ term(Term) ->
 -doc """
 Reduce the arguments in each stack frame to their shape. Of the location only
 the file and the line are kept.
+
+The runtime puts an argument list only in the top frame, and the frames below
+it hold an arity. Every frame is checked all the same, so that the result does
+not depend on that: a stacktrace that is passed to `erlang:raise/3` can be
+built by hand, with arguments in any frame. The cost is one pattern match for
+each frame, and a stacktrace from the runtime has at most `backtrace_depth`
+frames.
 """.
 -spec stacktrace(term()) -> term().
 stacktrace([Frame | Rest]) ->
@@ -84,6 +91,10 @@ frame({M, F, Arity, Location}) when
 frame(NotFrame) ->
     term(NotFrame).
 
+%% Keep `file` and `line` only. A frame can also hold `error_info`, which is
+%% dropped for two reasons. Its `cause` can be any term. And
+%% `erl_error:format_exception/3` uses it to describe the failing arguments
+%% of the frame, which are placeholders by now.
 location(Location) ->
     [Item || {Key, _} = Item <- Location, Key =:= file orelse Key =:= line].
 
