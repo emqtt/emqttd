@@ -25,7 +25,7 @@
 ]).
 
 -export([open_ports_check/0]).
--export([mria_lb_discover/0, mria_lb_custom_info/0, mria_lb_custom_info_check/1]).
+-export([mria_lb_custom_info/0, mria_lb_custom_info_check/1]).
 
 -ifdef(TEST).
 -export([create_plan/0]).
@@ -364,11 +364,6 @@ mria_lb_custom_info_check(undefined) ->
     false;
 mria_lb_custom_info_check(OtherVsn) ->
     get_emqx_vsn() =:= OtherVsn.
-
-%% Forward classy autocluster results to mria
-%% TODO: integrate mria directly with classy?
-mria_lb_discover() ->
-    classy:nodes(connected).
 
 on_node_classify(#{emqx := #{vsn := Vsn}}) ->
     MyVsn = get_emqx_vsn(),
