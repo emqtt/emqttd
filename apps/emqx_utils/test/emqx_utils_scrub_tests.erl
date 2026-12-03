@@ -111,26 +111,98 @@ real_exception_test() ->
             assert_no_secret(Scrubbed)
     end.
 
-mailbox_test() ->
-    self() ! {deliver, <<"t">>, ?SECRET},
-    self() ! {timeout, make_ref(), keepalive},
-    self() ! {deliver, <<"t">>, ?SECRET},
-    self() ! stop,
-    self() ! {<<"not an atom">>, ?SECRET},
-    self() ! {},
-    self() ! ?SECRET,
-    ?assertEqual(ok, emqx_utils_scrub:mailbox()),
-    ?assertEqual(
-        {messages, [{dropped_messages, #{deliver => 2, timeout => 1, stop => 1, other => 3}}]},
-        process_info(self(), messages)
+crash_report_filter_test() ->
+    Event = fun(Crasher) ->
+        Report = #{label => {proc_lib, crash}, report => [Crasher, [{neighbour, [{pid, self()}]}]]},
+        #{level => error, msg => {report, Report}, meta => #{pid => self()}}
+    end,
+    Filtered = emqx_utils_scrub:crash_report_filter(
+        Event([
+            {pid, self()},
+            {error_info, {error, {badmatch, ?SECRET}, []}},
+            {message_queue_len, 7},
+            {messages, [
+                {deliver, <<"t">>, ?SECRET},
+                {timeout, make_ref(), keepalive},
+                {deliver, <<"t">>, ?SECRET},
+                stop,
+                {<<"not an atom">>, ?SECRET},
+                {},
+                ?SECRET
+            ]},
+            {links, []},
+            {dictionary, [{{cache, ?SECRET}, allow}, {will, #{payload => ?SECRET}}, {count, 3}]},
+            {trap_exit, false}
+        ]),
+        []
     ),
-    receive
-        {dropped_messages, _} -> ok
-    end.
+    ?assertEqual(
+        Event([
+            {pid, self()},
+            %% The exception is not the business of the filter.
+            {error_info, {error, {badmatch, ?SECRET}, []}},
+            {message_queue_len, 7},
+            {messages, #{deliver => 2, timeout => 1, stop => 1, other => 3}},
+            {links, []},
+            {dictionary, [
+                {{cache, <<"...(14 bytes)">>}, allow},
+                {will, #{payload => <<"...(14 bytes)">>}},
+                {count, 3}
+            ]},
+            {trap_exit, false}
+        ]),
+        Filtered
+    ),
+    %% A second pass keeps the counts.
+    #{msg := {report, #{report := [Crasher | _]} = Report}} =
+        emqx_utils_scrub:crash_report_filter(Filtered, []),
+    ?assertEqual(
+        #{deliver => 2, timeout => 1, stop => 1, other => 3},
+        proplists:get_value(messages, Crasher)
+    ),
+    %% The report callback of `proc_lib` accepts the changed report.
+    Print = fun(Config) -> unicode:characters_to_binary(proc_lib:report_cb(Report, Config)) end,
+    Unlimited = #{depth => unlimited, chars_limit => unlimited},
+    lists:foreach(
+        fun(Config) ->
+            Printed = Print(Config),
+            ?assertNotEqual(nomatch, binary:match(Printed, <<"messages: #{">>), Printed),
+            ?assertNotEqual(nomatch, binary:match(Printed, <<"message_queue_len: 7">>), Printed)
+        end,
+        [Unlimited#{single_line => true}, Unlimited#{single_line => false}]
+    ),
+    ?assertMatch(<<_/binary>>, Print(#{depth => 10, chars_limit => 200, single_line => true})).
 
-empty_mailbox_test() ->
-    ?assertEqual(ok, emqx_utils_scrub:mailbox()),
-    ?assertEqual({messages, []}, process_info(self(), messages)).
+crash_report_filter_other_event_test() ->
+    Filter = fun(Msg) ->
+        emqx_utils_scrub:crash_report_filter(#{level => error, msg => Msg, meta => #{}}, [])
+    end,
+    ?assertEqual(ignore, Filter({report, #{msg => hello, payload => ?SECRET}})),
+    ?assertEqual(ignore, Filter({report, [{reason, ?SECRET}]})),
+    ?assertEqual(ignore, Filter({"~p", [?SECRET]})),
+    ?assertEqual(ignore, Filter({string, "hello"})).
+
+%% `logger` removes a filter that fails.
+crash_report_filter_odd_report_test() ->
+    Event = fun(Report) ->
+        #{
+            level => error,
+            msg => {report, #{label => {proc_lib, crash}, report => Report}},
+            meta => #{}
+        }
+    end,
+    Filter = fun(Report) -> emqx_utils_scrub:crash_report_filter(Event(Report), []) end,
+    ?assertEqual(ignore, Filter(not_a_list)),
+    ?assertEqual(ignore, Filter([])),
+    ?assertEqual(Event([not_a_list]), Filter([not_a_list])),
+    ?assertEqual(
+        Event([[{messages, not_a_list}, {dictionary, 1} | tail]]),
+        Filter([[{messages, not_a_list}, {dictionary, 1} | tail]])
+    ),
+    ?assertEqual(
+        Event([[{messages, #{a => 1, other => 1}}]]),
+        Filter([[{messages, [a, <<"b">> | c]}]])
+    ).
 
 assert_no_secret(Term) ->
     Printed = iolist_to_binary(io_lib:format("~0p", [Term])),

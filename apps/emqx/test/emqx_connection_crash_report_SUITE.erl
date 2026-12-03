@@ -54,14 +54,16 @@ report about the exit too.
 
 The exception reason and the stacktrace arguments hold the delivered message
 and the channel, which holds the will message. One more delivery waits in the
-mailbox at the time of the failure. No log event holds one of the three
-payloads. The crash report still shows the shape of the reason, and it shows
-a count of the dropped messages in place of the mailbox.
+mailbox at the time of the failure, and the process dictionary holds payloads
+too. No log event holds one of the three payloads. The crash report still
+shows the shape of the reason, and it shows the number of pending messages of
+each kind in place of the messages.
 """.
 t_crash_report_keeps_no_payload(Config) ->
     TestPid = self(),
     Ref = make_ref(),
     ok = meck:expect(emqx_channel, handle_deliver, fun(Delivers, Channel) ->
+        _ = erlang:put({?MODULE, ?PAYLOAD_1}, ?WILL_PAYLOAD),
         TestPid ! {Ref, delivering, self()},
         receive
             {Ref, crash} ->
@@ -88,21 +90,27 @@ t_crash_report_keeps_no_payload(Config) ->
     end),
     %% The crash report of the connection process is there,
     %% and it shows the shape of the reason.
-    CrashReports = [
-        Info
-     || #{msg := {report, #{label := {proc_lib, crash}, report := [Info | _]}}} <- Events,
+    CrashEvents = [
+        Event
+     || #{msg := {report, #{label := {proc_lib, crash}, report := [Info | _]}}} = Event <- Events,
         proplists:get_value(pid, Info) =:= ConnPid
     ],
-    ?assertMatch([_], CrashReports),
-    [CrashReport] = CrashReports,
+    ?assertMatch([_], CrashEvents),
+    [#{msg := {report, #{report := [CrashReport | _]} = Report}, meta := Meta}] = CrashEvents,
     ?assertMatch(
         {error, {test_crash, [_ | _], _}, [_ | _]},
         proplists:get_value(error_info, CrashReport)
     ),
-    ?assertMatch(
-        [{dropped_messages, #{deliver := 1}} | _],
-        proplists:get_value(messages, CrashReport)
+    ?assertMatch(#{deliver := 1}, proplists:get_value(messages, CrashReport)),
+    ?assert(proplists:get_value(message_queue_len, CrashReport) >= 1),
+    %% The report callback of `proc_lib` accepts the changed report.
+    #{report_cb := ReportCb} = Meta,
+    Printed = unicode:characters_to_binary(
+        ReportCb(Report, #{depth => unlimited, chars_limit => unlimited, single_line => true})
     ),
+    ct:pal("crash report:~n~ts", [Printed]),
+    ?assertNotEqual(nomatch, binary:match(Printed, <<"messages: #{">>), Printed),
+    ?assertEqual(nomatch, binary:match(Printed, ?PAYLOADS), Printed),
     %% The process that started the connection reports the exit as well.
     ?assert(length([E || E <- Events, mentions(E, ConnPid)]) >= 2, Events),
     lists:foreach(fun assert_no_payload/1, Events).

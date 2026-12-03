@@ -20,7 +20,7 @@ here keep what is needed to find the failing clause and drop the data:
 A map key is treated like a value. Keys that become equal are merged.
 """.
 
--export([term/1, stacktrace/1, mailbox/0]).
+-export([term/1, stacktrace/1, crash_report_filter/2]).
 
 -define(DEPTH, 4).
 -define(WIDTH, 16).
@@ -50,33 +50,53 @@ stacktrace(NotStacktrace) ->
     term(NotStacktrace).
 
 -doc """
-Replace the messages in the mailbox of the calling process with a summary of
-them: one `{dropped_messages, Counts}` message, where `Counts` maps a message
-kind to the number of dropped messages of that kind. An empty mailbox stays
-empty.
+A primary `logger` filter for the crash report that `proc_lib` writes when a
+process ends with an exception. It changes two fields of the report and
+passes on every other log event untouched:
+
+- `messages`, the pending messages of the process, becomes a map from a
+  message kind to the number of pending messages of that kind. The field
+  `message_queue_len` still gives the total;
+- `dictionary`, the process dictionary, is reduced by `term/1`.
 
 The kind of a message is the message itself when it is an atom, its first
 element when it is a tuple that starts with an atom, and `other` in all other
 cases.
 
-`proc_lib` copies the mailbox to the crash report. Call this function once in
-a process that is about to exit with an exception, when the pending messages
-can hold client data. These messages are lost with the process in any case.
-""".
--spec mailbox() -> ok.
-mailbox() ->
-    Counts = drop_messages(#{}),
-    _ = map_size(Counts) > 0 andalso (self() ! {dropped_messages, Counts}),
-    ok.
+The exception in `error_info` stays as it is: for most processes the reason
+is needed in full to find the cause. A process whose exception can hold
+client data reduces it before it raises, see `emqx_connection`. That also
+covers the report that its parent writes about the exit, which is not a
+`proc_lib` crash report.
 
-drop_messages(Counts) ->
-    receive
-        Message ->
-            Kind = message_kind(Message),
-            drop_messages(maps:update_with(Kind, fun(N) -> N + 1 end, 1, Counts))
-    after 0 ->
-        Counts
-    end.
+`logger` removes a filter that fails, so this function accepts a report of
+any form.
+""".
+-spec crash_report_filter(logger:log_event(), logger:filter_arg()) -> logger:filter_return().
+crash_report_filter(
+    #{
+        msg := {report, #{label := {proc_lib, crash}, report := [Crasher | Neighbours]} = Report}
+    } = Event,
+    _Arg
+) ->
+    Event#{msg := {report, Report#{report := [crasher(Crasher) | Neighbours]}}};
+crash_report_filter(_Event, _Arg) ->
+    ignore.
+
+crasher([{messages, Messages} | Rest]) when is_list(Messages) ->
+    [{messages, count_messages(Messages, #{})} | crasher(Rest)];
+crasher([{dictionary, Dictionary} | Rest]) ->
+    [{dictionary, term(Dictionary)} | crasher(Rest)];
+crasher([Item | Rest]) ->
+    [Item | crasher(Rest)];
+crasher(End) ->
+    End.
+
+count_messages([Message | Rest], Counts) ->
+    Kind = message_kind(Message),
+    count_messages(Rest, maps:update_with(Kind, fun(N) -> N + 1 end, 1, Counts));
+count_messages(_End, Counts) ->
+    Counts.
 
 message_kind(Message) when is_atom(Message) -> Message;
 message_kind(Message) when is_atom(element(1, Message)) -> element(1, Message);

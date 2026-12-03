@@ -20,11 +20,14 @@
 
 -include("logger.hrl").
 
+-define(CRASH_REPORT_FILTER, emqx_crash_report).
+
 %%--------------------------------------------------------------------
 %% Application callbacks
 %%--------------------------------------------------------------------
 
 start(_Type, _Args) ->
+    ok = add_crash_report_filter(),
     _ = emqx_config:create_tables(),
     ok = maybe_load_config(),
     ok = maybe_start_quicer(),
@@ -47,6 +50,17 @@ stop(_State) ->
     %% would survive until the next start, which matters most in tests, where
     %% the application starts and stops many times in one VM.
     ok = emqx_limiter_bucket_registry:delete_all_buckets().
+
+%% The crash report of a process holds its pending messages and its process
+%% dictionary, and both can hold client data. This filter reduces them, for
+%% every process of the node and for every log handler. It stays in place when
+%% the application stops, so that a late crash report gets the same treatment.
+add_crash_report_filter() ->
+    Filter = {fun emqx_utils_scrub:crash_report_filter/2, []},
+    case logger:add_primary_filter(?CRASH_REPORT_FILTER, Filter) of
+        ok -> ok;
+        {error, {already_exist, ?CRASH_REPORT_FILTER}} -> ok
+    end.
 
 -define(CONFIG_LOADER, config_loader).
 -define(DEFAULT_LOADER, emqx).
