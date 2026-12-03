@@ -552,13 +552,25 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
                 token = ReqToken
             },
             NChannel = ensure_connected(Channel0),
-            with_udp_proxy_decision(commit, call_session(handle_request, Msg, NChannel));
+            %% The channel is connected without a connection request. The
+            %% connection process writes the channel info on this event.
+            Result = with_connected_event(call_session(handle_request, Msg, NChannel)),
+            with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel));
         _ ->
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
     end.
+
+with_connected_event({ok, Channel}) ->
+    {ok, [{event, connected}], Channel};
+with_connected_event({ok, Reply, Channel}) when is_tuple(Reply) ->
+    {ok, [Reply, {event, connected}], Channel};
+with_connected_event({ok, Replies, Channel}) when is_list(Replies) ->
+    {ok, Replies ++ [{event, connected}], Channel};
+with_connected_event(Shutdown) ->
+    Shutdown.
 
 with_udp_proxy_decision(Decision, {ok, Channel}) ->
     {ok, {udp_proxy, Decision}, Channel};

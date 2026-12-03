@@ -1,6 +1,8 @@
 # AGENTS.md
 
-Instructions for coding agents working in this repository.
+North Star: Build the MQTT broker the world can depend on.
+
+This doc includes instructions for coding agents working in this repository.
 
 Read `CONTRIBUTING.md` first. It holds the rules that apply to every contributor, human or agent:
 which branch to target, commit message format, the changelog, the `Release version:` field, code

@@ -7,6 +7,8 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 
+-import(emqx_gateway_test_utils, [request/2]).
+
 -include_lib("er_coap_client/include/coap.hrl").
 -include_lib("emqx/include/asserts.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -75,10 +77,13 @@ init_per_suite(Config) ->
         [
             {emqx_conf, iolist_to_binary([?CONF_DEFAULT, "\n", ConfMTLS])},
             emqx_gateway,
-            emqx_auth
+            emqx_auth,
+            emqx_management,
+            {emqx_dashboard, "dashboard.listeners.http { enable = true, bind = 18083 }"}
         ],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
+    emqx_common_test_http:create_default_app(),
     [{suite_apps, Apps}, {client_certs, ClientCerts} | Config].
 
 gen_client_cert(Root, CN) ->
@@ -481,6 +486,49 @@ t_token_resume_keeps_acl_and_client_attrs(_Config) ->
     end.
 
 -doc """
+A client that resumes its session on a new DTLS session stays visible in the
+management API. The channel that takes the session writes its channel info, so
+the client is in the client list, the lookup by client ID answers, and the
+gateway counts the connection.
+""".
+t_token_resume_writes_channel_info(_Config) ->
+    ClientId = <<"client1">>,
+    %% A channel of an earlier case can still be on its way out.
+    wait_until(fun() -> listed_clients() =:= [] end),
+    {ok, Sock1, Channel1} = dtls_connect(),
+    Token = connection(Channel1, ClientId),
+    [Pid1] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+    wait_chan_info(ClientId, Pid1),
+    ?assertEqual([ClientId], listed_clients()),
+    ?assertEqual(1, current_connections()),
+    er_coap_channel:close(Channel1),
+    er_coap_dtls_socket:close(Sock1),
+    MRef = monitor(process, Pid1),
+
+    {ok, Sock2, Channel2} = dtls_connect(),
+    try
+        %% The first request on the new DTLS session resumes the session.
+        ?assertMatch({ok, changed, _}, publish(Channel2, "coap/dtls_takeover", Token)),
+        Pid2 = resumed_channel(ClientId, [Pid1]),
+        %% The channel that gave up the session exits and removes its own row.
+        receive
+            {'DOWN', MRef, process, Pid1, _} -> ok
+        after 5000 -> error(first_channel_is_alive)
+        end,
+        wait_chan_info(ClientId, Pid2),
+        ?assertEqual([ClientId], listed_clients()),
+        ?assertMatch(
+            {200, #{clientid := ClientId}},
+            request(get, "/gateways/coap/clients/client1")
+        ),
+        ?assertEqual(1, current_connections())
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        er_coap_channel:close(Channel2),
+        er_coap_dtls_socket:close(Sock2)
+    end.
+
+-doc """
 A client logs in on a DTLS session with a client certificate. Its session is
 resumed only by a DTLS session that presents the same certificate. A session
 with another certificate, with a certificate of the same subject and another
@@ -579,6 +627,24 @@ mtls_connect(Config, Name) ->
     er_coap_dtls_socket:connect({127, 0, 0, 1}, 5685, [
         {verify, verify_none}, {certfile, Certfile}, {keyfile, Keyfile}
     ]).
+
+%% The connection process writes the channel info after it sends the reply.
+wait_chan_info(ClientId, Pid) ->
+    wait_until(fun() -> is_map(emqx_gateway_cm:get_chan_info(coap, ClientId, Pid)) end).
+
+wait_until(Fun) ->
+    emqx_common_test_helpers:wait_for(?FUNCTION_NAME, ?LINE, Fun, 5000).
+
+%% The client IDs in the client list of the gateway.
+listed_clients() ->
+    {200, #{data := Clients}} = request(get, "/gateways/coap/clients"),
+    [ClientId || #{clientid := ClientId} <- Clients].
+
+%% The connection count in the gateway list.
+current_connections() ->
+    {200, Gateways} = request(get, "/gateways"),
+    [Count] = [N || #{name := <<"coap">>, current_connections := N} <- Gateways],
+    Count.
 
 %% The channel that is registered for the client now and was not before.
 %% A channel that gave up its session stays in the registry until its process
