@@ -5,11 +5,19 @@
 -module(emqx_license_session_hwm).
 
 -moduledoc """
-Maintains a durable daily history of cluster session high-watermarks.
+Maintains durable daily histories of cluster high-watermarks: the session
+count (`sessions`) and the message rate (`tps`).
 
-Each calendar day (in the configured timezone) gets at most one row.
+Each calendar day (in the configured timezone) gets at most one row per metric.
 Monthly billing peaks are derived at query time by folding daily rows.
-The table uses `ordered_set` so that GC of old periods is efficient.
+
+Both metrics share one table. The key of a session row is `{Year, Month, Day}`,
+as in releases before 7.0. The key of a TPS row is `{tps, Year, Month, Day}`.
+Erlang orders tuples by size first, so all TPS rows sort after all session rows.
+
+A node older than 7.0 reads every row of the table as a session row, and fails
+on a TPS row. So a node writes TPS rows only when every node in the cluster
+supports `emqx_license` BPAPI version 4 (introduced in 7.0.0).
 """.
 
 -behaviour(gen_server).
@@ -21,10 +29,16 @@ The table uses `ordered_set` so that GC of old periods is efficient.
     create_tables/0,
     start_link/0,
     observe/2,
+    observe/3,
     sync/0,
     list_history/2,
+    list_history/3,
     gc/0
 ]).
+
+-export([is_tps_supported/0]).
+
+-export_type([metric/0]).
 
 -export([
     init/1,
@@ -37,9 +51,16 @@ The table uses `ordered_set` so that GC of old periods is efficient.
 
 -define(TAB, emqx_license_session_hwm).
 
+%% The first `emqx_license' BPAPI version of the nodes that read TPS rows correctly.
+-define(TPS_BPAPI_VSN, 4).
+
+-type metric() :: sessions | tps.
+-type ymd() :: {non_neg_integer(), non_neg_integer(), non_neg_integer()}.
+
 -record(emqx_license_session_hwm, {
-    %% Calendar tuple `{Year, Month, Day}` — sorts naturally in ordered_set.
-    period :: {non_neg_integer(), non_neg_integer(), non_neg_integer()},
+    %% The key: `{Year, Month, Day}` for sessions, `{tps, Year, Month, Day}` for TPS.
+    %% Sorts naturally in ordered_set.
+    period :: ymd() | {tps, non_neg_integer(), non_neg_integer(), non_neg_integer()},
     high_watermark :: non_neg_integer(),
     observed_at :: non_neg_integer()
 }).
@@ -60,22 +81,50 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 -doc "Feed an observed session total to the recorder. Always returns `ok`.".
-observe(Timestamp, Count) when is_integer(Timestamp), is_integer(Count), Count >= 0 ->
-    case should_observe(Timestamp, Count) of
+observe(Timestamp, Count) ->
+    observe(sessions, Timestamp, Count).
+
+-doc "Feed an observed cluster total of `Metric` to the recorder. Always returns `ok`.".
+-spec observe(metric(), integer(), non_neg_integer()) -> ok.
+observe(Metric, Timestamp, Value) when
+    (Metric =:= sessions orelse Metric =:= tps) andalso
+        is_integer(Timestamp) andalso is_integer(Value) andalso Value >= 0
+->
+    case should_observe(Metric, Timestamp, Value) of
         true ->
-            gen_server:cast(?MODULE, {observe, Timestamp, Count});
+            gen_server:cast(?MODULE, {observe, Metric, Timestamp, Value});
         false ->
             ok
+    end.
+
+-doc """
+Return `true` when every node in the cluster reads TPS rows correctly.
+A node writes TPS rows only then.
+""".
+-spec is_tps_supported() -> boolean().
+is_tps_supported() ->
+    try
+        emqx_bpapi:supported_version(emqx_license) >= ?TPS_BPAPI_VSN
+    catch
+        error:badarg ->
+            false
     end.
 
 -doc "Synchronize with the recorder — blocks until all prior casts are processed.".
 sync() ->
     gen_server:call(?MODULE, sync, timer:seconds(5)).
 
+-doc "Query session history rows. See `list_history/3`.".
+list_history(Period, Limit) ->
+    list_history(sessions, Period, Limit).
+
 -doc "Query history rows. `Period` is `daily` or `monthly`; `Limit` caps the result count.".
-list_history(Period, Limit) when (Period =:= daily orelse Period =:= monthly), is_integer(Limit) ->
+-spec list_history(metric(), daily | monthly, integer()) -> [map()].
+list_history(Metric, Period, Limit) when
+    (Period =:= daily orelse Period =:= monthly) andalso is_integer(Limit)
+->
     Limit1 = max(1, Limit),
-    Rows = read_rows(),
+    Rows = read_rows(Metric),
     case Period of
         daily ->
             lists:sublist([format_row(Row) || Row <- Rows], Limit1);
@@ -106,19 +155,20 @@ handle_call(sync, _From, State) ->
 handle_call(_Req, _From, State) ->
     {reply, ignored, State}.
 
-handle_cast({observe, Timestamp, Count}, State) ->
+handle_cast({observe, Metric, Timestamp, Value}, State) ->
     State1 =
-        case maybe_store(Timestamp, Count) of
+        case maybe_store(Metric, Timestamp, Value) of
             ok ->
                 maybe_gc_on_day_change(Timestamp, State);
             {error, Reason} ->
                 ?SLOG(
                     error,
                     #{
-                        msg => "failed_to_store_license_session_hwm",
+                        msg => "failed_to_store_license_hwm",
+                        metric => Metric,
                         reason => Reason,
                         timestamp => Timestamp,
-                        count => Count
+                        value => Value
                     },
                     #{tag => "LICENSE"}
                 ),
@@ -134,12 +184,12 @@ handle_info(_Info, State) ->
 terminate(_Reason, _State) ->
     ok.
 
-maybe_store(Timestamp, Count) ->
-    Period = period(Timestamp),
+maybe_store(Metric, Timestamp, Value) ->
+    Key = key(Metric, period(Timestamp)),
     case
         mria:transaction(
             ?LICENSE_SHARD,
-            fun() -> maybe_update_in_transaction(Period, Timestamp, Count) end
+            fun() -> maybe_update_in_transaction(Key, Timestamp, Value) end
         )
     of
         {atomic, _Result} ->
@@ -159,18 +209,24 @@ maybe_gc_on_day_change(Timestamp, #{last_gc_period := LastPeriod} = State) ->
             State#{last_gc_period => CurrentPeriod}
     end.
 
-should_observe(Timestamp, Count) ->
+should_observe(Metric, Timestamp, Value) ->
+    is_metric_enabled(Metric) andalso is_higher(Metric, Timestamp, Value).
+
+is_metric_enabled(sessions) -> true;
+is_metric_enabled(tps) -> is_tps_supported().
+
+is_higher(Metric, Timestamp, Value) ->
     case whereis(?MODULE) of
         undefined ->
             false;
         _Pid ->
-            Period = period(Timestamp),
+            Key = key(Metric, period(Timestamp)),
             try
-                case mnesia:dirty_read(?TAB, Period) of
+                case mnesia:dirty_read(?TAB, Key) of
                     [] ->
                         true;
                     [#emqx_license_session_hwm{high_watermark = High}] ->
-                        Count > High
+                        Value > High
                 end
             catch
                 _:_ ->
@@ -178,10 +234,19 @@ should_observe(Timestamp, Count) ->
             end
     end.
 
-maybe_update_in_transaction(Period, Timestamp, Count) ->
-    case mnesia:read(?TAB, Period, write) of
+key(sessions, {_, _, _} = Date) -> Date;
+key(tps, {Y, M, D}) -> {tps, Y, M, D}.
+
+%% Return `undefined' for a key of another shape, for example a metric that a
+%% later release adds.
+date_of({_, _, _} = Date) -> Date;
+date_of({_Metric, Y, M, D}) -> {Y, M, D};
+date_of(_) -> undefined.
+
+maybe_update_in_transaction(Key, Timestamp, Count) ->
+    case mnesia:read(?TAB, Key, write) of
         [] ->
-            mnesia:write(?TAB, new_record(Period, Timestamp, Count), write),
+            mnesia:write(?TAB, new_record(Key, Timestamp, Count), write),
             inserted;
         [#emqx_license_session_hwm{high_watermark = High} = Record] when Count > High ->
             mnesia:write(
@@ -197,23 +262,31 @@ maybe_update_in_transaction(Period, Timestamp, Count) ->
             unchanged
     end.
 
-new_record(Period, Timestamp, Count) ->
+new_record(Key, Timestamp, Count) ->
     #emqx_license_session_hwm{
-        period = Period,
+        period = Key,
         high_watermark = Count,
         observed_at = Timestamp
     }.
 
-read_rows() ->
-    lists:reverse(ets:tab2list(?TAB)).
+%% Select by key shape, so that each metric reads only its own rows.
+read_rows(Metric) ->
+    KeyPattern =
+        case Metric of
+            sessions -> {'_', '_', '_'};
+            tps -> {tps, '_', '_', '_'}
+        end,
+    %% A plain tuple: the typed record fields do not accept the '_' wildcard.
+    MatchSpec = [{{emqx_license_session_hwm, KeyPattern, '_', '_'}, [], ['$_']}],
+    lists:reverse(ets:select(?TAB, MatchSpec)).
 
 format_row(#emqx_license_session_hwm{
-    period = Period,
+    period = Key,
     high_watermark = HighWatermark,
     observed_at = ObservedAt
 }) ->
     #{
-        period => format_period(Period),
+        period => format_period(date_of(Key)),
         high_watermark => HighWatermark,
         observed_at => format_timestamp(ObservedAt),
         observed_at_ms => ObservedAt
@@ -224,7 +297,8 @@ format_period({Year, Month, Day}) ->
 
 fold_monthly(Rows) ->
     Monthly = lists:foldl(
-        fun(#emqx_license_session_hwm{period = {Y, M, _}} = Row, Acc) ->
+        fun(#emqx_license_session_hwm{period = Key} = Row, Acc) ->
+            {Y, M, _} = date_of(Key),
             MonthKey = {Y, M},
             Formatted = format_row(Row),
             Candidate = Formatted#{period => format_month(MonthKey)},
@@ -255,16 +329,24 @@ pick_better_monthly(
         false -> Existing
     end.
 
+%% The table holds at most one row per metric per day for 24 months, so a
+%% scan of all keys once a day is cheap.
 gc(Now) ->
     Earliest = earliest_period_to_keep(Now),
-    gc_before(mnesia:dirty_first(?TAB), Earliest).
+    lists:foreach(
+        fun(Key) -> maybe_gc_key(Key, Earliest) end,
+        mnesia:dirty_all_keys(?TAB)
+    ).
 
-gc_before({_, _, _} = Key, Earliest) when Key < Earliest ->
-    Next = mnesia:dirty_next(?TAB, Key),
-    mria:dirty_delete(?TAB, Key),
-    gc_before(Next, Earliest);
-gc_before(_Key, _Earliest) ->
-    ok.
+maybe_gc_key(Key, Earliest) ->
+    case date_of(Key) of
+        undefined ->
+            ok;
+        Date when Date < Earliest ->
+            mria:dirty_delete(?TAB, Key);
+        _ ->
+            ok
+    end.
 
 %% Keep 24 months — earliest kept period is the 1st of the same month two years ago.
 earliest_period_to_keep(Now) ->
