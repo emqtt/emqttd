@@ -5,7 +5,7 @@ defmodule EMQXStreams.MixProject do
   def project do
     [
       app: :emqx_streams,
-      version: "6.3.1",
+      version: "6.3.2",
       build_path: "../../_build",
       compilers: [:elixir, :asn1, :erlang, :app],
       erlc_options: UMP.strict_erlc_options(),
