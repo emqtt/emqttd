@@ -550,7 +550,7 @@ t_token_resumes_on_new_dtls_session(_Config) ->
             {ok, changed, _},
             emqx_coap_SUITE:do_request(Channel2, publish_uri(<<"client1">>, Token), Req)
         ),
-        [Pid2] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        Pid2 = resumed_channel(<<"client1">>, [Pid1]),
         ?assertNotEqual(Pid1, Pid2),
         ?assertMatch(
             #{clientinfo := #{clientid := <<"client1">>}}, emqx_gateway_conn:info(Pid2)
