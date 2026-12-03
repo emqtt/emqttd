@@ -204,7 +204,7 @@ set_backtrace_depth() ->
     _ = erlang:system_flag(backtrace_depth, Depth),
     ok.
 
-%% @doc Return true if boot is complete.
+%% TODO: remove in the future
 -spec is_ready() -> boolean().
 is_ready() ->
     classy_boot:run_level(ready) >= ?emqx_rl_ready.
