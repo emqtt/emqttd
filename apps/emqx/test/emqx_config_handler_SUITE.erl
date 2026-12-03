@@ -446,39 +446,68 @@ t_secret_file(TCConfig) when is_list(TCConfig) ->
     ok = emqx_config:add_allowed_namespaced_config_root(<<"secret_file_test">>),
     ok = add_handler(KeyPath, ?MODULE),
     on_exit(fun() -> emqx_config:erase(secret_file_test) end),
-    Update = fun(Opts) ->
+    FileRef = iolist_to_binary(["file://", File]),
+    Update = fun(Secret, Opts, ClusterRPCOpts) ->
         ets:delete_all_objects(?pre_post_table),
-        Req = #{<<"secret">> => iolist_to_binary(["file://", File])},
-        Reads = emqx_common_test_helpers:file_reads(fun() ->
-            ?assertMatch(
-                {ok, _},
-                emqx_config_handler:update_config(?MODULE, KeyPath, {{update, Req}, Opts})
-            )
+        UpdateArgs = {{update, #{<<"secret">> => Secret}}, Opts},
+        {Reads, Result} = file_reads(fun() ->
+            emqx_config_handler:update_config(?MODULE, KeyPath, UpdateArgs, ClusterRPCOpts)
         end),
-        {lists:sort(ets:tab2list(?pre_post_table)), [F || F <- Reads, F =:= File]}
+        {Result, lists:sort(ets:tab2list(?pre_post_table)), [F || F <- Reads, F =:= File]}
     end,
-    GlobalResult = {
-        [
-            {post_secret, <<"secret">>},
-            {pre_secret, <<"secret">>},
-            {validator_secret, {value, <<"secret">>}}
-        ],
-        [File, File, File]
-    },
+    GlobalSteps = [
+        {post_secret, <<"secret">>},
+        {pre_secret, <<"secret">>},
+        {validator_secret, {value, <<"secret">>}}
+    ],
+    GlobalReads = [File, File, File],
     case is_namespaced(TCConfig) of
         false ->
-            ?assertEqual(GlobalResult, Update(#{persistent => false}));
+            ?assertMatch(
+                {{ok, _}, GlobalSteps, GlobalReads},
+                Update(FileRef, #{persistent => false}, #{})
+            );
         true ->
-            ?assertEqual(
+            ?assertMatch(
                 {
+                    {ok, _},
+                    [
+                        {post_secret, <<"plain">>},
+                        {pre_secret, <<"plain">>},
+                        {validator_secret, {value, <<"plain">>}}
+                    ],
+                    []
+                },
+                Update(<<"plain">>, #{namespace => ?NS}, #{})
+            ),
+            %% The node that starts the update rejects the secret in the check of the
+            %% config. The step before the check reads no file.
+            ?assertMatch(
+                {{error, _}, [{pre_secret, <<>>}], []},
+                Update(FileRef, #{namespace => ?NS}, #{})
+            ),
+            %% A replica saves what the node that started the update accepted. No step
+            %% reads the file.
+            ?assertMatch(
+                {
+                    {ok, _},
                     [{post_secret, <<>>}, {pre_secret, <<>>}, {validator_secret, file}],
                     []
                 },
-                Update(#{namespace => ?NS})
+                Update(FileRef, #{namespace => ?NS}, #{kind => replicate})
             ),
             %% The rule ends with the update of the namespace config.
-            ?assertEqual(GlobalResult, Update(#{persistent => false}))
+            ?assertMatch(
+                {{ok, _}, GlobalSteps, GlobalReads},
+                Update(FileRef, #{persistent => false}, #{})
+            )
     end.
+
+%% Run `Fun', and return the files that it reads together with its result.
+file_reads(Fun) ->
+    Spy = emqx_common_test_helpers:start_file_read_spy(),
+    Result = Fun(),
+    {emqx_common_test_helpers:stop_file_read_spy(Spy), Result}.
 
 t_stop(_Config) ->
     OldPid = erlang:whereis(emqx_config_handler),

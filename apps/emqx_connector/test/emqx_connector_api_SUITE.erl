@@ -56,6 +56,11 @@
 ).
 -define(KAFKA_CONNECTOR(Name), ?KAFKA_CONNECTOR(Name, ?KAFKA_BOOTSTRAP_HOST)).
 
+%% The error message of a request from a namespace with a `file://' secret in its body.
+-define(NAMESPACED_FILE_SECRET, #{
+    <<"reason">> := <<"A 'file://' secret is not allowed in a namespace", _/binary>>
+}).
+
 -define(BRIDGE_NAME, (atom_to_binary(?FUNCTION_NAME))).
 -define(BRIDGE_TYPE_STR, "kafka_producer").
 -define(BRIDGE_TYPE, <<?BRIDGE_TYPE_STR>>).
@@ -2092,10 +2097,11 @@ t_secret_file_allow_list(TCConfig) ->
     ok.
 
 -doc """
-A connector in a namespace does not read `file://` secrets. It starts with an empty
-secret, also when `node.secret_file_allow_list` allows the file. The same applies after
-an update. A probe fails with an error instead, and starts nothing. A connector in the
-global namespace reads the same file.
+A connector in a namespace does not read `file://` secrets. A request cannot put such a
+secret in the config of a namespace, but the config can have one from a node of an
+earlier version. The connector then starts with an empty secret, also when
+`node.secret_file_allow_list` allows the file. A probe fails with an error instead, and
+starts nothing. A connector in the global namespace reads the same file.
 """.
 t_namespaced_secret_file(TCConfig) ->
     #{inside := File, content := Content} = setup_secret_files(?FUNCTION_NAME, TCConfig),
@@ -2108,7 +2114,12 @@ t_namespaced_secret_file(TCConfig) ->
     ?assertEqual([], denied_alarms(TCConfig)),
     %% From here to the end of the probes, nothing reads the file.
     Spy = start_file_read_spy(TCConfig),
-    ?assertMatch({201, _}, create(?CONNECTOR_TYPE, <<"in_ns1">>, WithFile, TCConfigNS1)),
+    ?assertMatch(
+        {201, _},
+        as_earlier_version(TCConfig, fun() ->
+            create(?CONNECTOR_TYPE, <<"in_ns1">>, WithFile, TCConfigNS1)
+        end)
+    ),
     ?assertEqual([<<>>], start_passwords(<<"in_ns1">>, TCConfig)),
     ?assertMatch([_], denied_alarms(TCConfig)),
     %% Update
@@ -2117,18 +2128,27 @@ t_namespaced_secret_file(TCConfig) ->
     ?assertEqual([<<"plain">>], start_passwords(<<"in_ns1">>, TCConfig)),
     reset_start_history(TCConfig),
     reset_denied_alarm(TCConfig),
-    ?assertMatch({200, _}, update(?CONNECTOR_TYPE, <<"in_ns1">>, WithFile, TCConfigNS1)),
+    ?assertMatch(
+        {200, _},
+        as_earlier_version(TCConfig, fun() ->
+            update(?CONNECTOR_TYPE, <<"in_ns1">>, WithFile, TCConfigNS1)
+        end)
+    ),
     ?assertEqual([<<>>], start_passwords(<<"in_ns1">>, TCConfig)),
     ?assertMatch([_], denied_alarms(TCConfig)),
     %% Probe
     reset_start_history(TCConfig),
     reset_denied_alarm(TCConfig),
     ?assertMatch(
+        {400, #{<<"code">> := <<"BAD_REQUEST">>, <<"message">> := ?NAMESPACED_FILE_SECRET}},
+        probe(?CONNECTOR_TYPE, WithFile, TCConfigNS1)
+    ),
+    ?assertMatch(
         {400, #{
             <<"code">> := <<"TEST_FAILED">>,
             <<"message">> := <<"A connector, an action or a source in a namespace", _/binary>>
         }},
-        probe(?CONNECTOR_TYPE, WithFile, TCConfigNS1)
+        as_earlier_version(TCConfig, fun() -> probe(?CONNECTOR_TYPE, WithFile, TCConfigNS1) end)
     ),
     ?assertEqual([], start_passwords(all, TCConfig)),
     ?assertMatch([_], denied_alarms(TCConfig)),
@@ -2142,9 +2162,10 @@ t_namespaced_secret_file(TCConfig) ->
     ok.
 
 -doc """
-An action in a namespace does not read `file://` secrets either: its connector gets an
-empty secret in the action config. An action in the global namespace reads the file.
-A probe of an action fails with an error when the action cannot read the file.
+An action in a namespace does not read `file://` secrets either. When its config has
+one from a node of an earlier version, its connector gets an empty secret in the action
+config. An action in the global namespace reads the file. A probe of an action fails
+with an error when the action cannot read the file.
 """.
 t_namespaced_action_secret_file(TCConfig) ->
     #{inside := File, content := Content} = setup_secret_files(?FUNCTION_NAME, TCConfig),
@@ -2182,7 +2203,10 @@ t_namespaced_action_secret_file(TCConfig) ->
         {201, _}, create_action(ActionConfig#{<<"name">> => <<"in_global">>}, TCConfig)
     ),
     ?assertMatch(
-        {201, _}, create_action(ActionConfig#{<<"name">> => <<"in_ns1">>}, TCConfigNS1)
+        {201, _},
+        as_earlier_version(TCConfig, fun() ->
+            create_action(ActionConfig#{<<"name">> => <<"in_ns1">>}, TCConfigNS1)
+        end)
     ),
     ?assertEqual([Content], channel_private_keys(<<"in_global">>, TCConfig)),
     ?assertEqual([<<>>], channel_private_keys(<<"in_ns1">>, TCConfig)),
@@ -2190,11 +2214,15 @@ t_namespaced_action_secret_file(TCConfig) ->
     %% Probe
     reset_start_history(TCConfig),
     ?assertMatch(
+        {400, #{<<"code">> := <<"BAD_REQUEST">>, <<"message">> := ?NAMESPACED_FILE_SECRET}},
+        probe_action(ActionConfig, TCConfigNS1)
+    ),
+    ?assertMatch(
         {400, #{
             <<"code">> := <<"TEST_FAILED">>,
             <<"message">> := <<"A connector, an action or a source in a namespace", _/binary>>
         }},
-        probe_action(ActionConfig, TCConfigNS1)
+        as_earlier_version(TCConfig, fun() -> probe_action(ActionConfig, TCConfigNS1) end)
     ),
     ?assertEqual([], channel_private_keys(all, TCConfig)),
     ?assertMatch({204, _}, probe_action(ActionConfig, TCConfig)),
@@ -2212,8 +2240,9 @@ t_namespaced_action_secret_file(TCConfig) ->
 -doc """
 A schema validator reads the file of a `file://` secret only in an update or a probe
 of the global config. For a namespace, no step reads the file: not the check of the
-request body, not the update, not a probe. The validator of this connector type looks
-at the value of its secret.
+request body, not the update, not a probe. This holds when the check of the config
+rejects the secret, and when it does not, as on a node of an earlier version. The
+validator of this connector type looks at the value of its secret.
 """.
 t_secret_file_in_validator(TCConfig) ->
     #{inside := File} = setup_secret_files(?FUNCTION_NAME, TCConfig),
@@ -2252,15 +2281,28 @@ t_secret_file_in_validator(TCConfig) ->
     ),
     reset_denied_alarm(TCConfig),
     Spy2 = start_file_read_spy(TCConfig),
-    ?assertMatch({201, _}, create(Type, <<"in_ns1">>, WithFile, TCConfigNS1)),
-    ?assertMatch({200, _}, update(Type, <<"in_ns1">>, WithFile, TCConfigNS1)),
     ?assertMatch(
-        {400, #{
-            <<"code">> := <<"TEST_FAILED">>,
-            <<"message">> := <<"A connector, an action or a source in a namespace", _/binary>>
-        }},
+        {400, #{<<"code">> := <<"BAD_REQUEST">>, <<"message">> := ?NAMESPACED_FILE_SECRET}},
+        create(Type, <<"in_ns1">>, WithFile, TCConfigNS1)
+    ),
+    ?assertMatch(
+        {400, #{<<"code">> := <<"BAD_REQUEST">>, <<"message">> := ?NAMESPACED_FILE_SECRET}},
         probe(Type, WithFile, TCConfigNS1)
     ),
+    ?assertEqual([], denied_alarms(TCConfig)),
+    %% The same requests, when the check of the config does not reject the secret.
+    as_earlier_version(TCConfig, fun() ->
+        ?assertMatch({201, _}, create(Type, <<"in_ns1">>, WithFile, TCConfigNS1)),
+        ?assertMatch({200, _}, update(Type, <<"in_ns1">>, WithFile, TCConfigNS1)),
+        ?assertMatch(
+            {400, #{
+                <<"code">> := <<"TEST_FAILED">>,
+                <<"message">> :=
+                    <<"A connector, an action or a source in a namespace", _/binary>>
+            }},
+            probe(Type, WithFile, TCConfigNS1)
+        )
+    end),
     ?assertEqual([], secret_file_reads(Spy2, File, TCConfig)),
     ?assertMatch([_], denied_alarms(TCConfig)),
     reset_denied_alarm(TCConfig),
@@ -2276,6 +2318,27 @@ t_secret_file_in_validator(TCConfig) ->
     ?assertMatch({201, _}, create(Type, <<"in_global">>, WithFile, TCConfig)),
     ?assertEqual([], denied_alarms(TCConfig)),
     ok.
+
+%% Run `Fun' while the check of a config accepts a `file://' secret in a namespace, as
+%% a node of an earlier version does. What `Fun' saves stays in the config.
+as_earlier_version(TCConfig, Fun) ->
+    Nodes =
+        case ?config(cluster_nodes, TCConfig) of
+            undefined -> [?config(node, TCConfig)];
+            ClusterNodes -> ClusterNodes
+        end,
+    lists:foreach(
+        fun(Node) ->
+            ok = ?ON(Node, meck:new(emqx_schema_secret, [passthrough, no_link])),
+            ok = ?ON(Node, meck:expect(emqx_schema_secret, check_opts, fun(_Namespace) -> #{} end))
+        end,
+        Nodes
+    ),
+    try
+        Fun()
+    after
+        lists:foreach(fun(Node) -> ok = ?ON(Node, meck:unload(emqx_schema_secret)) end, Nodes)
+    end.
 
 %% Start to record the files that the node of the test reads.
 start_file_read_spy(TCConfig) ->
