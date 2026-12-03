@@ -153,21 +153,29 @@ t_ack_restoring_stream_buffer(_Config) ->
         emqx_mq_consumer_stream_buffer:inspect(SB)
     ).
 
-%% Verify that the consumer stops itself after there are no active subscribers for a while
+-doc "An inactive consumer finishes normal shutdown before test cleanup.".
 t_auto_shutdown(_Config) ->
     %% Create a non-lastvalue Queue
-    _ = emqx_mq_test_utils:create_mq(#{
+    #{id := MQId} = emqx_mq_test_utils:create_mq(#{
         topic_filter => <<"t/#">>, is_lastvalue => false, consumer_max_inactive => 50
     }),
 
     CSub = emqx_mq_test_utils:emqtt_connect([]),
     emqx_mq_test_utils:emqtt_sub_mq(CSub, <<"t/#">>),
+    {ok, Consumer} = ?retry(100, 20, begin
+        Found = emqx_mq_consumer:find(MQId),
+        ?assertMatch({ok, _}, Found),
+        Found
+    end),
+    MRef = monitor(process, Consumer),
 
     ?assertWaitEvent(
         emqtt:disconnect(CSub),
         #{?snk_kind := mq_consumer_shutdown, mq_topic_filter := <<"t/#">>},
         1000
-    ).
+    ),
+    %% The shutdown event precedes persistence and process termination.
+    ?assertReceive({'DOWN', MRef, process, Consumer, normal}, 5000).
 
 %% Verify that if a subscriber fails to spawn a consumer because of "already_registered" error
 %% (a conflicting consumer is already running), then the subscriber will quickly reconnect
