@@ -60,12 +60,13 @@ child_spec() ->
         ?STREAMS_METRICS_WORKER,
         [
             {ds, [
-                {counter, received_messages},
+                {counter, received_messages, [rate]},
                 {counter, inserted_messages}
             ]},
             {flush_quota_index, [
                 {hist, flush_latency_ms, ?LATENCY_BUCKETS},
-                {counter, flush_errors}
+                {counter, flush_errors},
+                {gauge, process_inbox_size}
             ]},
             {regular_limited, ?COMMON_STREAMS_METRICS},
             {regular_unlimited, ?COMMON_STREAMS_METRICS},

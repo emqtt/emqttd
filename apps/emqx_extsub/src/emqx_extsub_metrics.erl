@@ -45,7 +45,7 @@
 child_spec() ->
     emqx_metrics_worker:child_spec(?EXT_SUB_METRICS_WORKER, ?EXT_SUB_METRICS_WORKER, [
         {?EXT_SUB_METRICS_ID, [
-            {counter, delivered_messages},
+            {counter, delivered_messages, [rate]},
             {hist, handle_info_latency_ms, ?LATENCY_BUCKETS}
         ]}
     ]).

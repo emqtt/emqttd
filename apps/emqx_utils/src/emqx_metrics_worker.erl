@@ -16,6 +16,38 @@
 
 -module(emqx_metrics_worker).
 
+-moduledoc """
+A metrics worker manages metric groups on one node.
+
+Each group is identified by arbitrary ID and its own metric names.
+For example, the `rule_metrics` worker has one group per rule, each with its own
+`matched` counter.
+
+Metric specs declare four kinds of metrics.
+
+* **Counter** models an integer quantity, such as the number of messages that
+  matched a rule. Callers can increment, decrement or set it. Use `rate` option
+  to sample its rate of change.
+* **Gauge** models a current value contributed by one or more sources, such as
+  total queue depth across buffer workers. Each contributor sets its own value,
+  and the worker sums their latest values.
+* **Slide** models the average of observations within a time window, such as
+  the mean operation latency over the last five minutes.
+* **Histogram** models the distribution of observed values, such as operation
+  latencies. It reports counts at configured bucket boundaries, the total count,
+  and the sum of observations.
+
+Metric value writes go directly to storage behind a persistent term managed by
+the worker. They raise:
+* `{group_not_found, Name, Id}` if the worker or group is absent,
+* `{metric_not_found, Name, Id, {Kind, Metric}}` if the metric is undeclared or
+   has the wrong kind.
+
+For an absent group, individual counter and gauge reads return zero, and bulk
+reads return empty maps. When a group exists but the metrics does not, such
+reads raise `{metric_not_found, Name, Id, {Kind, Metric}}`, same as writes.
+""".
+
 -elvis([{elvis_style, no_common_caveats_call, disable}]).
 
 -behaviour(gen_server).
@@ -41,17 +73,13 @@
     set/4,
     get_gauge/3,
     set_gauge/5,
-    shift_gauge/5,
     get_gauges/2,
-    delete_gauges/2,
-    get_rate/2,
-    get_slide/2,
-    get_slide/3,
+    get_rates/2,
+    get_slides/2,
+    get_slides/3,
     get_hists/2,
     get_counters/2,
     create_metrics/3,
-    create_metrics/4,
-    ensure_metrics/4,
     clear_metrics/2,
     reset_metrics/2,
     has_metrics/2
@@ -85,32 +113,41 @@
 -define(DEFAULT_HIST_BUCKETS, [10, 100, 1000, 5000, 30000]).
 
 -export_type([
-    handler_name/0,
+    worker_name/0,
     metrics/0,
-    metric_id/0,
+    metric_group/0,
     metric_name/0,
     metric_spec/0,
-    worker_id/0
+    gauge_contributor/0
 ]).
 
--type handler_name() :: atom().
-%% metric_id() is actually a resource id
--type metric_id() :: binary() | atom().
+-doc "Locally registered name of the metrics worker that manages the groups.".
+-type worker_name() :: atom().
+
+-doc "Identifier of a group within a metrics worker, such as a rule or resource ID.".
+-type metric_group() :: binary() | atom().
+
+-doc "Name of one metric within a group.".
 -type metric_name() :: atom().
--type worker_id() :: term().
+
+-doc "Caller-supplied key for one contributor to a gauge.".
+-type gauge_contributor() :: term().
 
 -type bucket_upper_bound() :: non_neg_integer().
 -type hist_bucket_spec() :: [bucket_upper_bound()].
+-type counter_spec() :: [rate].
 
 -type metric_full_spec() ::
-    {counter, metric_name()}
+    {counter, metric_name(), counter_spec()}
     | {gauge, metric_name()}
     | {slide, metric_name()}
     | {hist, metric_name(), hist_bucket_spec()}.
 
 -type metric_spec() ::
     metric_full_spec()
-    %% counter
+    %% counter w/o rate tracking
+    | {counter, metric_name()}
+    %% legacy shorthand for `{counter, Name},`w/o rate tracking
     | metric_name()
     %% histogram with default buckets
     | {hist, metric_name()}.
@@ -126,31 +163,30 @@
     max := float(),
     last5m := float()
 }.
+
+-type slide_summary() :: #{
+    n_samples := non_neg_integer(),
+    current := integer(),
+    last5m := integer()
+}.
+
 -type metrics() :: #{
     counters := #{metric_name() => integer()},
     gauges := #{metric_name() => integer()},
-    slides := #{metric_name() => number()},
+    slides := #{metric_name() => slide_summary()},
     hists := #{metric_name() => hist()},
     rate := #{metric_name() => rate()}
 }.
 
--type init_metrics() ::
-    [
-        {metric_id(), [metric_spec()], [metric_name()]}
-        | {metric_id(), [metric_spec()]}
-    ].
+-type init_metrics() :: [{metric_group(), [metric_spec()]}].
 
--define(CntrRef(Name), {?MODULE, Name}).
+-define(PTERM_WORKER(Name), {?MODULE, Name}).
 
 %% How many samples are in the moving average window:
 -define(WINSIZE_5M, (?SECS_5M div ?SAMPLING)).
 %% Respective ɑ of EWMA approximating simple moving average with this window size:
 %% * https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.ewm.html
 -define(WINSPAN_5M_EWMA_ALPHA, (2.0 / (1 + ?WINSIZE_5M))).
-
--define(GAUGE_TABLE(NAME),
-    list_to_atom(atom_to_list(?MODULE) ++ "_" ++ atom_to_list(NAME) ++ "_gauge")
-).
 
 -record(rate, {
     max = 0 :: number(),
@@ -174,51 +210,46 @@
     datapoints = [] :: [#slide_datapoint{}]
 }).
 
--record(hist, {
-    buckets :: [non_neg_integer()]
+-record(group, {
+    ref :: counters:counters_ref() | undefined,
+    gauge_tab :: ets:tid(),
+    nextidx = 1 :: pos_integer(),
+    counters = #{} :: #{metric_name() => pos_integer()},
+    gauges = #{} :: #{metric_name() => true},
+    slides = #{} :: #{metric_name() => pos_integer()},
+    hists = #{} :: #{metric_name() => {pos_integer(), hist_bucket_spec()}}
 }).
 
 -record(state, {
-    name :: handler_name(),
-    metric_ids = sets:new([{version, 2}]),
-    rates :: #{metric_id() => #{metric_name() => #rate{}}} | undefined,
-    slides = #{} :: #{metric_id() => #{metric_name() => #slide{}}},
-    hists = #{} :: #{metric_id() => #{metric_name() => #hist{}}}
+    name :: worker_name(),
+    gauge_tab :: ets:tid(),
+    specs = #{} :: #{metric_group() => #{metric_name() => metric_full_spec()}},
+    rates = #{} :: #{metric_group() => #{metric_name() => #rate{}}},
+    slides = #{} :: #{metric_group() => #{metric_name() => #slide{}}}
 }).
 
 %% calls/casts/infos
--record(ensure_metrics, {
-    id :: metric_id(),
-    metrics :: [metric_full_spec()],
-    rate_metrics :: [metric_name()]
-}).
--record(create_metrics, {
-    id :: metric_id(),
-    metrics :: [metric_full_spec()],
-    rate_metrics :: [metric_name()]
-}).
--record(delete_metrics, {id :: metric_id()}).
--record(reset_metrics, {id :: metric_id()}).
--record(get_rate, {id :: metric_id()}).
--record(get_slide, {id :: metric_id(), window = undefined :: non_neg_integer() | undefined}).
--record(get_hists, {id :: metric_id()}).
+-record(create_metrics, {id :: metric_group(), metrics :: [metric_full_spec()]}).
+-record(delete_metrics, {id :: metric_group()}).
+-record(reset_metrics, {id :: metric_group()}).
+-record(get_rates, {id :: metric_group()}).
+-record(get_slides, {id :: metric_group(), window = undefined :: non_neg_integer() | undefined}).
 
 %%------------------------------------------------------------------------------
 %% APIs
 %%------------------------------------------------------------------------------
 
--spec child_spec(handler_name()) -> supervisor:child_spec().
+-spec child_spec(worker_name()) -> supervisor:child_spec().
 child_spec(Name) ->
     child_spec(emqx_metrics_worker, Name, []).
 
--spec child_spec(_ChildId :: term(), handler_name()) -> supervisor:child_spec().
+-spec child_spec(_ChildId :: term(), worker_name()) -> supervisor:child_spec().
 child_spec(ChldName, Name) ->
     child_spec(ChldName, Name, []).
 
--spec child_spec(_ChildId :: term(), handler_name(), init_metrics()) ->
+-spec child_spec(_ChildId :: term(), worker_name(), init_metrics()) ->
     supervisor:child_spec().
-child_spec(ChldName, Name, InitMetrics0) ->
-    InitMetrics = normalize_initial_metrics(InitMetrics0),
+child_spec(ChldName, Name, InitMetrics) ->
     #{
         id => ChldName,
         start => {emqx_metrics_worker, start_link, [Name, InitMetrics]},
@@ -228,187 +259,191 @@ child_spec(ChldName, Name, InitMetrics0) ->
         modules => [emqx_metrics_worker]
     }.
 
--spec create_metrics(handler_name(), metric_id(), [metric_spec()]) ->
-    ok | {error, term()}.
+-doc """
+Create a group or add missing metrics to an existing group.
+* Existing metrics keep their indexes and history.
+* Existing values are preserved but concurrent writes can be lost if new counters
+  are created.
+Return `ok` when the requested definitions are installed or already present.
+If any name already has a different definition, return a conflict and add nothing.
+""".
+-spec create_metrics(worker_name(), metric_group(), [metric_spec()]) ->
+    ok | {error, {conflict, metric_name()}}.
 create_metrics(Name, Id, Metrics) ->
-    Metrics1 = desugar(Metrics),
-    RateMetrics = filter_counters(Metrics1),
-    create_metrics(Name, Id, Metrics1, RateMetrics).
+    gen_server:call(Name, #create_metrics{id = Id, metrics = desugar(Metrics)}, infinity).
 
--spec create_metrics(handler_name(), metric_id(), [metric_spec()], [metric_name()]) ->
-    ok | {error, term()}.
-create_metrics(Name, Id, Metrics, RateMetrics) ->
-    Metrics1 = desugar(Metrics),
-    gen_server:call(
-        Name,
-        #create_metrics{id = Id, metrics = Metrics1, rate_metrics = RateMetrics}
-    ).
-
--spec ensure_metrics(handler_name(), metric_id(), [metric_spec()], [metric_name()]) ->
-    {ok, created | already_created} | {error, term()}.
-ensure_metrics(Name, Id, Metrics0, RateMetrics) ->
-    Metrics = desugar(Metrics0),
-    gen_server:call(
-        Name,
-        #ensure_metrics{id = Id, metrics = Metrics, rate_metrics = RateMetrics},
-        infinity
-    ).
-
--spec clear_metrics(handler_name(), metric_id()) -> ok.
+-doc "Remove the group's metric definitions, values and sampling history.".
+-spec clear_metrics(worker_name(), metric_group()) -> ok.
 clear_metrics(Name, Id) ->
     gen_server:call(Name, #delete_metrics{id = Id}).
 
--spec reset_metrics(handler_name(), metric_id()) -> ok.
+-doc "Clear the group's values and sampling history while keeping its definitions.".
+-spec reset_metrics(worker_name(), metric_group()) -> ok.
 reset_metrics(Name, Id) ->
     gen_server:call(Name, #reset_metrics{id = Id}).
 
--spec has_metrics(handler_name(), metric_id()) -> boolean().
+-spec has_metrics(worker_name(), metric_group()) -> boolean().
 has_metrics(Name, Id) ->
-    case get_ref(Name, Id) of
-        not_found -> false;
-        _ -> true
-    end.
+    maps:is_key(Id, get_pterm(Name)).
 
--spec get(handler_name(), metric_id(), metric_name() | integer()) -> number().
+-doc "Read a counter by name or array index.".
+-spec get(worker_name(), metric_group(), metric_name() | integer()) -> integer().
 get(Name, Id, Metric) ->
-    case get_pterm(Name) of
-        #{Id := #{ref := Ref, counter := #{Metric := Index}}} when is_atom(Metric) ->
+    case find_pterm_group(Name, Id) of
+        #group{ref = Ref, counters = #{Metric := Index}} when is_atom(Metric) ->
             counters:get(Ref, Index);
-        #{Id := #{counter := Indexes}} when is_atom(Metric) ->
-            maps:get(Metric, Indexes);
-        #{Id := #{ref := Ref}} when is_integer(Metric) ->
+        #group{ref = Ref} when is_integer(Metric) ->
             counters:get(Ref, Metric);
-        #{} ->
+        #group{} ->
+            error({metric_not_found, Name, Id, {counter, Metric}});
+        undefined ->
             0
     end.
 
--spec get_rate(handler_name(), metric_id()) -> map().
-get_rate(Name, Id) ->
-    gen_server:call(Name, #get_rate{id = Id}).
+-doc """
+Return sampled rates for the counters in the group that have rate tracking enabled.
+* `current` is the change in the counter divided by the sampling interval in
+  seconds.
+* `max` is the highest sampled rate since creation or reset, starting at zero.
+* `last5m` is an exponentially weighted moving average with a five-minute span,
+  initialized from the first sample.
 
--spec get_counters(handler_name(), metric_id()) -> map().
+The worker samples every 10 seconds in production and every second in test builds.
+""".
+-spec get_rates(worker_name(), metric_group()) -> #{metric_name() => rate()}.
+get_rates(Name, Id) ->
+    gen_server:call(Name, #get_rates{id = Id}).
+
+-doc "Return the values of the declared counters as a map.".
+-spec get_counters(worker_name(), metric_group()) -> #{metric_name() => integer()}.
 get_counters(Name, Id) ->
-    case get_pterm(Name) of
-        #{Id := #{ref := Ref, counter := Indexes}} ->
-            maps:map(fun(_Metric, Index) -> counters:get(Ref, Index) end, Indexes);
-        #{} ->
-            #{}
+    case find_pterm_group(Name, Id) of
+        undefined -> #{};
+        Group -> read_counters(Group)
     end.
 
--spec get_slide(handler_name(), metric_id()) -> map().
-get_slide(Name, Id) ->
-    gen_server:call(Name, #get_slide{id = Id}).
+read_counters(#group{ref = Ref, counters = Indexes}) ->
+    maps:map(fun(_Metric, Index) -> counters:get(Ref, Index) end, Indexes).
 
-%% Get the average for a specified sliding window period.
-%%
-%% It will only account for the samples recorded in the past `Window' seconds.
--spec get_slide(handler_name(), metric_id(), non_neg_integer()) -> number().
-get_slide(Name, Id, Window) ->
-    gen_server:call(Name, #get_slide{id = Id, window = Window}).
+-doc "Return the sampled count and default window averages for each slide.".
+-spec get_slides(worker_name(), metric_group()) -> #{metric_name() => slide_summary()}.
+get_slides(Name, Id) ->
+    gen_server:call(Name, #get_slides{id = Id}).
 
-%% Get the incremental counters for each histogram bucket together with the
-%% total count and the sum of observations.
--spec get_hists(handler_name(), metric_id()) -> #{metric_name() => hist()}.
+-doc "Return the average for each slide over a window of the given length in seconds.".
+-spec get_slides(worker_name(), metric_group(), non_neg_integer()) -> #{metric_name() => integer()}.
+get_slides(Name, Id, Window) ->
+    gen_server:call(Name, #get_slides{id = Id, window = Window}).
+
+-doc """
+Return the bucket counts, total count, and sum of observations for each histogram
+in the group. Return an empty map for a group without histograms.
+""".
+-spec get_hists(worker_name(), metric_group()) -> #{metric_name() => hist()}.
 get_hists(Name, Id) ->
-    gen_server:call(Name, #get_hists{id = Id}).
-
--spec reset_counters(handler_name(), metric_id()) -> ok.
-reset_counters(Name, Id) ->
-    case get_ref(Name, Id) of
-        not_found ->
-            ok;
-        Ref ->
-            #{size := Size} = counters:info(Ref),
-            lists:foreach(fun(Idx) -> counters:put(Ref, Idx, 0) end, lists:seq(1, Size))
+    case find_pterm_group(Name, Id) of
+        undefined -> #{};
+        Group -> read_hists(Group)
     end.
 
--spec get_metrics(handler_name(), metric_id()) -> metrics().
-get_metrics(Name, Id) ->
-    #{
-        rate => get_rate(Name, Id),
-        counters => get_counters(Name, Id),
-        gauges => get_gauges(Name, Id),
-        slides => get_slide(Name, Id),
-        hists => get_hists(Name, Id)
-    }.
+read_hists(#group{ref = Ref, hists = Indexes}) ->
+    maps:map(fun(_Metric, Hist) -> get_hist(Ref, Hist) end, Indexes).
 
--spec inc(handler_name(), metric_id(), atom()) -> ok.
+-spec reset_counters(worker_name(), metric_group()) -> ok.
+reset_counters(Name, Id) ->
+    case get_pterm(Name) of
+        #{Id := #group{ref = Ref}} when Ref =/= undefined ->
+            #{size := Size} = counters:info(Ref),
+            lists:foreach(fun(Idx) -> counters:put(Ref, Idx, 0) end, lists:seq(1, Size));
+        #{} ->
+            ok
+    end.
+
+-spec get_metrics(worker_name(), metric_group()) -> metrics().
+get_metrics(Name, Id) ->
+    case find_pterm_group(Name, Id) of
+        undefined ->
+            #{
+                rate => #{},
+                counters => #{},
+                gauges => #{},
+                slides => #{},
+                hists => #{}
+            };
+        Group ->
+            #{
+                rate => get_rates(Name, Id),
+                counters => read_counters(Group),
+                gauges => read_gauges(Id, Group),
+                slides => get_slides(Name, Id),
+                hists => read_hists(Group)
+            }
+    end.
+
+-spec inc(worker_name(), metric_group(), atom()) -> ok.
 inc(Name, Id, Metric) ->
     inc(Name, Id, Metric, 1).
 
--spec inc(handler_name(), metric_id(), metric_name(), integer()) -> ok.
+-spec inc(worker_name(), metric_group(), metric_name(), integer()) -> ok.
 inc(Name, Id, Metric, Val) ->
-    case get_counter_ref_and_idx(Name, Id, Metric) of
-        {ok, CounterRef, Idx} ->
+    case get_pterm_group(Name, Id) of
+        #group{ref = CounterRef, counters = #{Metric := Idx}} ->
             counters:add(CounterRef, Idx, Val);
-        {error, Reason} ->
-            throw(
-                {failed_to_update_counter, #{
-                    action => inc,
-                    val => Val,
-                    reason => Reason,
-                    name => Name,
-                    id => Id,
-                    metric => Metric
-                }}
-            )
+        #group{} ->
+            error({metric_not_found, Name, Id, {counter, Metric}})
     end.
 
 %% Set value of counter explicitly, so it can behave as a gauge.
--spec set(handler_name(), metric_id(), metric_name(), integer()) -> ok.
+-spec set(worker_name(), metric_group(), metric_name(), integer()) -> ok.
 set(Name, Id, Metric, Val) ->
-    case get_counter_ref_and_idx(Name, Id, Metric) of
-        {ok, CounterRef, Idx} ->
+    case get_pterm_group(Name, Id) of
+        #group{ref = CounterRef, counters = #{Metric := Idx}} ->
             counters:put(CounterRef, Idx, Val);
-        {error, Reason} ->
-            throw(
-                {failed_to_update_counter, #{
-                    action => set,
-                    val => Val,
-                    reason => Reason,
-                    name => Name,
-                    id => Id,
-                    metric => Metric
-                }}
-            )
+        #group{} ->
+            error({metric_not_found, Name, Id, {counter, Metric}})
     end.
 
-%% Add a sample to the slide.
-%%
-%% Slide is short for "sliding window average" type of metric.
-%%
-%% It allows to monitor an average of some observed values in time,
-%% and it's mainly used for performance analysis. For example, it can
-%% be used to report run time of operations.
-%%
-%% Consider an example:
-%%
-%% ```
-%% emqx_metrics_worker:create_metrics(Name, Id, [{slide, a}]),
-%% emqx_metrics_worker:observe(Name, Id, a, 10),
-%% emqx_metrics_worker:observe(Name, Id, a, 30),
-%% #{a := 20} = emqx_metrics_worker:get_slide(Name, Id, _Window = 1).
-%% '''
-%%
-%% After recording 2 samples, this metric becomes 20 (the average of 10 and 30).
-%%
-%% But after 1 second it becomes 0 again, unless new samples are recorded.
-%%
--spec observe(handler_name(), metric_id(), atom(), integer()) -> ok.
-observe(Name, Id, Metric, Val) ->
-    #{Id := #{ref := CRef, slide := #{Metric := Index}}} = get_pterm(Name),
-    %% Update sum:
-    counters:add(CRef, Index, Val),
-    %% Update number of samples:
-    counters:add(CRef, Index + 1, 1).
+-doc """
+Add a sample to the slide.
 
--spec observe_hist(handler_name(), metric_id(), atom(), integer()) -> ok.
+A slide is a sliding-window average, which allows to monitor the average of
+observed values over time, such as the run time of operations.
+
+```erlang
+ok = emqx_metrics_worker:create_metrics(Name, Id, [{slide, a}]),
+emqx_metrics_worker:observe(Name, Id, a, 10),
+emqx_metrics_worker:observe(Name, Id, a, 30),
+#{a := 20} = emqx_metrics_worker:get_slides(Name, Id, _Window = 1).
+```
+
+After recording two samples in the current interval, the average is 20.
+The worker groups samples by sampling interval and timestamps each group when
+it collects it. A read includes the samples collected within the requested
+window and any samples still in the current interval. It uses integer division
+and returns zero when there are no samples to average.
+""".
+-spec observe(worker_name(), metric_group(), metric_name(), integer()) -> ok.
+observe(Name, Id, Metric, Val) ->
+    case get_pterm_group(Name, Id) of
+        #group{ref = CRef, slides = #{Metric := Index}} ->
+            counters:add(CRef, Index, Val),
+            counters:add(CRef, Index + 1, 1);
+        #group{} ->
+            error({metric_not_found, Name, Id, {slide, Metric}})
+    end.
+
+-doc "Record a value in the named histogram.".
+-spec observe_hist(worker_name(), metric_group(), metric_name(), integer()) -> ok.
 observe_hist(Name, Id, Metric, Val) ->
-    #{Id := #{ref := CRef, hist := #{Metric := {Index, Buckets}}}} = get_pterm(Name),
-    %% Update sum:
-    counters:add(CRef, Index, Val),
-    %% Update bucket counter:
-    update_hist_bucket(CRef, Index + 1, Buckets, Val).
+    case get_pterm_group(Name, Id) of
+        #group{ref = CRef, hists = #{Metric := {Index, Buckets}}} ->
+            %% Update sum:
+            counters:add(CRef, Index, Val),
+            %% Update bucket counter:
+            update_hist_bucket(CRef, Index + 1, Buckets, Val);
+        #group{} ->
+            error({metric_not_found, Name, Id, {hist, Metric}})
+    end.
 
 update_hist_bucket(CRef, Index, [Bucket | _Rest], Val) when Val =< Bucket ->
     counters:add(CRef, Index, 1);
@@ -418,95 +453,92 @@ update_hist_bucket(CRef, Index, [], _Val) ->
 update_hist_bucket(CRef, Index, [_Bucket | Rest], Val) ->
     update_hist_bucket(CRef, Index + 1, Rest, Val).
 
--spec set_gauge(handler_name(), metric_id(), worker_id(), metric_name(), integer()) -> ok.
-set_gauge(Name, Id, WorkerId, Metric, Val) ->
-    Table = ?GAUGE_TABLE(Name),
-    try
-        true = ets:insert(Table, {{Id, Metric, WorkerId}, Val}),
-        ok
-    catch
-        error:badarg ->
-            ok
+-doc """
+Set current value of one contributor for a gauge.
+For example, each buffer worker can report its own queue length, and `get_gauge/3`
+then sums these values to give the total queue length.
+Setting the same contributor's value replaces its previous value.
+Metric must be declared as a gauge.
+""".
+-spec set_gauge(worker_name(), metric_group(), gauge_contributor(), metric_name(), integer()) -> ok.
+set_gauge(Name, Id, Contributor, Metric, Val) ->
+    case get_pterm_group(Name, Id) of
+        #group{gauge_tab = Tab, gauges = #{Metric := true}} ->
+            true = ets:insert(Tab, {{Id, Metric, Contributor}, Val}),
+            ok;
+        #group{} ->
+            error({metric_not_found, Name, Id, {gauge, Metric}})
     end.
 
--spec shift_gauge(handler_name(), metric_id(), worker_id(), metric_name(), integer()) -> ok.
-shift_gauge(Name, Id, WorkerId, Metric, Val) ->
-    Table = ?GAUGE_TABLE(Name),
-    try
-        _ = ets:update_counter(
-            Table,
-            {Id, Metric, WorkerId},
-            Val,
-            {{Id, Metric, WorkerId}, 0}
-        ),
-        ok
-    catch
-        error:badarg ->
-            ok
-    end.
-
--spec get_gauge(handler_name(), metric_id(), metric_name()) -> integer().
+-doc "Return the sum of the contributed values for a gauge, or zero before any are set.".
+-spec get_gauge(worker_name(), metric_group(), metric_name()) -> integer().
 get_gauge(Name, Id, Metric) ->
-    Table = ?GAUGE_TABLE(Name),
-    MatchSpec =
-        ets:fun2ms(
-            fun({{Id0, Metric0, _WorkerId}, Val}) when Id0 =:= Id, Metric0 =:= Metric ->
-                Val
-            end
-        ),
-    try
-        lists:sum(ets:select(Table, MatchSpec))
-    catch
-        error:badarg ->
+    case find_pterm_group(Name, Id) of
+        #group{gauge_tab = Table, gauges = #{Metric := true}} ->
+            MatchSpec =
+                ets:fun2ms(
+                    fun({{Id0, Metric0, _Contributor}, Val}) when Id0 =:= Id, Metric0 =:= Metric ->
+                        Val
+                    end
+                ),
+            lists:sum(ets:select(Table, MatchSpec));
+        #group{} ->
+            error({metric_not_found, Name, Id, {gauge, Metric}});
+        undefined ->
             0
     end.
 
--spec get_gauges(handler_name(), metric_id()) -> map().
+-doc """
+Return the sum for each declared gauge, using zero if no values have been set.
+Return an empty map for a group without gauges.
+""".
+-spec get_gauges(worker_name(), metric_group()) -> #{metric_name() => integer()}.
 get_gauges(Name, Id) ->
-    Table = ?GAUGE_TABLE(Name),
+    case find_pterm_group(Name, Id) of
+        undefined -> #{};
+        Group -> read_gauges(Id, Group)
+    end.
+
+read_gauges(Id, #group{gauge_tab = Tab, gauges = Gauges}) when map_size(Gauges) > 0 ->
     MatchSpec =
         ets:fun2ms(
-            fun({{Id0, Metric, _WorkerId}, Val}) when Id0 =:= Id ->
+            fun({{Id0, Metric, _Contributor}, Val}) when Id0 =:= Id ->
                 {Metric, Val}
             end
         ),
-    try
-        lists:foldr(
-            fun({Metric, Val}, Acc) ->
-                maps:update_with(Metric, fun(X) -> X + Val end, Val, Acc)
-            end,
-            #{},
-            ets:select(Table, MatchSpec)
-        )
-    catch
-        error:badarg ->
-            #{}
-    end.
+    lists:foldl(
+        fun({Metric, Val}, Acc) ->
+            case Acc of
+                #{Metric := Sum} ->
+                    Acc#{Metric := Sum + Val};
+                #{} ->
+                    Acc
+            end
+        end,
+        maps:map(fun(_Metric, true) -> 0 end, Gauges),
+        ets:select(Tab, MatchSpec)
+    );
+read_gauges(_Id, #group{}) ->
+    #{}.
 
--spec delete_gauges(handler_name(), metric_id()) -> ok.
-delete_gauges(Name, Id) ->
-    Table = ?GAUGE_TABLE(Name),
+delete_gauge_rows(Table, Id) ->
     MatchSpec =
         ets:fun2ms(
-            fun({{Id0, _Metric, _WorkerId}, _Val}) when Id0 =:= Id ->
+            fun({{Id0, _Metric, _Contributor}, _Val}) when Id0 =:= Id ->
                 true
             end
         ),
-    try
-        _ = ets:select_delete(Table, MatchSpec),
-        ok
-    catch
-        error:badarg ->
-            ok
-    end.
+    _ = ets:select_delete(Table, MatchSpec),
+    ok.
 
--spec start_link(handler_name()) -> gen_server:start_ret().
+-spec start_link(worker_name()) -> gen_server:start_ret().
 start_link(Name) ->
     start_link(Name, []).
 
--spec start_link(handler_name(), init_metrics()) -> gen_server:start_ret().
+-spec start_link(worker_name(), init_metrics()) -> gen_server:start_ret().
 start_link(Name, InitMetrics) ->
-    gen_server:start_link({local, Name}, ?MODULE, {Name, InitMetrics}, []).
+    Groups = lists:map(fun({Id, Metrics}) -> {Id, desugar(Metrics)} end, InitMetrics),
+    gen_server:start_link({local, Name}, ?MODULE, {Name, Groups}, []).
 
 %%------------------------------------------------------------------------------
 %% gen_server callbacks
@@ -516,85 +548,57 @@ init({Name, InitMetrics}) ->
     erlang:process_flag(trap_exit, true),
     %% the rate metrics
     erlang:send_after(timer:seconds(?SAMPLING), self(), ticking),
-    persistent_term:put(?CntrRef(Name), #{}),
-    _ = ets:new(?GAUGE_TABLE(Name), [named_table, ordered_set, public, {write_concurrency, true}]),
-    case handle_create_initial_metrics(#state{name = Name}, InitMetrics) of
+    GaugeTable = ets:new(?MODULE, [ordered_set, public, {write_concurrency, true}]),
+    State0 = #state{
+        name = Name,
+        gauge_tab = GaugeTable
+    },
+    persistent_term:put(?PTERM_WORKER(Name), #{}),
+    case handle_create_initial_metrics(State0, InitMetrics) of
         {ok, State} ->
             {ok, State};
         {error, Reason} ->
+            persistent_term:erase(?PTERM_WORKER(Name)),
             {stop, Reason}
     end.
 
-handle_call(#get_rate{id = _Id}, _From, State = #state{rates = undefined}) ->
-    {reply, make_rate(0, 0, 0), State};
-handle_call(#get_rate{id = Id}, _From, State = #state{rates = Rates}) ->
-    {reply,
-        case maps:get(Id, Rates, undefined) of
-            undefined -> make_rate(0, 0, 0);
-            RatesPerId -> format_rates_of_id(RatesPerId)
-        end, State};
-handle_call(#create_metrics{id = Id, metrics = Metrics, rate_metrics = RateMetrics}, _From, State0) ->
-    {Result, State} = handle_create_metrics(State0, Id, Metrics, RateMetrics),
-    {reply, Result, State};
-handle_call(#ensure_metrics{id = Id, metrics = Metrics, rate_metrics = RateMetrics}, _From, State0) ->
-    {Result, State} = handle_ensure_metrics(State0, Id, Metrics, RateMetrics),
+handle_call(#get_rates{id = Id}, _From, State = #state{rates = Rates}) ->
+    {reply, format_rates_of_id(maps:get(Id, Rates, #{})), State};
+handle_call(#create_metrics{id = Id, metrics = Metrics}, _From, State0) ->
+    {Result, State} = handle_create_metrics(State0, Id, Metrics),
     {reply, Result, State};
 handle_call(
     #delete_metrics{id = Id},
     _From,
-    State = #state{name = Name, metric_ids = MIDs, rates = Rates, slides = Slides, hists = Hists}
+    State = #state{name = Name, gauge_tab = GaugeTab, specs = Specs, rates = Rates, slides = Slides}
 ) ->
     delete_counters(Name, Id),
-    delete_gauges(Name, Id),
+    delete_gauge_rows(GaugeTab, Id),
     {reply, ok, State#state{
-        metric_ids = sets:del_element(Id, MIDs),
-        rates =
-            case Rates of
-                undefined -> undefined;
-                _ -> maps:remove(Id, Rates)
-            end,
-        slides = maps:remove(Id, Slides),
-        hists = maps:remove(Id, Hists)
+        specs = maps:remove(Id, Specs),
+        rates = maps:remove(Id, Rates),
+        slides = maps:remove(Id, Slides)
     }};
 handle_call(
     #reset_metrics{id = Id},
     _From,
-    State = #state{name = Name, rates = Rates, slides = Slides, hists = Hists}
+    State = #state{name = Name, gauge_tab = GaugeTab, specs = Specs, rates = Rates, slides = Slides}
 ) ->
-    delete_gauges(Name, Id),
-    NewRates =
-        case Rates of
-            undefined ->
-                undefined;
-            _ ->
-                ResetRate =
-                    maps:map(
-                        fun(_Key, _Value) -> #rate{} end,
-                        maps:get(Id, Rates, #{})
-                    ),
-                maps:put(Id, ResetRate, Rates)
-        end,
-    SlideSpecs = [{slide, I} || I <- maps:keys(maps:get(Id, Slides, #{}))],
-    NewSlides = Slides#{Id => create_slides(SlideSpecs)},
-    HistsSpecs = [
-        {hist, I, Buckets}
-     || {I, #hist{buckets = Buckets}} <- maps:to_list(maps:get(Id, Hists, #{}))
-    ],
-    NewHists = Hists#{Id => create_hists(HistsSpecs)},
-    {reply, reset_counters(Name, Id), State#state{
-        rates =
-            NewRates,
-        slides = NewSlides,
-        hists = NewHists
+    Metrics = maps:values(maps:get(Id, Specs, #{})),
+    reset_counters(Name, Id),
+    delete_gauge_rows(GaugeTab, Id),
+    {reply, ok, State#state{
+        rates = put_group(Rates, Id, create_rates(Metrics)),
+        slides = put_group(Slides, Id, create_slides(Metrics))
     }};
 handle_call(
-    #get_slide{id = Id, window = undefined}, _From, State = #state{name = Name, slides = Slides}
+    #get_slides{id = Id, window = undefined}, _From, State = #state{name = Name, slides = Slides}
 ) ->
     SlidesForID = maps:get(Id, Slides, #{}),
     {reply, maps:map(fun(Metric, Slide) -> do_get_slide(Name, Id, Metric, Slide) end, SlidesForID),
         State};
 handle_call(
-    #get_slide{id = Id, window = Window}, _From, State = #state{name = Name, slides = Slides}
+    #get_slides{id = Id, window = Window}, _From, State = #state{name = Name, slides = Slides}
 ) ->
     SlidesForID = maps:get(Id, Slides, #{}),
     {reply,
@@ -602,19 +606,12 @@ handle_call(
             fun(Metric, Slide) -> do_get_slide(Name, Window, Id, Metric, Slide) end, SlidesForID
         ),
         State};
-handle_call(#get_hists{id = Id}, _From, State = #state{name = Name, hists = Hists}) ->
-    HistsForID = maps:get(Id, Hists, #{}),
-    {reply, maps:map(fun(Metric, Hist) -> do_get_hist(Name, Id, Metric, Hist) end, HistsForID),
-        State};
 handle_call(_Request, _From, State) ->
     {reply, ok, State}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info(ticking, State = #state{rates = undefined}) ->
-    erlang:send_after(timer:seconds(?SAMPLING), self(), ticking),
-    {noreply, State};
 handle_info(ticking, State = #state{name = Name, rates = Rates0, slides = Slides0}) ->
     Rates =
         maps:map(
@@ -648,9 +645,8 @@ handle_info(_Info, State) ->
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
-terminate(_Reason, #state{name = Name, metric_ids = MIDs}) ->
-    [delete_counters(Name, Id) || Id <- sets:to_list(MIDs)],
-    persistent_term:erase(?CntrRef(Name)).
+terminate(_Reason, #state{name = Name}) ->
+    persistent_term:erase(?PTERM_WORKER(Name)).
 
 stop(Name) ->
     try
@@ -667,43 +663,14 @@ stop(Name) ->
 %% Internal Functions
 %%------------------------------------------------------------------------------
 
-create_counters(_Name, _Id, []) ->
-    {error, {create_counter_error, must_provide_a_list_of_metrics}};
-create_counters(Name, Id, Metrics) ->
-    %% backup the old counters
-    OlderCounters = maps:with(filter_counters(Metrics), get_counters(Name, Id)),
-    %% create the new counter
-    {Size, Indexes} = create_metric_indexes(Metrics),
-    Counters = get_pterm(Name),
-    CntrRef = counters:new(Size, [write_concurrency]),
-    persistent_term:put(
-        ?CntrRef(Name),
-        Counters#{Id => Indexes#{ref => CntrRef}}
-    ),
-    %% Restore the old counters. Slides/histograms are not restored,
-    %% Slides are periodically zeroed anyway. We do lose some samples in the
-    %% current interval, but that's acceptable for now.
-    %% Histograms may change buckets; also is considered the histogram
-    %% consumer's responsibility to handle zeroing (like Prometheus does).
-    lists:foreach(
-        fun({Metric, N}) ->
-            inc(Name, Id, Metric, N)
-        end,
-        maps:to_list(OlderCounters)
-    ).
-
-%% TODO
-%% better acc
-create_metric_indexes(Metrics) ->
-    create_metric_indexes(Metrics, 1, [], [], []).
+create_metric_indexes(Metrics, Start) ->
+    create_metric_indexes(Metrics, Start, [], [], []).
 
 create_metric_indexes([], Size, Counters, Slides, Hists) ->
-    {Size, #{
-        counter => maps:from_list(Counters),
-        slide => maps:from_list(Slides),
-        hist => maps:from_list(Hists)
-    }};
-create_metric_indexes([{counter, Id} | Rest], Index, Counters, Slides, Hists) ->
+    {Size, maps:from_list(Counters), maps:from_list(Slides), maps:from_list(Hists)};
+create_metric_indexes([{gauge, _} | Rest], Index, Counters, Slides, Hists) ->
+    create_metric_indexes(Rest, Index, Counters, Slides, Hists);
+create_metric_indexes([{counter, Id, _Options} | Rest], Index, Counters, Slides, Hists) ->
     create_metric_indexes(Rest, Index + 1, [{Id, Index} | Counters], Slides, Hists);
 create_metric_indexes([{slide, Id} | Rest], Index, Counters, Slides, Hists) ->
     create_metric_indexes(Rest, Index + 2, Counters, [{Id, Index} | Slides], Hists);
@@ -716,19 +683,27 @@ create_metric_indexes([{hist, Id, Buckets} | Rest], Index, Counters, Slides, His
     ]).
 
 delete_counters(Name, Id) ->
-    persistent_term:put(?CntrRef(Name), maps:remove(Id, get_pterm(Name))).
+    persistent_term:put(?PTERM_WORKER(Name), maps:remove(Id, get_pterm(Name))).
 
-get_ref(Name, Id) ->
+-compile({inline, [get_pterm/1]}).
+get_pterm(Name) ->
+    persistent_term:get(?PTERM_WORKER(Name), #{}).
+
+-compile({inline, [get_pterm_group/2]}).
+get_pterm_group(Name, Id) ->
     case get_pterm(Name) of
-        #{Id := #{ref := Ref}} -> Ref;
-        #{} -> not_found
+        #{Id := Group} ->
+            Group;
+        #{} ->
+            error({group_not_found, Name, Id})
     end.
 
-get_pterm(Name) ->
-    persistent_term:get(?CntrRef(Name), #{}).
+find_pterm_group(Name, Id) ->
+    case persistent_term:get(?PTERM_WORKER(Name), undefined) of
+        undefined -> error({worker_not_found, Name});
+        Groups -> maps:get(Id, Groups, undefined)
+    end.
 
-calculate_rate(_CurrVal, undefined) ->
-    undefined;
 calculate_rate(CurrVal, #rate{
     max = MaxRate0,
     last = LastVal,
@@ -780,7 +755,7 @@ get_slide_window(StartTime, [#slide_datapoint{samples = N, sum = S} | Rest], Acc
     get_slide_window(StartTime, Rest, AccN + N, AccS + S).
 
 get_slide_datapoint(Name, Id, Metric) ->
-    #{Id := #{ref := CRef, slide := #{Metric := Index}}} = get_pterm(Name),
+    #{Id := #group{ref = CRef, slides = #{Metric := Index}}} = get_pterm(Name),
     get_slide_datapoint(CRef, Index).
 
 get_slide_datapoint(CRef, Index) ->
@@ -793,7 +768,7 @@ get_slide_datapoint(CRef, Index) ->
     }.
 
 update_slide(Name, Id, Metric, Slide0 = #slide{n_samples = NSamples, datapoints = DPs}) ->
-    #{Id := #{ref := CRef, slide := #{Metric := Index}}} = get_pterm(Name),
+    #{Id := #group{ref = CRef, slides = #{Metric := Index}}} = get_pterm(Name),
     Datapoint = get_slide_datapoint(CRef, Index),
     %% Reset counters:
     counters:put(CRef, Index, 0),
@@ -803,8 +778,8 @@ update_slide(Name, Id, Metric, Slide0 = #slide{n_samples = NSamples, datapoints 
         n_samples = Datapoint#slide_datapoint.samples + NSamples
     }.
 
-do_get_hist(Name, Id, Metric, #hist{buckets = Buckets}) ->
-    #{Id := #{ref := CRef, hist := #{Metric := {Index, _}}}} = get_pterm(Name),
+-spec get_hist(counters:counters_ref(), {pos_integer(), hist_bucket_spec()}) -> hist().
+get_hist(CRef, {Index, Buckets}) ->
     Sum = counters:get(CRef, Index),
     {BucketCounts, TotalCount} = get_incremental_bucket_counts(CRef, Index + 1, Buckets, 0, []),
     #{
@@ -846,34 +821,28 @@ precision(Float, N) ->
 desugar(Metrics) ->
     lists:map(
         fun
-            (Atom) when is_atom(Atom) ->
-                {counter, Atom};
+            (Name) when is_atom(Name) ->
+                {counter, Name, []};
+            ({counter, Name}) ->
+                {counter, Name, []};
             ({hist, Name}) ->
                 {hist, Name, ?DEFAULT_HIST_BUCKETS};
             ({hist, Name, Buckets}) ->
                 {hist, Name, lists:sort(Buckets)};
-            (Spec = {_, _}) ->
+            (Spec = {counter, _, Opts}) when is_list(Opts) ->
+                Spec;
+            (Spec = {Kind, _}) when Kind =:= gauge; Kind =:= slide ->
                 Spec
         end,
         Metrics
     ).
 
-filter_counters(Metrics) ->
-    [K || {counter, K} <- Metrics].
-
-normalize_initial_metrics(InitMetrics) ->
-    lists:map(
-        fun
-            ({Id, Metrics0}) ->
-                Metrics = desugar(Metrics0),
-                RateMetrics = filter_counters(Metrics),
-                {Id, Metrics, RateMetrics};
-            ({Id, Metrics0, RateMetrics}) ->
-                Metrics = desugar(Metrics0),
-                {Id, Metrics, RateMetrics}
-        end,
-        InitMetrics
-    ).
+create_rates(Metrics) ->
+    maps:from_list([
+        {Metric, #rate{}}
+     || {counter, Metric, Opts} <- Metrics,
+        lists:member(rate, Opts)
+    ]).
 
 create_slides(Metrics) ->
     EmptyDatapoints = [
@@ -882,94 +851,75 @@ create_slides(Metrics) ->
     ],
     maps:from_list([{K, #slide{datapoints = EmptyDatapoints}} || {slide, K} <- Metrics]).
 
-create_hists(Metrics) ->
-    maps:from_list([
-        {K, #hist{buckets = Buckets}}
-     || {hist, K, Buckets} <- Metrics
-    ]).
-
-is_superset_of(RateMetrics, Metrics) ->
-    case RateMetrics -- filter_counters(Metrics) of
-        [] ->
-            true;
-        [_ | _] ->
-            false
+handle_create_initial_metrics(State, []) ->
+    {ok, State};
+handle_create_initial_metrics(State0, [{Id, Metrics} | Rest]) ->
+    case handle_create_metrics(State0, Id, Metrics) of
+        {ok, State} -> handle_create_initial_metrics(State, Rest);
+        {Error, _State} -> Error
     end.
 
-handle_create_metrics(#state{name = Name} = State0, Id, Metrics, RateMetrics) ->
-    #state{metric_ids = MIDs0, rates = Rates0, slides = Slides0, hists = Hists0} = State0,
-    case is_superset_of(RateMetrics, Metrics) of
-        true ->
-            RatesPerId = maps:from_list([{M, #rate{}} || M <- RateMetrics]),
-            Rates =
-                case Rates0 of
-                    undefined -> #{Id => RatesPerId};
-                    _ -> Rates0#{Id => RatesPerId}
-                end,
-            Slides = Slides0#{Id => create_slides(Metrics)},
-            Hists = Hists0#{Id => create_hists(Metrics)},
-            MIDs = sets:add_element(Id, MIDs0),
-            State = State0#state{
-                metric_ids = MIDs,
-                rates = Rates,
-                slides = Slides,
-                hists = Hists
-            },
-            Result = create_counters(Name, Id, Metrics),
-            {Result, State};
-        false ->
-            {{error, {not_super_set_of, {RateMetrics, Metrics}}}, State0}
+handle_create_metrics(State = #state{name = Name, specs = Specs}, Id, Metrics) ->
+    case missing_metrics(Metrics, maps:get(Id, Specs, #{}), []) of
+        {ok, [], _} ->
+            {ok, State};
+        {ok, Added, GroupSpecs} ->
+            Groups = get_pterm(Name),
+            Group = maps:get(Id, Groups, #group{gauge_tab = State#state.gauge_tab}),
+            NewGroup = add_metric_storage(Added, Group),
+            NewState = add_metric_state(Id, Added, State#state{specs = Specs#{Id => GroupSpecs}}),
+            persistent_term:put(?PTERM_WORKER(Name), Groups#{Id => NewGroup}),
+            {ok, NewState};
+        {error, _} = Error ->
+            {Error, State}
     end.
 
-handle_create_initial_metrics(State0, []) ->
-    {ok, State0};
-handle_create_initial_metrics(State0, [{Id, Metrics, RateMetrics} | Rest]) ->
-    case handle_create_metrics(State0, Id, Metrics, RateMetrics) of
-        {ok, State1} ->
-            handle_create_initial_metrics(State1, Rest);
-        {{error, _} = Error, _State} ->
-            Error
-    end.
-
-handle_ensure_metrics(#state{name = Name} = State0, Id, Metrics, RateMetrics) ->
-    #state{metric_ids = MIDs, rates = Rates, slides = Slides, hists = Hists} = State0,
-    HasMetricId = sets:is_element(Id, MIDs),
-    %% Chech if all counters are present
-    CounterKeys = filter_counters(Metrics),
-    CurrentCounters = get_counters(Name, Id),
-    HasAllCounters = [] =:= (CounterKeys -- maps:keys(CurrentCounters)),
-    %% Check if all rates are present
-    CurrentRates =
-        %% todo: no need to have `undefined' here?
-        case Rates of
-            #{Id := Rs} -> maps:keys(Rs);
-            _ -> []
-        end,
-    HasRates = [] =:= (RateMetrics -- CurrentRates),
-    %% Check if all slides are present
-    SlideKeys = [K || {slide, K} <- Metrics],
-    CurrentSlides = maps:keys(maps:get(Id, Slides, #{})),
-    HasSlides = [] =:= (SlideKeys -- CurrentSlides),
-    %% Check if all histograms are present
-    HistKeys = [K || {hist, K, _} <- Metrics],
-    CurrentHists = maps:keys(maps:get(Id, Hists, #{})),
-    HasHists = [] =:= (HistKeys -- CurrentHists),
-    case HasMetricId andalso HasAllCounters andalso HasRates andalso HasSlides andalso HasHists of
-        true ->
-            {{ok, already_created}, State0};
-        false ->
-            case handle_create_metrics(State0, Id, Metrics, RateMetrics) of
-                {ok, State} -> {{ok, created}, State};
-                {Result, State} -> {Result, State}
-            end
-    end.
-
-get_counter_ref_and_idx(Name, Id, Metric) ->
-    case get_pterm(Name) of
-        #{Id := #{ref := CounterRef, counter := #{Metric := Idx}}} ->
-            {ok, CounterRef, Idx};
-        #{Id := #{ref := _CounterRef, counter := _Indexes}} ->
-            {error, metric_not_found};
+missing_metrics([], Specs, Added) ->
+    {ok, lists:reverse(Added), Specs};
+missing_metrics([Spec | Rest], Specs, Added) ->
+    Metric = element(2, Spec),
+    case Specs of
+        #{Metric := Spec} ->
+            missing_metrics(Rest, Specs, Added);
+        #{Metric := _} ->
+            {error, {conflict, Metric}};
         #{} ->
-            {error, no_ref}
+            missing_metrics(Rest, Specs#{Metric => Spec}, [Spec | Added])
     end.
+
+add_metric_storage(Metrics, Group = #group{ref = OldRef, nextidx = Start}) ->
+    Gauges = maps:from_keys([Metric || {gauge, Metric} <- Metrics], true),
+    case create_metric_indexes(Metrics, Start) of
+        {Start, _, _, _} ->
+            Group#group{gauges = maps:merge(Group#group.gauges, Gauges)};
+        {Next, Counters, Slides, Hists} ->
+            Ref = counters:new(Next - 1, [write_concurrency]),
+            lists:foreach(
+                fun(Index) -> counters:put(Ref, Index, counters:get(OldRef, Index)) end,
+                lists:seq(1, Start - 1)
+            ),
+            Group#group{
+                ref = Ref,
+                nextidx = Next,
+                counters = maps:merge(Group#group.counters, Counters),
+                slides = maps:merge(Group#group.slides, Slides),
+                hists = maps:merge(Group#group.hists, Hists),
+                gauges = maps:merge(Group#group.gauges, Gauges)
+            }
+    end.
+
+add_metric_state(Id, Metrics, State = #state{rates = Rates, slides = Slides}) ->
+    State#state{
+        rates = merge_group(Rates, Id, create_rates(Metrics)),
+        slides = merge_group(Slides, Id, create_slides(Metrics))
+    }.
+
+merge_group(Groups, _Id, Added) when map_size(Added) =:= 0 ->
+    Groups;
+merge_group(Groups, Id, Added) ->
+    Groups#{Id => maps:merge(maps:get(Id, Groups, #{}), Added)}.
+
+put_group(Groups, Id, Metrics) when map_size(Metrics) =:= 0 ->
+    maps:remove(Id, Groups);
+put_group(Groups, Id, Metrics) ->
+    Groups#{Id => Metrics}.

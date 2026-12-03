@@ -439,18 +439,17 @@ maybe_add_precondition(SourceState, Precondition) ->
 
 init_metrics(Source) ->
     Type = type(Source),
-    case emqx_metrics_worker:has_metrics(authz_metrics, Type) of
-        %% Don't reset the metrics if it already exists
-        true ->
-            ok;
-        false ->
-            emqx_metrics_worker:create_metrics(
-                authz_metrics,
-                Type,
-                [total, allow, deny, nomatch, ignore],
-                [total]
-            )
-    end.
+    emqx_metrics_worker:create_metrics(
+        authz_metrics,
+        Type,
+        [
+            {counter, total, [rate]},
+            {counter, allow},
+            {counter, deny},
+            {counter, nomatch},
+            {counter, ignore}
+        ]
+    ).
 
 %%------------------------------------------------------------------------------
 %% AuthZ callbacks

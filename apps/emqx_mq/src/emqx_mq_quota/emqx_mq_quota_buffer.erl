@@ -89,7 +89,10 @@ like (slab, {index topic, fence topic}) in case of MQs in DS storage.
 ) -> ok.
 -callback quota_buffer_max_size() -> pos_integer().
 -callback quota_buffer_flush_interval() -> non_neg_integer().
--callback quota_buffer_notify_queue_size(emqx_metrics_worker:worker_id(), non_neg_integer()) -> ok.
+-callback quota_buffer_notify_queue_size(
+    emqx_metrics_worker:gauge_contributor(),
+    non_neg_integer()
+) -> ok.
 
 -define(AUTO_RECONNECT_INTERVAL, 2).
 
