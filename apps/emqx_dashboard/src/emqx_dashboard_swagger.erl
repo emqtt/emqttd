@@ -4,6 +4,8 @@
 
 -module(emqx_dashboard_swagger).
 
+-elvis([{elvis_style, no_invalid_dynamic_calls, #{ignore => [emqx_dashboard_swagger]}}]).
+
 -include_lib("typerefl/include/types.hrl").
 -include_lib("hocon/include/hoconsc.hrl").
 -include_lib("kernel/include/logger.hrl").
@@ -306,7 +308,7 @@ gen_api_schema_json_iodata(SchemaMod, SchemaInfo, Converter) ->
         #{},
         ApiSpec0
     ),
-    Components = lists:foldl(fun(M, Acc) -> maps:merge(M, Acc) end, #{}, Components0),
+    Components = lists:foldl(fun maps:merge/2, #{}, Components0),
     emqx_utils_json:encode_proplist(
         #{
             info => SchemaInfo,
@@ -358,7 +360,10 @@ filter_check_request_and_translate_body_atom_keys(Request, RequestMeta) ->
     end,
     translate_req(Request, RequestMeta, CheckFun).
 
-translate_req(Request, ReqMeta = #{module := Module}, CheckFun) ->
+translate_req(Request, ReqMeta = #{module := Module}, CheckFun0) ->
+    %% A request from a namespaced user is checked with the namespace rules.
+    SecretOpts = emqx_schema_secret:check_opts(emqx_dashboard:get_namespace(Request)),
+    CheckFun = fun(Schema, Map, Opts) -> CheckFun0(Schema, Map, maps:merge(Opts, SecretOpts)) end,
     Spec = find_req_apispec(ReqMeta),
     try
         Params = maps:get(parameters, Spec, []),
@@ -1146,7 +1151,10 @@ is_hidden(Hocon) ->
     hocon_schema:is_hidden(Hocon, #{include_importance_up_from => ?IMPORTANCE_NO_DOC}).
 
 is_required(Hocon) ->
-    hocon_schema:field_schema(Hocon, required) =:= true.
+    case hocon_schema:field_schema(Hocon, required) of
+        true -> true;
+        _ -> false
+    end.
 
 fix_empty_props([]) ->
     #{};

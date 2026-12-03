@@ -924,6 +924,8 @@ handle_data(
 %%   knows how many bytes it still needs, read them now, up to MAX_RECV_SIZE.
 %%   Otherwise wait for the select.
 -compile({inline, [request_more_data_msgs/2]}).
+request_more_data_msgs(_RequestMore, disconnect) ->
+    [];
 request_more_data_msgs(armed, More) when is_integer(More), More > 0 ->
     [{request_more_data, min(More, ?MAX_RECV_SIZE)}];
 request_more_data_msgs(true, More) when is_integer(More) ->
@@ -1126,6 +1128,10 @@ run_stream_parser(<<>>, Acc, N, NParseState, State) ->
     {0, N, Acc, State#state{parser = NParseState}};
 run_stream_parser(Data, Acc, N, ParseState, State) ->
     case emqx_frame:parse(Data, ParseState) of
+        {?PACKET(?DISCONNECT) = Packet, _Rest, NParseState} ->
+            %% A client must not send more packets after DISCONNECT.
+            %% Do not parse the rest of the data, and do not read more.
+            {disconnect, N + 1, [Packet | Acc], State#state{parser = NParseState}};
         {Packet, Rest, NParseState} ->
             run_stream_parser(Rest, [Packet | Acc], N + 1, NParseState, State);
         {More, NParseState} ->

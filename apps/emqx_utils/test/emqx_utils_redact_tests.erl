@@ -75,6 +75,22 @@ redact_wrapped_secret_test() ->
         })
     ).
 
+no_redact_empty_secret_test_() ->
+    %% An empty secret has nothing to hide. It stays readable, so an API client
+    %% can tell an unset secret from a configured one.
+    [
+        ?_assertEqual(#{secret_key => <<>>}, redact(#{secret_key => <<>>})),
+        ?_assertEqual(#{<<"security_token">> => <<>>}, redact(#{<<"security_token">> => <<>>})),
+        ?_assertEqual(#{password => ""}, redact(#{password => ""})),
+        ?_assertEqual(#{password => <<>>}, redact(#{password => emqx_secret:wrap(<<>>)})),
+        ?_assertEqual(
+            #{headers => #{<<"authorization">> => <<>>}},
+            redact(#{headers => #{<<"authorization">> => <<>>}})
+        ),
+        %% A blank is not empty.
+        ?_assertEqual(#{password => <<"******">>}, redact(#{password => <<" ">>}))
+    ].
+
 redact_sentinel_password_test() ->
     ?assertEqual(
         #{sentinel_password => <<"******">>},

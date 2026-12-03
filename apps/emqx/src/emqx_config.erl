@@ -16,7 +16,6 @@
 -include("emqx_config.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("hocon/include/hocon.hrl").
--include("emqx_config.hrl").
 
 -export([
     init_load/1,
@@ -25,6 +24,7 @@
     has_deprecated_file/0,
     delete_override_conf_files/0,
     check_config/2,
+    check_config/3,
     fill_defaults/1,
     fill_defaults/2,
     normalize_raw_conf/1,

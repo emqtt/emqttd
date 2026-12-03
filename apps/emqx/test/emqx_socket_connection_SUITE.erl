@@ -343,6 +343,36 @@ send_in_chunks(Sock, Bin, Size) when byte_size(Bin) > Size ->
 send_in_chunks(Sock, Bin, _Size) ->
     ok = gen_tcp:send(Sock, Bin).
 
+-doc """
+After DISCONNECT, the socket parser ignores the remaining packets and the
+connection does not schedule another read, including when a select is armed.
+""".
+t_parse_incoming_stops_at_disconnect(_) ->
+    ok = meck_esockd_socket([no_history]),
+    try
+        Data = iolist_to_binary([
+            emqx_frame:serialize(?DISCONNECT_PACKET()),
+            emqx_frame:serialize(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<"after">>)),
+            <<16#82, 16#06, 16#00, 16#01, 16#00, 16#01, $t, 16#03>>
+        ]),
+        State = connstate_after_connect(channel(connected)),
+        ?assertMatch(
+            {disconnect, 1, [?PACKET(?DISCONNECT)], _},
+            emqx_socket_connection:parse_incoming(Data, State)
+        ),
+        lists:foreach(
+            fun(Recv) ->
+                ?assertMatch(
+                    {ok, [{incoming, ?PACKET(?DISCONNECT)}], _},
+                    emqx_socket_connection:handle_msg({Recv, Data}, State)
+                )
+            end,
+            [recv_more, recv_armed]
+        )
+    after
+        ok = meck:unload(esockd_socket)
+    end.
+
 t_parse_incoming_first_packet_hints(_) ->
     ok = meck_esockd_socket([no_history]),
     ok = meck:new(emqx_frame, [passthrough, no_history, no_link]),

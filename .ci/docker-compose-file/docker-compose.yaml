@@ -2,7 +2,7 @@ services:
   erlang:
     hostname: erlang.emqx.net
     container_name: erlang
-    image: ${DOCKER_CT_RUNNER_IMAGE:-ghcr.io/emqx/emqx-builder/6.3-6:1.19.1-28.5.0.7-10-ubuntu24.04}
+    image: ${DOCKER_CT_RUNNER_IMAGE:-ghcr.io/emqx/emqx-builder/6.3-7:1.19.1-28.5.0.7-10-ubuntu24.04}
     env_file:
       - credentials.env
       - conf.env
