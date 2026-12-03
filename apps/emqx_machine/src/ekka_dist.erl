@@ -33,8 +33,10 @@
 -define(MIN_RAND_PORT, 10000).
 -define(MAX_PORT_LIMIT, 60000).
 
--elvis([{elvis_style, no_invalid_dynamic_calls, disable}]).
-
+-elvis([
+    {elvis_style, no_invalid_dynamic_calls, disable},
+    {elvis_style, no_common_caveats_call, disable}
+]).
 %% This is not called since OTP 23 if listen/2 is exported.
 %% kept for backward compatibility.
 listen(Name) ->

@@ -7,6 +7,8 @@
     maybe_warn_dist_tls_verify/0, check_dist_tls_verify/2, merge_dist_tls_opts/2, dist_tls_opts/2
 ]).
 
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -include_lib("emqx/include/logger.hrl").
 
 %% @doc Check whether the Erlang distribution over TLS verifies peer

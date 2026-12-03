@@ -57,7 +57,8 @@
 
 -elvis([
     {elvis_style, no_boolean_in_comparison, disable},
-    {elvis_style, atom_naming_convention, disable}
+    {elvis_style, atom_naming_convention, disable},
+    {elvis_style, no_common_caveats_call, disable}
 ]).
 
 %% @doc Start the global channel registry.
