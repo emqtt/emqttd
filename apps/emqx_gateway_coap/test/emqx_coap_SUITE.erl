@@ -100,17 +100,44 @@ init_per_testcase(_, Config) ->
     ok = meck:new(emqx_access_control, [passthrough]),
     Config.
 
-end_per_testcase(t_heartbeat, Config) ->
+end_per_testcase(TestCase, Config) ->
+    try
+        end_testcase(TestCase, Config)
+    after
+        close_udp_peers()
+    end.
+
+end_testcase(t_heartbeat, Config) ->
     OldConf = ?config(old_conf, Config),
     {ok, _} = emqx_gateway_conf:update_gateway(coap, OldConf),
     ok;
-end_per_testcase(t_connection_with_expire, Config) ->
+end_testcase(t_connection_with_expire, Config) ->
     snabbkaffe:stop(),
     meck:unload(emqx_access_control),
     Config;
-end_per_testcase(_, Config) ->
+end_testcase(_, Config) ->
     ok = meck:unload(emqx_access_control),
     Config.
+
+close_udp_peers() ->
+    %% Closing a client UDP socket does not close its gateway peer. If a later
+    %% case reuses the source port, it inherits that peer's captured config.
+    ListenerRef = {'coap:udp:default', 5683},
+    Peers = supervisor:which_children(esockd:listener(ListenerRef)),
+    lists:foreach(fun({_, Pid, _, _}) -> stop_udp_peer(Pid) end, Peers),
+    ?retry(10, 500, ?assertEqual(0, esockd:get_current_connections(ListenerRef))).
+
+stop_udp_peer(Pid) ->
+    try
+        proc_lib:stop(Pid, shutdown, 5000)
+    catch
+        exit:Reason:Stacktrace ->
+            %% A peer may also stop on its own while teardown is running.
+            case is_process_alive(Pid) of
+                false -> ok;
+                true -> erlang:raise(exit, Reason, Stacktrace)
+            end
+    end.
 
 default_config() ->
     ?CONF_DEFAULT.
