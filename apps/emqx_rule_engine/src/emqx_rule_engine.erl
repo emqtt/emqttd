@@ -6,6 +6,13 @@
 
 -behaviour(gen_server).
 
+%% Registered external function names are atoms derived from exported names.
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_rule_engine, external_functions_specs, 2}]
+    }}
+]).
+
 -include("rule_engine.hrl").
 -include("emqx_rule_engine_internal.hrl").
 -include_lib("emqx/include/logger.hrl").

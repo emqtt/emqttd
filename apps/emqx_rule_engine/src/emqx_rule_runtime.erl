@@ -39,8 +39,10 @@
 -type rule() :: emqx_rule_engine:rule().
 
 -elvis([
-    {elvis_style, invalid_dynamic_call, #{ignore => [emqx_rule_runtime]}},
-    {elvis_style, used_ignored_variable, disable}
+    %% Rule actions can name a callback module and function.
+    {elvis_style, no_invalid_dynamic_calls, #{
+        ignore => [{emqx_rule_runtime, do_handle_action2, 4}]
+    }}
 ]).
 
 -define(ephemeral_alias(TYPE, NAME),
@@ -836,17 +838,17 @@ nested_put(Alias, Val, Columns0) ->
     Columns = ensure_decoded_payload(Alias, Columns0),
     emqx_rule_maps:nested_put(Alias, Val, Columns).
 
-eval_action_reply_to(_TraceCtx, #{is_fallback := true} = _RequestContext) ->
+eval_action_reply_to(_TraceCtx, #{is_fallback := true} = RequestContext) ->
     %% If this is the result of running a fallback action, we don't want to bump any
     %% metrics from the rule containing the primary action that triggered this.
     %% XXX:
     %% FOR OTEL fallback actions, should end it's span here or in buffer worker?
-    ?EXT_TRACE_HANDLE_ACTION_STOP(#{}, _RequestContext),
+    ?EXT_TRACE_HANDLE_ACTION_STOP(#{}, RequestContext),
     ok;
-eval_action_reply_to(TraceCtx, #{result := Result} = _RequestContext) ->
+eval_action_reply_to(TraceCtx, #{result := Result} = RequestContext) ->
     %% end otel span `handle_action_end' here
     do_eval_action_reply_to(TraceCtx, Result),
-    ?EXT_TRACE_HANDLE_ACTION_STOP(#{}, _RequestContext),
+    ?EXT_TRACE_HANDLE_ACTION_STOP(#{}, RequestContext),
     Result.
 
 do_eval_action_reply_to(TraceCtx, Result) ->
