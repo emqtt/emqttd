@@ -778,7 +778,7 @@ init({DataIn, Opts}) ->
     ok = set_log_meta(Data),
     emqx_resource_cache_cleaner:add_cache(ResId, self()),
     % Ensure metrics for the resource
-    {ok, _} = emqx_resource_metrics:ensure_metrics(ResId),
+    ok = emqx_resource_metrics:create_metrics(ResId),
     IsEnabled = maps:get(enable, Config, true),
     StartAfterCreated = maps:get(start_after_created, Opts, IsEnabled),
     case IsEnabled andalso StartAfterCreated of
@@ -1085,7 +1085,7 @@ handle_remove_event(From, ClearMetrics, Data0) ->
 start_resource(Data0, From) ->
     %% in case the emqx_resource:call_start/2 hangs, the lookup/1 can read status from the cache
     #data{id = ResId, mod = Mod, config = Config} = Data0,
-    ok = ensure_metrics(ResId),
+    ok = create_metrics(ResId),
     case emqx_resource:call_start(ResId, Mod, Config) of
         {ok, ResourceState} ->
             Data1 = Data0#data{status = ?status_connecting, state = ResourceState},
@@ -1233,7 +1233,7 @@ add_channels_to_resource_state([{ChannelId, ChannelConfig} | Rest], Data, Action
         state = State,
         added_channels = AddedChannelsMap
     } = Data,
-    ensure_metrics(ChannelId),
+    ok = create_metrics(ChannelId),
     case
         emqx_resource:call_add_channel(
             ResId, Mod, State, ChannelId, ChannelConfig
@@ -2580,9 +2580,8 @@ set_log_meta(Data) ->
 %% might be lost for a running resource, and future attempts to bump them result in
 %% errors.  As mitigation, we ensure such metrics are created here so that restarting
 %% the resource or resetting its metrics can recreate them.
-ensure_metrics(ResId) ->
-    {ok, _} = emqx_resource_metrics:ensure_metrics(ResId),
-    ok.
+create_metrics(ResId) ->
+    emqx_resource_metrics:create_metrics(ResId).
 
 %% When a resource enters a `?status_disconnected' state, late channel health check
 %% replies are useless and could corrup state.
@@ -2773,7 +2772,7 @@ collect_channel_operations(N, Acc) ->
 ensure_channel_metrics_exist(Data) ->
     lists:foreach(
         fun({ChannelId, _Config}) ->
-            {ok, _} = emqx_resource_metrics:ensure_metrics(ChannelId)
+            ok = emqx_resource_metrics:create_metrics(ChannelId)
         end,
         emqx_resource:call_get_channels(Data#data.id, Data#data.mod)
     ).

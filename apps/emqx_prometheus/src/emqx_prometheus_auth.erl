@@ -480,16 +480,8 @@ update_latency_metrics(_) ->
 update_histogram_buckets(Worker, Id, Buckets) ->
     Hists = emqx_metrics_worker:get_hists(Worker, Id),
     ok = emqx_metrics_worker:clear_metrics(Worker, Id),
-    lists:foreach(
-        fun({Name, _}) ->
-            ok = emqx_metrics_worker:create_metrics(
-                Worker,
-                Id,
-                [{hist, Name, Buckets}]
-            )
-        end,
-        maps:to_list(Hists)
-    ).
+    Specs = [{hist, Name, Buckets} || Name <- maps:keys(Hists)],
+    emqx_metrics_worker:create_metrics(Worker, Id, Specs).
 
 %%--------------------------------------------------------------------
 %% Helper funcs

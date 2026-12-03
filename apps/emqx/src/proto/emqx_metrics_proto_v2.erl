@@ -22,8 +22,8 @@ introduced_in() ->
 
 -spec get_metrics(
     [node()],
-    emqx_metrics_worker:handler_name(),
-    emqx_metrics_worker:metric_id(),
+    emqx_metrics_worker:worker_name(),
+    emqx_metrics_worker:metric_group(),
     timeout()
 ) -> emqx_rpc:erpc_multicall(emqx_metrics_worker:metrics()).
 get_metrics(Nodes, HandlerName, MetricId, Timeout) ->
@@ -35,8 +35,8 @@ get_metrics(Nodes, HandlerName, MetricId, Timeout) ->
 
 -spec reset_metrics(
     [node()],
-    emqx_metrics_worker:handler_name(),
-    emqx_metrics_worker:metric_id(),
+    emqx_metrics_worker:worker_name(),
+    emqx_metrics_worker:metric_group(),
     timeout()
 ) -> emqx_rpc:erpc_multicall(emqx_metrics_worker:metrics()).
 reset_metrics(Nodes, HandlerName, MetricId, Timeout) ->

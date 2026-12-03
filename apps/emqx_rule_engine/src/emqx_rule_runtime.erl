@@ -1053,22 +1053,22 @@ metric_inc(RuleResId, Metric) ->
     try
         emqx_metrics_worker:inc(rule_metrics, RuleResId, Metric)
     catch
-        throw:{failed_to_update_counter, #{
-            reason := Reason,
-            name := Name,
-            id := Id,
-            metric := Metric
-        }} ->
-            ?SLOG_THROTTLE(
-                warning,
-                #{
-                    msg => failed_to_update_metric_counter,
-                    action => inc,
-                    reason => Reason,
-                    name => Name,
-                    id => Id,
-                    metric => Metric
-                }
-            ),
-            ok
+        error:{group_not_found, _, RuleResId} ->
+            log_metric_update_failed(RuleResId, Metric, group_not_found);
+        error:{metric_not_found, _, RuleResId, {counter, Metric}} ->
+            log_metric_update_failed(RuleResId, Metric, metric_not_found)
     end.
+
+log_metric_update_failed(RuleResId, Metric, Reason) ->
+    ?SLOG_THROTTLE(
+        warning,
+        #{
+            msg => failed_to_update_metric_counter,
+            action => inc,
+            reason => Reason,
+            name => rule_metrics,
+            id => RuleResId,
+            metric => Metric
+        }
+    ),
+    ok.

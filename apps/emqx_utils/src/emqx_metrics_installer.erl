@@ -17,8 +17,8 @@ needs metrics to be present in a shared "parent" metrics worker.
 
 %% API functions
 -export([
-    start_link/4,
-    child_spec/5
+    start_link/3,
+    child_spec/4
 ]).
 
 %% gen_server callbacks
@@ -32,37 +32,35 @@ needs metrics to be present in a shared "parent" metrics worker.
 
 -spec child_spec(
     _ChildId :: term(),
-    emqx_metrics_worker:handler_name(),
-    emqx_metrics_worker:metric_id(),
-    [emqx_metrics_worker:metric_spec()],
-    [emqx_metrics_worker:metric_name()]
+    emqx_metrics_worker:worker_name(),
+    emqx_metrics_worker:metric_group(),
+    [emqx_metrics_worker:metric_spec()]
 ) -> supervisor:child_spec().
-child_spec(ChldName, Name, MetricId, Metrics, RateMetrics) ->
+child_spec(ChldName, Name, MetricId, Metrics) ->
     #{
         id => ChldName,
-        start => {?MODULE, start_link, [Name, MetricId, Metrics, RateMetrics]},
+        start => {?MODULE, start_link, [Name, MetricId, Metrics]},
         restart => permanent,
         shutdown => 5000,
         type => worker
     }.
 
 -spec start_link(
-    emqx_metrics_worker:handler_name(),
-    emqx_metrics_worker:metric_id(),
-    [emqx_metrics_worker:metric_spec()],
-    [emqx_metrics_worker:metric_name()]
+    emqx_metrics_worker:worker_name(),
+    emqx_metrics_worker:metric_group(),
+    [emqx_metrics_worker:metric_spec()]
 ) -> gen_server:start_ret().
-start_link(Name, MetricId, Metrics, RateMetrics) ->
-    gen_server:start_link(?MODULE, {Name, MetricId, Metrics, RateMetrics}, []).
+start_link(Name, MetricId, Metrics) ->
+    gen_server:start_link(?MODULE, {Name, MetricId, Metrics}, []).
 
 %%------------------------------------------------------------------------------
 %% gen_server callbacks
 %%------------------------------------------------------------------------------
 
-init({Name, MetricId, Metrics, RateMetrics}) ->
+init({Name, MetricId, Metrics}) ->
     erlang:process_flag(trap_exit, true),
-    case emqx_metrics_worker:ensure_metrics(Name, MetricId, Metrics, RateMetrics) of
-        {ok, _} ->
+    case emqx_metrics_worker:create_metrics(Name, MetricId, Metrics) of
+        ok ->
             ok = emqx_metrics_worker:reset_metrics(Name, MetricId),
             {ok, {Name, MetricId}, hibernate};
         {error, Reason} ->
