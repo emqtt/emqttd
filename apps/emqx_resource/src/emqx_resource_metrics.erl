@@ -16,7 +16,6 @@
 
 -export([
     create_metrics/1,
-    ensure_metrics/1,
     reset_metrics/1,
     clear_metrics/1,
     get_metrics/1
@@ -92,26 +91,25 @@
 
 %% Update `emqx_bridge_v2_api:{format_metrics,empty_metrics}` when adding a new metric.
 -define(METRICS, [
-    'matched',
-    'retried',
-    'retried.success',
-    'retried.failed',
-    'success',
-    'late_reply',
-    'failed',
-    'dropped',
-    'dropped.expired',
-    'dropped.queue_full',
-    'dropped.resource_not_found',
-    'dropped.resource_stopped',
-    'dropped.other',
-    'received',
-    'aggregated_upload.success',
-    'aggregated_upload.failure'
-]).
-
--define(RATE_METRICS, [
-    'matched'
+    {counter, 'matched', [rate]},
+    {counter, 'retried'},
+    {counter, 'retried.success'},
+    {counter, 'retried.failed'},
+    {counter, 'success'},
+    {counter, 'late_reply'},
+    {counter, 'failed'},
+    {counter, 'dropped'},
+    {counter, 'dropped.expired'},
+    {counter, 'dropped.queue_full'},
+    {counter, 'dropped.resource_not_found'},
+    {counter, 'dropped.resource_stopped'},
+    {counter, 'dropped.other'},
+    {counter, 'received'},
+    {counter, 'aggregated_upload.success'},
+    {counter, 'aggregated_upload.failure'},
+    {gauge, inflight},
+    {gauge, queuing},
+    {gauge, queuing_bytes}
 ]).
 
 -define(TELEMETRY_PREFIX, emqx, resource).
@@ -294,13 +292,10 @@ handle_gauge_telemetry_event(Event, ID, WorkerID, Val) ->
 
 %%
 
--spec create_metrics(resource_id()) -> ok.
+-spec create_metrics(resource_id()) ->
+    ok | {error, {conflict, emqx_metrics_worker:metric_name()}}.
 create_metrics(ID) ->
-    emqx_metrics_worker:create_metrics(?RES_METRICS, ID, ?METRICS, ?RATE_METRICS).
-
--spec ensure_metrics(resource_id()) -> {ok, created | already_created}.
-ensure_metrics(ID) ->
-    emqx_metrics_worker:ensure_metrics(?RES_METRICS, ID, ?METRICS, ?RATE_METRICS).
+    emqx_metrics_worker:create_metrics(?RES_METRICS, ID, ?METRICS).
 
 %% @doc Get the metrics for the specified resource
 get_metrics(ID) ->

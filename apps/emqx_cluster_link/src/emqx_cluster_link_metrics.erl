@@ -22,10 +22,8 @@
 %%--------------------------------------------------------------------
 
 -define(METRICS, [
-    ?route_metric
+    {gauge, ?route_metric}
 ]).
-
--define(RATE_METRICS, []).
 
 -define(METRICS_RPC_TIMEOUT, 15_000).
 
@@ -41,8 +39,7 @@ child_spec_link(ClusterName) ->
         metrics_installer,
         ?METRIC_NAME,
         ClusterName,
-        ?METRICS,
-        ?RATE_METRICS
+        ?METRICS
     ).
 
 %%--------------------------------------------------------------------
@@ -50,7 +47,13 @@ child_spec_link(ClusterName) ->
 -spec set_num_external_routes(emqx_cluster_link_schema:cluster(), non_neg_integer()) ->
     ok.
 set_num_external_routes(ClusterName, N) ->
-    emqx_metrics_worker:set_gauge(?METRIC_NAME, ClusterName, routerepl, ?route_metric, N).
+    try
+        emqx_metrics_worker:set_gauge(?METRIC_NAME, ClusterName, routerepl, ?route_metric, N)
+    catch
+        error:{group_not_found, ?METRIC_NAME, ClusterName} ->
+            %% Disabled links and links being removed can lack a metrics group.
+            ok
+    end.
 
 %%--------------------------------------------------------------------
 

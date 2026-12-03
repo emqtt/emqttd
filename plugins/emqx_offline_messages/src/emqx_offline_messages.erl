@@ -180,10 +180,6 @@ name_vsn() ->
 
 init_metrics() ->
     ?SLOG(info, #{msg => "offline_messages_init_metrics"}),
-    emqx_metrics_worker:create_metrics(
-        ?METRICS_WORKER, message_acked, [success, fail]
-    ),
-    emqx_metrics_worker:create_metrics(
-        ?METRICS_WORKER, session_subscribed, [success, fail]
-    ),
-    ok.
+    Specs = [{counter, success}, {counter, fail}],
+    ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, message_acked, Specs),
+    ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, session_subscribed, Specs).

@@ -93,7 +93,7 @@
 -spec start_link(
     name(),
     emqx_config:runtime_config_key_path(),
-    emqx_metrics_worker:handler_name()
+    emqx_metrics_worker:worker_name()
 ) ->
     {ok, pid()}.
 start_link(Name, ConfigPath, MetricsWorker) ->
@@ -102,7 +102,7 @@ start_link(Name, ConfigPath, MetricsWorker) ->
 -spec child_spec(
     name(),
     emqx_config:runtime_config_key_path(),
-    emqx_metrics_worker:handler_name()
+    emqx_metrics_worker:worker_name()
 ) ->
     supervisor:child_spec().
 child_spec(Name, ConfigPath, MetricsWorker) ->
@@ -242,9 +242,9 @@ with_cache_disabled(Fun) ->
     dont_cache(Fun()).
 
 create_metrics(Name, MetricsWorker) ->
-    ok = emqx_metrics_worker:create_metrics(
-        MetricsWorker, Name, ?metric_counters, ?metric_counters
-    ).
+    SpecCounters = [{counter, Metric, [rate]} || Metric <- ?metric_counters],
+    SpecGauges = [{gauge, Metric} || Metric <- ?metric_gauges],
+    emqx_metrics_worker:create_metrics(MetricsWorker, Name, SpecCounters ++ SpecGauges).
 
 with_cache_enabled(#{tab := Tab} = PtState, KeyOrFun, Fun) ->
     Key = evaluate_key(KeyOrFun),
