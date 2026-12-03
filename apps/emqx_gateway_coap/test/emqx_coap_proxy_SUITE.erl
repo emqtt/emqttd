@@ -14,6 +14,27 @@
 all() ->
     emqx_common_test_helpers:all(?MODULE).
 
+-doc "Frame errors and ignored messages retain the bound peer-scoped proxy ID.".
+t_proxy_conn_bound_error_routing(_) ->
+    Peer = {{127, 0, 0, 1}, 5683},
+    ClientId = <<"client1">>,
+    State = #{parse_state => emqx_coap_proxy_conn:initialize([]), cid => ClientId},
+    BadOption = #coap_message{type = con, method = get, id = 402, options = #{9 => <<1>>}},
+    Packets = [
+        <<1:2, 0:2, 9:4, 0:3, 1:5, 400:16>>,
+        <<2:2, 0:2, 0:4, 0:3, 1:5, 403:16>>,
+        emqx_coap_frame:serialize_pkt(BadOption, emqx_coap_frame:serialize_opts())
+    ],
+    lists:foreach(
+        fun(Packet) ->
+            ?assertMatch(
+                {ok, {coap_udp_proxy, Peer, ClientId}, [_], _},
+                emqx_coap_proxy_conn:get_connection_id(undefined, Peer, State, Packet)
+            )
+        end,
+        Packets
+    ).
+
 t_proxy_conn_format_error_con(_) ->
     State = emqx_coap_proxy_conn:initialize([]),
     Packet = <<1:2, 0:2, 9:4, 0:3, 1:5, 400:16>>,
@@ -75,7 +96,7 @@ t_proxy_conn_reuse_bound_clientid_when_missing(_) ->
         }
     },
     Bin1 = emqx_coap_frame:serialize_pkt(Msg1, emqx_coap_frame:serialize_opts()),
-    {ok, <<"client1">>, [_], State1} =
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, [_], State1} =
         emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State0, Bin1),
 
     Msg2 = #coap_message{
@@ -88,7 +109,7 @@ t_proxy_conn_reuse_bound_clientid_when_missing(_) ->
         }
     },
     Bin2 = emqx_coap_frame:serialize_pkt(Msg2, emqx_coap_frame:serialize_opts()),
-    {ok, <<"client1">>, [_], _State2} =
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, [_], _State2} =
         emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State1, Bin2),
     ok.
 
@@ -105,7 +126,7 @@ t_proxy_conn_keep_bound_clientid_on_different_clientid(_) ->
         }
     },
     Bin1 = emqx_coap_frame:serialize_pkt(Msg1, emqx_coap_frame:serialize_opts()),
-    {ok, <<"client1">>, [_], State1} =
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, [_], State1} =
         emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State0, Bin1),
 
     Msg2 = #coap_message{
@@ -118,6 +139,6 @@ t_proxy_conn_keep_bound_clientid_on_different_clientid(_) ->
         }
     },
     Bin2 = emqx_coap_frame:serialize_pkt(Msg2, emqx_coap_frame:serialize_opts()),
-    {ok, <<"client1">>, [_], _State2} =
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, [_], _State2} =
         emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State1, Bin2),
     ok.
