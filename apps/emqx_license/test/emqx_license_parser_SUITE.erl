@@ -246,7 +246,7 @@ t_file_key_and_secret_file_allow_list(Config) ->
     ok = emqx_config:put([node, secret_file_allow_list], []),
     try
         %% A secret cannot read the file.
-        ?assertEqual(<<>>, emqx_secret_loader:file(File)),
+        ?assertEqual(<<>>, emqx_secret:unwrap(emqx_schema_secret:convert_secret(Key, #{}))),
         %% The license key still can.
         ?assertMatch({ok, #{source := Key}}, emqx_license_parser:parse(Key, public_key_pem()))
     after

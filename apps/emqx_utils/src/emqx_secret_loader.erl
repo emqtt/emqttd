@@ -23,9 +23,9 @@ The only source is a file: a secret that is set to `file://<path>` reads its val
 from that file each time it is unwrapped. This module decides which files such a
 secret can read:
 
-- The file must match a pattern in `node.secret_file_allow_list`. The setting is
-  read-only at runtime. It applies when the node has loaded its config. No
-  `file://` secret is read before that.
+- The file must match a pattern in the allow list. This module reads no config: the
+  caller gives the list, see `load/2`. `emqx_schema_secret` gives the value of
+  `node.secret_file_allow_list` for the secrets of the config.
 - The file that `node.cookie` points to is never read. Only the boot script reads
   it, before the node starts. The script passes its path to the node in the
   environment variable `EMQX_NODE_COOKIE_FILE`.
@@ -38,21 +38,23 @@ the path, and the alarm `secret_file_read_denied` is raised. The caller gets no
 exception: a secret is unwrapped in many places, and most of them cannot handle
 one.
 
-A caller that can report an error, for example a dry run, calls `check/1` before
+A caller that can report an error, for example a dry run, calls `check/2` before
 it uses the secret.
 """.
 
 %% API
--export([load/1, check/1]).
--export([file/1]).
+-export([load/1, load/2, check/2]).
+-export([file/1, file/2]).
 -export([raise_denied_alarm/0]).
 
 %% Internal exports
 -export([is_allowed/2]).
 
--export_type([source/0, denied/0]).
+-export_type([source/0, allow_list/0, denied/0]).
 
 -type source() :: {file, string() | binary()}.
+%% The path patterns of the files that a secret can read, see `is_allowed/2`.
+-type allow_list() :: [binary()].
 -type denied() :: #{
     path := binary(),
     %% The file that the path leads to, when it is not `path` itself.
@@ -78,31 +80,47 @@ it uses the secret.
     "This alarm is not cleared automatically. Deactivate it manually after you fix the cause."
 >>).
 
+-doc """
+Load the value of a secret from `Source`, with an allow list that allows every path.
+""".
 -spec load(source()) -> binary() | no_return().
-load({file, <<"file://", Path/binary>>}) ->
-    file(Path);
-load({file, "file://" ++ Path}) ->
-    file(Path).
+load(Source) ->
+    load(Source, [?ALLOW_ALL]).
 
 -doc """
-Tell whether `load/1` reads the file of `Source`.
+Load the value of a secret from `Source`.
 
-The file is not read. The error has the fields that `load/1` logs when it does not
+The file is read only when it matches a pattern in `AllowList`.
+""".
+-spec load(source(), allow_list()) -> binary() | no_return().
+load({file, <<"file://", Path/binary>>}, AllowList) ->
+    file(Path, AllowList);
+load({file, "file://" ++ Path}, AllowList) ->
+    file(Path, AllowList).
+
+-doc """
+Tell whether `load/2` reads the file of `Source`.
+
+The file is not read. The error has the fields that `load/2` logs when it does not
 read the file.
 """.
--spec check(source()) -> ok | {error, denied()}.
-check({file, <<"file://", Path/binary>>}) ->
-    check_result(check_file(interpolate(Path)));
-check({file, "file://" ++ Path}) ->
-    check_result(check_file(interpolate(Path))).
+-spec check(source(), allow_list()) -> ok | {error, denied()}.
+check({file, <<"file://", Path/binary>>}, AllowList) ->
+    check_result(check_file(interpolate(Path), AllowList));
+check({file, "file://" ++ Path}, AllowList) ->
+    check_result(check_file(interpolate(Path), AllowList)).
 
 check_result({ok, _Filename}) -> ok;
 check_result({error, _} = Error) -> Error.
 
 -spec file(file:filename_all()) -> binary() | no_return().
-file(Filename0) ->
+file(Filename) ->
+    file(Filename, [?ALLOW_ALL]).
+
+-spec file(file:filename_all(), allow_list()) -> binary() | no_return().
+file(Filename0, AllowList) ->
     Filename = interpolate(Filename0),
-    case check_file(Filename) of
+    case check_file(Filename, AllowList) of
         {ok, RealName} ->
             read(RealName, Filename);
         {error, Denied} ->
@@ -149,23 +167,22 @@ read(RealName, Filename) ->
 
 %% Return the name of the file to read. It is the file that the path leads to,
 %% so the file that is checked is the file that is read.
-check_file(Filename) when is_list(Filename) ->
-    AllowAll = lists:member(?ALLOW_ALL, allow_list()),
-    case {AllowAll, cookie_file()} of
+check_file(Filename, AllowList) when is_list(Filename) ->
+    case {lists:member(?ALLOW_ALL, AllowList), cookie_file()} of
         {true, false} ->
             %% No rule can deny the file, so there is no need to resolve the path.
             {ok, Filename};
         _ ->
-            check_real_file(Filename, AllowAll)
+            check_real_file(Filename, AllowList)
     end;
-check_file(Filename) ->
+check_file(Filename, _AllowList) ->
     %% Not a valid file name. Reading it fails with the usual error.
     {ok, Filename}.
 
-check_real_file(Filename, AllowAll) ->
+check_real_file(Filename, AllowList) ->
     Components = components(Filename),
     Real = real_components(Components),
-    case denied_reason(Filename, Real, AllowAll) of
+    case denied_reason(Filename, Real, AllowList) of
         false ->
             {ok, real_name(Filename, Real)};
         Reason ->
@@ -179,12 +196,13 @@ denied(Filename, Reason) ->
         hint => hint(Reason)
     }.
 
-denied_reason(Filename, Real, AllowAll) ->
+denied_reason(Filename, Real, AllowList) ->
     case is_node_cookie_file(Filename, Real) of
         true ->
             node_cookie_file;
         false ->
-            case AllowAll orelse is_real_allowed(Real, allow_list()) of
+            AllowAll = lists:member(?ALLOW_ALL, AllowList),
+            case AllowAll orelse is_real_allowed(Real, AllowList) of
                 true -> false;
                 false -> not_in_allow_list
             end
@@ -208,12 +226,6 @@ hint(not_in_allow_list) ->
         "links are resolved. "
         "Move the file, or add a pattern for it in emqx.conf and restart the node."
     >>.
-
-%% The fallback applies until the node has loaded its config. No `file://` secret is
-%% read in that time: the config check at boot gives a validator no value for one,
-%% see `emqx_schema_secret:unwrap_in_validator/2`.
-allow_list() ->
-    emqx_config:get([node, secret_file_allow_list], [?ALLOW_ALL]).
 
 cookie_file() ->
     case os:getenv(?COOKIE_FILE_ENV) of

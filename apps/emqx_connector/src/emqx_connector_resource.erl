@@ -267,15 +267,15 @@ Check the `file://` secrets in the config of a dry run.
 
 A dry run has a caller that waits for the result. So it fails with an error when a
 secret in `Conf` cannot read its file, instead of running with an empty secret. An
-error log names the files and the alarm is raised, as outside of a dry run. The
-secret loader decides which files can be read.
+error log names the files and the alarm is raised, as outside of a dry run.
+`node.secret_file_allow_list` decides which files can be read.
 """.
 -spec check_secret_files(map(), map()) -> ok | {error, binary()}.
 check_secret_files(LogMeta, Conf) ->
     Denied = [
         Report
      || Source <- emqx_schema_secret:file_sources(Conf),
-        {error, Report} <- [emqx_secret_loader:check({file, Source})]
+        {error, Report} <- [emqx_schema_secret:check_file_source(Source)]
     ],
     lists:foreach(
         fun(Report) ->

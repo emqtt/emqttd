@@ -9,7 +9,8 @@
 %% Logger handler callback
 -export([log/2]).
 
--define(ALLOW_LIST, [node, secret_file_allow_list]).
+%% The allow list that `load/1' and `check/1' of this module give to the loader.
+-define(ALLOW_LIST, {?MODULE, allow_list}).
 -define(COOKIE_FILE_ENV, "EMQX_NODE_COOKIE_FILE").
 
 %%--------------------------------------------------------------------
@@ -130,8 +131,12 @@ load_test_() ->
     %% `local': the log handler sends the reports to the process that runs `setup/0'.
     {foreach, local, fun setup/0, fun teardown/1, [
         fun(#{file := File}) ->
-            {"every path is allowed before the config is loaded", fun() ->
-                ?assertEqual(<<"secret">>, load(File)),
+            {"every path is allowed when the caller gives no allow list", fun() ->
+                ?assertEqual(
+                    <<"secret">>,
+                    emqx_secret:unwrap(emqx_secret:wrap_load({file, "file://" ++ File}))
+                ),
+                ?assertEqual(<<"secret">>, emqx_secret_loader:file(File)),
                 ?assertEqual([], denied_logs())
             end}
         end,
@@ -139,7 +144,7 @@ load_test_() ->
             {"a path that matches a pattern", fun() ->
                 set_allow_list([<<"/no/such/dir/*">>, bin([Dir, "/*"])]),
                 ?assertEqual(<<"secret">>, load(File)),
-                ?assertEqual(<<"secret">>, emqx_secret_loader:file(bin(File))),
+                ?assertEqual(<<"secret">>, emqx_secret_loader:file(bin(File), allow_list())),
                 ?assertEqual([], denied_logs())
             end}
         end,
@@ -213,7 +218,7 @@ load_test_() ->
             end}
         end,
         fun(#{dir := Dir, file := File}) ->
-            {"check/1 gives the result of a load, and it logs nothing", fun() ->
+            {"check/2 gives the result of a load, and it logs nothing", fun() ->
                 ?assertEqual(ok, check(File)),
                 set_allow_list([<<"/no/such/dir/*">>]),
                 FileBin = bin(File),
@@ -223,7 +228,7 @@ load_test_() ->
                 ),
                 ?assertMatch(
                     {error, #{reason := not_in_allow_list}},
-                    emqx_secret_loader:check({file, bin(["file://", File])})
+                    emqx_secret_loader:check({file, bin(["file://", File])}, allow_list())
                 ),
                 %% The file is not read: a file that does not exist is allowed as well.
                 set_allow_list([bin([Dir, "/*"])]),
@@ -370,13 +375,16 @@ load_test_() ->
     ]}.
 
 load(Path) ->
-    emqx_secret:unwrap(emqx_secret:wrap_load({file, "file://" ++ Path})).
+    emqx_secret_loader:load({file, "file://" ++ Path}, allow_list()).
 
 check(Path) ->
-    emqx_secret_loader:check({file, "file://" ++ Path}).
+    emqx_secret_loader:check({file, "file://" ++ Path}, allow_list()).
 
 set_allow_list(Patterns) ->
-    emqx_config:put(?ALLOW_LIST, Patterns).
+    persistent_term:put(?ALLOW_LIST, Patterns).
+
+allow_list() ->
+    persistent_term:get(?ALLOW_LIST, [<<"**">>]).
 
 setup() ->
     Unique = integer_to_list(erlang:unique_integer([positive])),
@@ -384,19 +392,16 @@ setup() ->
     File = filename:join(Dir, "secret"),
     ok = filelib:ensure_dir(File),
     ok = file:write_file(File, <<"secret\n">>),
-    %% Start with no `node' config, as before the node loads its config.
-    NodeConf = emqx_config:get([node], undefined),
-    ok = emqx_config:erase(node),
+    _ = persistent_term:erase(?ALLOW_LIST),
     os:unsetenv(?COOKIE_FILE_ENV),
     ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
-    #{dir => Dir, file => File, node_conf => NodeConf}.
+    #{dir => Dir, file => File}.
 
-teardown(#{dir := Dir, node_conf := NodeConf}) ->
+teardown(#{dir := Dir}) ->
     ok = logger:remove_handler(?MODULE),
     %% Leave no report in the mailbox of the process that runs the tests.
     _ = denied_logs(),
-    ok = emqx_config:erase(node),
-    NodeConf =:= undefined orelse emqx_config:put([node], NodeConf),
+    _ = persistent_term:erase(?ALLOW_LIST),
     os:unsetenv(?COOKIE_FILE_ENV),
     ok = file:del_dir_r(Dir).
 

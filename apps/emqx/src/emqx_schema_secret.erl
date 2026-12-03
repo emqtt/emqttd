@@ -15,7 +15,10 @@
 %% HOCON Schema API
 -export([convert_secret/2, source/1]).
 
--export([file_sources/1]).
+-export([file_sources/1, check_file_source/1]).
+
+%% Secret loader callback, see `emqx_secret:wrap_load/2`
+-export([load/1]).
 
 %% For validators
 -export([validator_opts/0, unwrap_in_validator/2]).
@@ -110,7 +113,7 @@ check_closure(Secret, #{}) ->
 
 -spec wrap(source()) -> emqx_secret:t(t()).
 wrap(<<"file://", _Filename/binary>> = Secret) ->
-    emqx_secret:wrap_load({file, Secret});
+    emqx_secret:wrap_load(?MODULE, {file, Secret});
 wrap(Secret) ->
     emqx_secret:wrap(Secret).
 
@@ -121,6 +124,32 @@ source({file, Filename}) ->
     <<"file://", Filename/binary>>;
 source(Secret) ->
     Secret.
+
+-doc """
+Load the value of a `file://` secret. The secret calls this function each time it is
+unwrapped.
+
+`emqx_secret_loader` reads no config. This function gives it the allow list of the
+node, `node.secret_file_allow_list`.
+""".
+-spec load(emqx_secret_loader:source()) -> binary() | no_return().
+load(Source) ->
+    emqx_secret_loader:load(Source, file_allow_list()).
+
+-doc """
+Tell whether a `file://` secret with `Source` can read its file.
+
+The file is not read. The error has the fields that are logged when the secret
+does not read the file.
+""".
+-spec check_file_source(binary()) -> ok | {error, emqx_secret_loader:denied()}.
+check_file_source(Source) ->
+    emqx_secret_loader:check({file, Source}, file_allow_list()).
+
+%% The fallback applies until the node has loaded its config. No `file://` secret is
+%% read in that time, see `unwrap_in_validator/2`.
+file_allow_list() ->
+    emqx_config:get([node, secret_file_allow_list], [<<"**">>]).
 
 -doc """
 Return the check options that let a validator read the file of a `file://` secret,

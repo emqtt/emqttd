@@ -115,6 +115,38 @@ file_sources_none_test() ->
     ?assertEqual([], emqx_schema_secret:file_sources(Conf)),
     ?assertEqual([], emqx_schema_secret:file_sources(undefined)).
 
+%% A `file://' secret of the schema takes the allow list from the config each time it
+%% is unwrapped.
+file_secret_allow_list_test() ->
+    File = filename:join("/tmp", ?MODULE_STRING ++ "-list-" ++ os:getpid()),
+    FileRef = iolist_to_binary(["file://", File]),
+    ok = file:write_file(File, <<"from-file\n">>),
+    NodeConf = emqx_config:get([node], undefined),
+    SetAllowList = fun(Patterns) ->
+        emqx_config:put([node, secret_file_allow_list], Patterns)
+    end,
+    try
+        ok = emqx_config:erase(node),
+        Secret = secret(FileRef),
+        ?assertEqual({file, FileRef}, emqx_secret:term(Secret)),
+        %% No list in the config, as before the node loads its config.
+        ?assertEqual(<<"from-file">>, emqx_secret:unwrap(Secret)),
+        ?assertEqual(ok, emqx_schema_secret:check_file_source(FileRef)),
+        SetAllowList([<<"/no/such/dir/*">>]),
+        ?assertEqual(<<>>, emqx_secret:unwrap(Secret)),
+        ?assertMatch(
+            {error, #{reason := not_in_allow_list}},
+            emqx_schema_secret:check_file_source(FileRef)
+        ),
+        SetAllowList([<<"/tmp/*">>]),
+        ?assertEqual(<<"from-file">>, emqx_secret:unwrap(Secret)),
+        ?assertEqual(ok, emqx_schema_secret:check_file_source(FileRef))
+    after
+        ok = emqx_config:erase(node),
+        NodeConf =:= undefined orelse emqx_config:put([node], NodeConf),
+        file:delete(File)
+    end.
+
 %% A validator reads the file of a `file://' secret only in a check that has the
 %% options of `validator_opts/0'.
 unwrap_in_validator_test() ->
