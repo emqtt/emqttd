@@ -258,7 +258,7 @@ load_test_() ->
             end}
         end,
         fun(#{dir := Dir, file := File}) ->
-            {"a link in an allowed directory to a file outside of it", fun() ->
+            {"a link in an allowed directory to a file outside it", fun() ->
                 Allowed = Dir ++ "/allowed",
                 ok = filelib:ensure_dir(Allowed ++ "/x"),
                 ok = file:make_symlink(File, Allowed ++ "/link"),
@@ -285,7 +285,7 @@ load_test_() ->
             end}
         end,
         fun(#{dir := Dir, file := File}) ->
-            {"a link outside of an allowed directory to a file in it", fun() ->
+            {"a link outside an allowed directory to a file in it", fun() ->
                 ok = file:make_symlink(File, Dir ++ "/../" ++ filename:basename(Dir) ++ ".link"),
                 Link = Dir ++ ".link",
                 try

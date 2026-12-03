@@ -267,7 +267,7 @@ Check the `file://` secrets in the config of a dry run.
 
 A dry run has a caller that waits for the result. So it fails with an error when a
 secret in `Conf` cannot read its file, instead of running with an empty secret. An
-error log names the files and the alarm is raised, as outside of a dry run.
+error log names the files and the alarm is raised, as outside a dry run.
 `node.secret_file_allow_list` decides which files can be read.
 """.
 -spec check_secret_files(map(), map()) -> ok | {error, binary()}.

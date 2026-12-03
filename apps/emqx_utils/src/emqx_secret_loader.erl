@@ -270,7 +270,7 @@ A pattern is an absolute path in which:
 `Path` is made absolute, and its symbolic links and `..` components are resolved,
 before it is compared. So a pattern is compared with the real path of the file,
 and a symbolic link in an allowed directory does not give access to a file
-outside of it. The directory at the start of a pattern, up to its first wildcard,
+outside it. The directory at the start of a pattern, up to its first wildcard,
 can have symbolic links too: the pattern is also tried with them resolved.
 A path that is too long to be opened matches no pattern.
 
