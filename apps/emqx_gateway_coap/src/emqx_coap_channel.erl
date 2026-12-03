@@ -48,7 +48,7 @@
 -export_type([channel/0]).
 
 -ifdef(TEST).
--export([merge_takeover_clientinfo/3]).
+-export([merge_takeover_clientinfo/3, can_resume_with_peercert/2]).
 -endif.
 
 -include("emqx_coap.hrl").
@@ -338,16 +338,23 @@ handle_call(subscriptions, _From, Channel = #channel{session = Session}) ->
     {reply, {ok, maps:to_list(Subs)}, Channel};
 handle_call({check_token, ReqToken}, _From, Channel = #channel{token = Token}) ->
     {reply, ReqToken == Token, Channel};
+handle_call({check_token_and_get_clientinfo, ReqToken}, From, Channel) ->
+    %% A node that runs an earlier release sends this form. It names no peer
+    %% certificate.
+    handle_call({check_token_and_get_clientinfo, ReqToken, undefined}, From, Channel);
 handle_call(
-    {check_token_and_get_clientinfo, ReqToken},
+    {check_token_and_get_clientinfo, ReqToken, ReqPeercert},
     _From,
-    Channel = #channel{token = Token, clientinfo = ClientInfo}
+    Channel = #channel{token = Token, conninfo = ConnInfo, clientinfo = ClientInfo}
 ) ->
-    SanitizedClientInfo = maps:remove(password, ClientInfo),
+    Peercert = maps:get(peercert, ConnInfo, undefined),
     Reply =
-        case ReqToken == Token of
-            true -> {ok, SanitizedClientInfo};
-            false -> false
+        case ReqToken == Token andalso can_resume_with_peercert(Peercert, ReqPeercert) of
+            true ->
+                %% Do not propagate sensitive credentials via takeover probing API.
+                {ok, maps:remove(password, ClientInfo)};
+            false ->
+                false
         end,
     {reply, Reply, Channel};
 handle_call(kick, _From, Channel) ->
@@ -539,8 +546,12 @@ check_token(
             end
     end.
 
-try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel) ->
-    case emqx_gateway_cm:call(coap, ReqClientId, {check_token_and_get_clientinfo, ReqToken}) of
+try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel = #channel{conninfo = ConnInfo}) ->
+    %% The channel that holds the session checks the token and the peer
+    %% certificate of this connection.
+    Peercert = maps:get(peercert, ConnInfo, undefined),
+    Req = {check_token_and_get_clientinfo, ReqToken, Peercert},
+    case emqx_gateway_cm:call(coap, ReqClientId, Req) of
         {ok, ResumeClientInfo} ->
             takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channel);
         undefined ->
@@ -583,6 +594,17 @@ with_udp_proxy_decision(Decision, {ok, Replies, Channel}) when is_list(Replies) 
     {ok, [{udp_proxy, Decision} | Replies], Channel};
 with_udp_proxy_decision(_Decision, Shutdown) ->
     Shutdown.
+
+%% A session that was created with a peer certificate can be resumed only by a
+%% connection that presents the same certificate.
+can_resume_with_peercert(Peercert, ReqPeercert) when is_binary(Peercert) ->
+    Peercert =:= ReqPeercert;
+can_resume_with_peercert(nossl, _ReqPeercert) ->
+    true;
+can_resume_with_peercert(undefined, _ReqPeercert) ->
+    true;
+can_resume_with_peercert(_Peercert, _ReqPeercert) ->
+    false.
 
 %% Client info keys that describe the connection which received the request.
 %% `dn' and `cn' come from the peer certificate of that connection.
