@@ -22,6 +22,7 @@
 -export([
     init/2,
     handle_in/2,
+    handle_udp_proxy_in/2,
     handle_frame_error/2,
     handle_deliver/2,
     handle_timeout/3,
@@ -35,6 +36,10 @@
 ]).
 
 -export_type([channel/0]).
+
+-ifdef(TEST).
+-export([merge_takeover_clientinfo/3, can_resume_with_peercert/2]).
+-endif.
 
 -include("emqx_coap.hrl").
 -include_lib("emqx/include/logger.hrl").
@@ -204,6 +209,27 @@ handle_in(Msg, Channel0) ->
             end
     end.
 
+%% A message from a UDP source that is not the current downlink of this channel.
+%% Only a request carries the client ID and token that check_auth_state/2 can
+%% verify, so other messages are dropped. The source can send them once one of
+%% its requests has been accepted and the downlink has moved to it.
+-spec handle_udp_proxy_in(coap_message() | {frame_error, any()}, channel()) ->
+    {ok, channel()}
+    | {ok, replies(), channel()}
+    | {shutdown, Reason :: term(), channel()}
+    | {shutdown, Reason :: term(), replies(), channel()}.
+handle_udp_proxy_in(Msg, Channel) ->
+    case emqx_coap_message:is_request(Msg) of
+        true ->
+            handle_in(Msg, Channel);
+        false ->
+            ?SLOG(debug, #{
+                msg => "drop_coap_message_from_non_downlink_udp_source",
+                message => emqx_coap_frame:format(Msg)
+            }),
+            {ok, Channel}
+    end.
+
 handle_frame_error(Reason, Channel) ->
     {shutdown, Reason, Channel}.
 
@@ -340,17 +366,23 @@ handle_call(subscriptions, _From, Channel = #channel{session = Session}) ->
     {reply, {ok, maps:to_list(Subs)}, Channel};
 handle_call({check_token, ReqToken}, _From, Channel = #channel{token = Token}) ->
     {reply, ReqToken == Token, Channel};
+handle_call({check_token_and_get_clientinfo, ReqToken}, From, Channel) ->
+    %% A node that runs an earlier release sends this form. It names no peer
+    %% certificate.
+    handle_call({check_token_and_get_clientinfo, ReqToken, undefined}, From, Channel);
 handle_call(
-    {check_token_and_get_clientinfo, ReqToken},
+    {check_token_and_get_clientinfo, ReqToken, ReqPeercert},
     _From,
-    Channel = #channel{token = Token, clientinfo = ClientInfo}
+    Channel = #channel{token = Token, conninfo = ConnInfo, clientinfo = ClientInfo}
 ) ->
-    %% Do not propagate sensitive credentials via takeover probing API.
-    SanitizedClientInfo = maps:remove(password, ClientInfo),
+    Peercert = maps:get(peercert, ConnInfo, undefined),
     Reply =
-        case ReqToken == Token of
-            true -> {ok, SanitizedClientInfo};
-            false -> false
+        case ReqToken == Token andalso can_resume_with_peercert(Peercert, ReqPeercert) of
+            true ->
+                %% Do not propagate sensitive credentials via takeover probing API.
+                {ok, maps:remove(password, ClientInfo)};
+            false ->
+                false
         end,
     {reply, Reply, Channel};
 handle_call(kick, _From, Channel) ->
@@ -504,7 +536,18 @@ check_token(Msg, Channel) ->
                     ReqToken1 =/= undefined,
                     ReqClientId1 =/= ClientId
                 ->
-                    try_takeover_with_token(Msg, ReqClientId1, ReqToken1, Channel);
+                    case Token of
+                        undefined ->
+                            %% No client has connected on this channel yet, so it
+                            %% can resume the session of the client that the
+                            %% request names.
+                            try_takeover_with_token(Msg, ReqClientId1, ReqToken1, Channel);
+                        _ ->
+                            %% This channel already serves another client. It
+                            %% keeps that client, also when the token is valid
+                            %% for the client ID in the request.
+                            with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
+                    end;
                 _ ->
                     with_udp_proxy_decision(reject, missing_token_or_clientid_reply(Msg, Channel))
             end
@@ -573,8 +616,12 @@ connectionless_unauthorized_reply(Msg, Channel) ->
     Reply = emqx_coap_message:piggyback({error, unauthorized}, Msg),
     {ok, {outgoing, Reply}, Channel}.
 
-try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel) ->
-    case emqx_gateway_cm:call(coap, ReqClientId, {check_token_and_get_clientinfo, ReqToken}) of
+try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel = #channel{conninfo = ConnInfo}) ->
+    %% The channel that holds the session checks the token and the peer
+    %% certificate of this connection.
+    Peercert = maps:get(peercert, ConnInfo, undefined),
+    Req = {check_token_and_get_clientinfo, ReqToken, Peercert},
+    case emqx_gateway_cm:call(coap, ReqClientId, Req) of
         {ok, ResumeClientInfo} ->
             takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channel);
         undefined ->
@@ -603,13 +650,25 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
                 token = ReqToken
             },
             NChannel = ensure_connected(Channel0),
-            with_udp_proxy_decision(commit, call_session(handle_request, Msg, NChannel));
+            %% The channel is connected without a connection request. The
+            %% connection process writes the channel info on this event.
+            Result = with_connected_event(call_session(handle_request, Msg, NChannel)),
+            with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel));
         _ ->
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
     end.
+
+with_connected_event({ok, Channel}) ->
+    {ok, [{event, connected}], Channel};
+with_connected_event({ok, Reply, Channel}) when is_tuple(Reply) ->
+    {ok, [Reply, {event, connected}], Channel};
+with_connected_event({ok, Replies, Channel}) when is_list(Replies) ->
+    {ok, Replies ++ [{event, connected}], Channel};
+with_connected_event(Shutdown) ->
+    Shutdown.
 
 with_udp_proxy_decision(Decision, {ok, Channel}) ->
     {ok, {udp_proxy, Decision}, Channel};
@@ -620,20 +679,28 @@ with_udp_proxy_decision(Decision, {ok, Replies, Channel}) when is_list(Replies) 
 with_udp_proxy_decision(_Decision, Shutdown) ->
     Shutdown.
 
+%% A session that was created with a peer certificate can be resumed only by a
+%% connection that presents the same certificate.
+can_resume_with_peercert(Peercert, ReqPeercert) when is_binary(Peercert) ->
+    Peercert =:= ReqPeercert;
+can_resume_with_peercert(nossl, _ReqPeercert) ->
+    true;
+can_resume_with_peercert(undefined, _ReqPeercert) ->
+    true;
+can_resume_with_peercert(_Peercert, _ReqPeercert) ->
+    false.
+
+%% Client info keys that describe the connection which received the request.
+%% `dn' and `cn' come from the peer certificate of that connection.
+-define(TAKEOVER_CONN_KEYS, [zone, listener, protocol, peerhost, peername, sockport, dn, cn]).
+
+%% Build the client info of the resumed session. All keys come from the resumed
+%% client info (the authentication result included), except the connection keys,
+%% which come from the channel that received the request.
 merge_takeover_clientinfo(ReqClientId, ClientInfo0, ResumeClientInfo) ->
-    BaseClientInfo = ClientInfo0#{clientid => ReqClientId},
-    lists:foldl(
-        fun(Key, Acc) ->
-            case maps:find(Key, ResumeClientInfo) of
-                {ok, Value} ->
-                    Acc#{Key => Value};
-                error ->
-                    Acc
-            end
-        end,
-        BaseClientInfo,
-        [username, is_superuser, auth_expire_at, mountpoint, enable_authn]
-    ).
+    ResumeInfo = maps:without(?TAKEOVER_CONN_KEYS, ResumeClientInfo),
+    ConnFacts = maps:with(?TAKEOVER_CONN_KEYS, ClientInfo0),
+    maps:merge(ResumeInfo, ConnFacts#{clientid => ReqClientId}).
 
 invalid_token_reply(Msg, Channel) ->
     ErrMsg = <<"Invalid token or clientid in connection mode">>,

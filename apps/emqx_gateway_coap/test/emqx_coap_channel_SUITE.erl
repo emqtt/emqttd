@@ -406,8 +406,8 @@ t_channel_takeover_resume_enriches_clientinfo(_) ->
         #{ctx => coap_ctx(), connection_required => true}
     ),
     Channel0 = BaseChannel#channel{
-        conn_state = connected,
-        token = <<"local-token">>,
+        conn_state = idle,
+        token = undefined,
         clientinfo = (BaseChannel#channel.clientinfo)#{
             clientid => <<"local-client">>,
             username => undefined,
@@ -436,7 +436,7 @@ t_channel_takeover_resume_enriches_clientinfo(_) ->
         emqx_gateway_cm,
         call,
         fun
-            (GwName, ClientId, {check_token_and_get_clientinfo, Token}) when
+            (GwName, ClientId, {check_token_and_get_clientinfo, Token, undefined}) when
                 GwName =:= coap, ClientId =:= ReqClientId, Token =:= ReqToken
             ->
                 {ok, ResumeClientInfo};
@@ -473,7 +473,7 @@ t_channel_takeover_resume_enriches_clientinfo(_) ->
         end
     ),
     try
-        {ok, [{udp_proxy, commit}, {outgoing, [Reply]}], Channel1} =
+        {ok, [{udp_proxy, commit}, {outgoing, [Reply]}, {event, connected}], Channel1} =
             emqx_coap_channel:handle_in(Req, Channel0),
         ?assertEqual({ok, changed}, Reply#coap_message.method),
         ?assertEqual(connected, Channel1#channel.conn_state),
@@ -502,8 +502,8 @@ t_channel_takeover_open_session_fallback_cleanup(_) ->
         #{ctx => coap_ctx(), connection_required => true}
     ),
     Channel0 = BaseChannel#channel{
-        conn_state = connected,
-        token = <<"local-token">>,
+        conn_state = idle,
+        token = undefined,
         clientinfo = (BaseChannel#channel.clientinfo)#{clientid => <<"local-client">>}
     },
     ResumeClientInfo = #{clientid => ReqClientId, username => <<"admin">>},
@@ -522,7 +522,7 @@ t_channel_takeover_open_session_fallback_cleanup(_) ->
         emqx_gateway_cm,
         call,
         fun
-            (GwName, ClientId, {check_token_and_get_clientinfo, Token}) when
+            (GwName, ClientId, {check_token_and_get_clientinfo, Token, undefined}) when
                 GwName =:= coap, ClientId =:= ReqClientId, Token =:= ReqToken
             ->
                 {ok, ResumeClientInfo};
@@ -608,8 +608,9 @@ t_channel_connected_invalid_queries(_) ->
             uri_query => #{<<"clientid">> => <<"client2">>}
         }
     },
-    {ok, [{udp_proxy, reject}, {outgoing, [_]} | _], _} =
+    {ok, [{udp_proxy, reject}, {outgoing, [DiffReply]} | _], _} =
         emqx_coap_channel:handle_in(ConnReqDiff, Channel1),
+    ?assertEqual({error, bad_request}, DiffReply#coap_message.method),
     ConnReqMissing = #coap_message{
         type = con,
         method = post,
@@ -619,8 +620,9 @@ t_channel_connected_invalid_queries(_) ->
             uri_query => #{<<"username">> => <<"admin">>}
         }
     },
-    {ok, [{udp_proxy, reject}, {outgoing, [_]} | _], _} =
+    {ok, [{udp_proxy, reject}, {outgoing, [MissingReply]} | _], _} =
         emqx_coap_channel:handle_in(ConnReqMissing, Channel1),
+    ?assertEqual({error, bad_request}, MissingReply#coap_message.method),
     CloseReq = #coap_message{
         type = con,
         method = delete,

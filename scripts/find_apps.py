@@ -15,6 +15,8 @@ import re
 from pathlib import Path
 from typing import List, Set, Optional
 
+from ct_groups import suite_group_count
+
 
 def get_distro() -> str:
     """Get the distribution name."""
@@ -52,8 +54,9 @@ def get_changed_apps(base_ref: str, project_root: Path) -> List[str]:
     )
     changed_files = result.stdout.strip().split('\n') if result.stdout.strip() else []
 
-    # Check if mix.exs at root is changed
-    if "mix.exs" in changed_files:
+    # Shared build and CT selection inputs affect the complete matrix.
+    if any(f in {"Makefile", "mix.exs", "scripts/ct_groups.py", "scripts/find-suites.sh", "scripts/find_apps.py"}
+           for f in changed_files):
         return find_apps(project_root / "apps") + find_apps(project_root / "plugins", require_test=True)
 
     # Check if .github or .ci directories are changed
@@ -165,14 +168,8 @@ def generate_matrix(apps: List[str], project_root: Path) -> List[dict]:
         app_path = project_root / app
         runner = get_runner(app_path)
 
-        if app == "apps/emqx":
-            entries.extend(format_app_entry(app, 9, runner))
-        elif app == "apps/emqx_management":
-            entries.extend(format_app_entry(app, 2, runner))
-        elif app == "plugins/emqx_backup_sync":
-            entries.extend(format_app_entry(app, 4, runner))
-        elif app.startswith(("apps/", "plugins/")):
-            entries.extend(format_app_entry(app, 1, runner))
+        if app.startswith(("apps/", "plugins/")):
+            entries.extend(format_app_entry(app, suite_group_count(app), runner))
         else:
             print(f"unknown app: {app}", file=sys.stderr)
             sys.exit(1)

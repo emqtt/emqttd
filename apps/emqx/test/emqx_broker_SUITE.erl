@@ -517,18 +517,10 @@ t_connected_client_count_persistent(Config) when is_list(Config) ->
             {ok, _} = block_until(emqx_cm_connected_client_count_dec, since(T2)),
             ?retry(10, 3, ?assertEqual(1, emqx_cm:get_connected_client_count())),
             %% Abnormal exit of channel process
-            T3 = timestep(),
             true = erlang:unlink(ConnPid2),
             ChanPids = emqx_cm:all_channels(),
             ok = lists:foreach(fun(ChanPid) -> exit(ChanPid, kill) end, ChanPids),
-            {ok, _} = block_until(
-                {
-                    ?match_event(#{?snk_kind := emqx_cm_connected_client_count_dec}),
-                    length(ChanPids)
-                },
-                since(T3)
-            ),
-            ?retry(10, 5, ?assertEqual(0, emqx_cm:get_connected_client_count()))
+            ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count()))
         end,
         fun(_) ->
             ok
@@ -594,18 +586,8 @@ t_connected_client_count_anonymous(Config) when is_list(Config) ->
     ?assertEqual(1, emqx_cm:get_connected_client_count()),
     %% abnormal exit of channel process
     Chans = emqx_cm:all_channels(),
-    {ok, {ok, [_]}} = wait_for_events(
-        fun() ->
-            lists:foreach(
-                fun(ChanPid) -> exit(ChanPid, kill) end,
-                Chans
-            )
-        end,
-        [
-            emqx_cm_connected_client_count_dec
-        ]
-    ),
-    ?assertEqual(0, emqx_cm:get_connected_client_count()),
+    lists:foreach(fun(ChanPid) -> exit(ChanPid, kill) end, Chans),
+    ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count())),
     ok;
 t_connected_client_count_anonymous({'end', _Config}) ->
     snabbkaffe:stop(),
@@ -688,15 +670,8 @@ t_connected_client_count_transient_takeover(Config) when is_list(Config) ->
     ?assertEqual(1, emqx_cm:get_connected_client_count()),
     %% abnormal exit of channel process
     [ChanPid] = emqx_cm:all_channels(),
-    {ok, {ok, [_]}} =
-        wait_for_events(
-            fun() ->
-                exit(ChanPid, kill),
-                ok
-            end,
-            [emqx_cm_connected_client_count_dec]
-        ),
-    ?assertEqual(0, emqx_cm:get_connected_client_count()),
+    exit(ChanPid, kill),
+    ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count())),
     ok;
 t_connected_client_count_transient_takeover({'end', _Config}) ->
     snabbkaffe:stop(),

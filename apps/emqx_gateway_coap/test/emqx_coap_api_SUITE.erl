@@ -477,15 +477,6 @@ t_send_request_missing_field(_) ->
 start_client() ->
     start_client(fun coap_client/0).
 
-start_silent_client() ->
-    start_client(fun coap_silent_client/0).
-
-start_block2_client() ->
-    start_block2_client(block2_payload()).
-
-start_block2_client(Payload) ->
-    start_client(fun() -> coap_block2_client(Payload) end).
-
 start_client(ClientFun) ->
     ClientPid = spawn(ClientFun),
     ok = emqx_common_test_helpers:on_exit(fun() -> cleanup_client(ClientPid) end),
@@ -502,6 +493,15 @@ cleanup_client(ClientPid) ->
         end,
         5000
     ).
+
+start_silent_client() ->
+    start_client(fun coap_silent_client/0).
+
+start_block2_client() ->
+    start_block2_client(block2_payload()).
+
+start_block2_client(Payload) ->
+    start_client(fun() -> coap_block2_client(Payload) end).
 
 start_fake_channel(ClientId, Responses) ->
     Pid = spawn(fun() -> fake_channel_loop(Responses) end),
