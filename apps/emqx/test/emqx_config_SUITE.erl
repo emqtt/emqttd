@@ -314,67 +314,47 @@ t_init_zones_load_other_schema(Config) when is_list(Config) ->
         emqx_config:get([zones, default])
     ).
 
-%% `node.secret_file_allow_list' is in place before the config is checked at boot,
-%% so it applies to a `file://' secret that the check unwraps.
-t_init_load_secret_file_allow_list({init, Config}) ->
+%% The initial config load reads no file for a `file://' secret: the check of the
+%% config gives a validator no value for it. The secret is read when it is used.
+t_init_load_reads_no_secret_file({init, Config}) ->
     Config;
-t_init_load_secret_file_allow_list({'end', _Config}) ->
+t_init_load_reads_no_secret_file({'end', _Config}) ->
     persistent_term:erase({?MODULE, secret_in_check}),
     emqx_config:erase_all(),
     ok = emqx_config:init_load(emqx_schema, <<"">>);
-t_init_load_secret_file_allow_list(Config) when is_list(Config) ->
-    Dir = ?config(priv_dir, Config),
-    File = filename:join(Dir, "secret"),
+t_init_load_reads_no_secret_file(Config) when is_list(Config) ->
+    File = filename:join(?config(priv_dir, Config), "secret"),
     ok = file:write_file(File, <<"secret">>),
-    InitLoad = fun(NodeConf) ->
+    InitLoad = fun(Secret) ->
         emqx_config:erase_all(),
         persistent_term:erase({?MODULE, secret_in_check}),
-        Conf = #{
-            <<"node">> => NodeConf,
-            <<"secret_file_test">> => #{<<"secret">> => iolist_to_binary(["file://", File])}
-        },
+        Conf = #{<<"secret_file_test">> => #{<<"secret">> => Secret}},
         Reads = emqx_common_test_helpers:file_reads(fun() ->
             ok = emqx_config:init_load(?MODULE, emqx_utils_json:encode(Conf))
         end),
         {persistent_term:get({?MODULE, secret_in_check}), [F || F <- Reads, F =:= File]}
     end,
-    %% An empty list: the check gets an empty secret, and the file is not read.
-    ?assertEqual({<<>>, []}, InitLoad(#{<<"secret_file_allow_list">> => []})),
-    ?assertEqual([], emqx_config:get([node, secret_file_allow_list])),
+    ?assertEqual({file, []}, InitLoad(iolist_to_binary(["file://", File]))),
+    %% The loaded config has the secret, and a use of it reads the file.
     ?assertEqual(
-        {<<>>, []},
-        InitLoad(#{<<"secret_file_allow_list">> => [<<"/no/such/dir/*">>]})
+        <<"secret">>,
+        emqx_secret:unwrap(emqx_config:get([secret_file_test, secret]))
     ),
-    %% A pattern for the file, and the default of the schema, which allows every path.
-    Pattern = iolist_to_binary([Dir, "/*"]),
-    ?assertEqual(
-        {<<"secret">>, [File]},
-        InitLoad(#{<<"secret_file_allow_list">> => [Pattern]})
-    ),
-    ?assertEqual([Pattern], emqx_config:get([node, secret_file_allow_list])),
-    ?assertEqual({<<"secret">>, [File]}, InitLoad(#{})),
-    ?assertEqual([<<"**">>], emqx_config:get([node, secret_file_allow_list])).
+    %% A secret that is not from a file has its value in the check.
+    ?assertEqual({{value, <<"plain">>}, []}, InitLoad(<<"plain">>)).
 
-%% The schema of `t_init_load_secret_file_allow_list'. The validator stands for a
-%% config check that unwraps a secret.
+%% The schema of `t_init_load_reads_no_secret_file'. The validator records what a
+%% config check gives it for the secret.
 roots() ->
-    [node, secret_file_test].
+    [secret_file_test].
 
-fields(node) ->
-    [
-        {secret_file_allow_list,
-            hoconsc:mk(hoconsc:array(typerefl:binary()), #{default => [<<"**">>]})}
-    ];
 fields(secret_file_test) ->
-    [
-        {secret,
-            emqx_schema_secret:mk(#{
-                validator => fun(Secret) ->
-                    persistent_term:put({?MODULE, secret_in_check}, emqx_secret:unwrap(Secret)),
-                    ok
-                end
-            })}
-    ].
+    [{secret, emqx_schema_secret:mk(#{validator => fun ?MODULE:validate_secret_in_check/2})}].
+
+validate_secret_in_check(Secret, Opts) ->
+    Result = emqx_schema_secret:unwrap_in_validator(Secret, Opts),
+    persistent_term:put({?MODULE, secret_in_check}, Result),
+    ok.
 
 t_default_strict_mode_is_true(Config) when is_list(Config) ->
     emqx_config:erase_all(),
