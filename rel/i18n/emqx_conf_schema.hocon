@@ -537,13 +537,11 @@ In a mounted secret volume, for example in Kubernetes, each file is a symbolic l
 When the file matches no pattern, EMQX does not read it. The secret is then empty, an error log names the path, and the alarm `secret_file_read_denied` is raised.
 Nothing clears this alarm automatically. Find the denied reads in the error log, fix the cause, then deactivate the alarm manually.
 
-Two more rules do not depend on this setting. They also write the error log and raise the alarm:
-- A connector, an action or a source in a namespace does not read `file://` secrets. The config of a namespace does not accept such a secret, so this rule applies to a secret that an earlier version saved.
-- The file that `node.cookie` points to is never read as a secret.
+One more rule does not depend on this setting: the file that `node.cookie` points to is never read as a secret. A secret that points to it is empty, and the error log and the alarm are the same.
 
 A connectivity test of a connector, an action or a source does not run with an empty secret. It fails with an error that gives the reason.
 
-Some connectors check the value of a secret when their config is checked, for example a service account JSON. For a `file://` secret, they read the file for this check only when the global config is updated or tested. When the node starts, the file is not read for the check.
+Some connectors check the value of a secret when their config is checked, for example a service account JSON. For a `file://` secret, they read the file for this check only when the config is updated or tested. When the node starts, the file is not read for the check.
 
 This setting does not apply to `license.key`. A license file needs no pattern in the list."""
 
