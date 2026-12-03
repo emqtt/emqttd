@@ -35,20 +35,17 @@ get_connection_id(_Transport, Peer, State, Data) ->
                     {ok, proxy_connection_id(CId, Peer), Packets, merge_state(NState, NBoundCId)};
                 {coap_ignore, _} ->
                     %% RFC 7252 Section 3: unknown versions must be silently ignored.
-                    CId = route_cid(BoundCId, Peer),
-                    {ok, proxy_connection_id(CId, Peer), Packets, merge_state(NState, BoundCId)};
+                    {ok, route_cid(BoundCId, Peer), Packets, merge_state(NState, BoundCId)};
                 {coap_format_error, Type, MsgId, _} ->
                     %% RFC 7252 Section 4.2: reject CON format errors with Reset.
                     _ = {Type, MsgId},
                     %% RFC 7252 Section 4.2: per-message errors must not stop the listener.
-                    CId = route_cid(BoundCId, Peer),
-                    {ok, proxy_connection_id(CId, Peer), Packets, merge_state(NState, BoundCId)};
+                    {ok, route_cid(BoundCId, Peer), Packets, merge_state(NState, BoundCId)};
                 {coap_request_error, Req, Error} ->
                     %% RFC 7252 Section 5.4.1/5.8: reply with a 4.xx error for bad requests.
                     _ = {Req, Error},
                     %% RFC 7252 Section 4.2: per-message errors must not stop the listener.
-                    CId = route_cid(BoundCId, Peer),
-                    {ok, proxy_connection_id(CId, Peer), Packets, merge_state(NState, BoundCId)}
+                    {ok, route_cid(BoundCId, Peer), Packets, merge_state(NState, BoundCId)}
             end;
         _Error ->
             invalid
@@ -82,8 +79,8 @@ merge_state(ParseState, BoundCId) ->
 
 route_cid(undefined, Peer) ->
     peer_id(Peer);
-route_cid(BoundCId, _Peer) ->
-    BoundCId.
+route_cid(BoundCId, Peer) ->
+    proxy_connection_id(BoundCId, Peer).
 
 choose_cid(Msg, BoundCId, Peer) ->
     URIQuery = emqx_coap_message:extract_uri_query(Msg),
@@ -107,6 +104,11 @@ normalize_clientid(ClientId) when is_list(ClientId) ->
 normalize_clientid(_Other) ->
     undefined.
 
+%% A UDP source stays with the first client ID it names for as long as its
+%% proxy lives. esockd attaches the proxy to the channel of the ID returned
+%% here and watches that channel, and the channel checks the request only
+%% afterwards. So a later request that names another client ID must not move
+%% the proxy: it goes to the bound channel, which refuses it.
 select_cid(undefined, undefined, Peer) ->
     {peer_id(Peer), undefined};
 select_cid(undefined, BoundCId, _Peer) ->

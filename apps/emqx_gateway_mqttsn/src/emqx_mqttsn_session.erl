@@ -174,7 +174,8 @@ resume_clientinfo(NewClientInfo, OldClientInfo) ->
         mountpoint,
         dn,
         cn,
-        client_attrs
+        client_attrs,
+        acl
     ],
     maps:merge(NewClientInfo, maps:with(PreservedKeys, OldClientInfo)).
 
