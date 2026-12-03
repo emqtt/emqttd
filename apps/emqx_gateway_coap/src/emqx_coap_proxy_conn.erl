@@ -79,8 +79,8 @@ merge_state(ParseState, BoundCId) ->
 
 route_cid(undefined, Peer) ->
     peer_id(Peer);
-route_cid(BoundCId, _Peer) ->
-    BoundCId.
+route_cid(BoundCId, Peer) ->
+    proxy_connection_id(BoundCId, Peer).
 
 choose_cid(Msg, BoundCId, Peer) ->
     URIQuery = emqx_coap_message:extract_uri_query(Msg),
