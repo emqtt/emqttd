@@ -172,20 +172,29 @@ t_auto_create_error_throttled(_Config) ->
         {error, {recoverable, persistent_failure}}
     end),
     ok = meck:new(emqx_log_throttler, [passthrough, no_link]),
-    C = connect([]),
-    {ok, _, [1]} = emqtt:subscribe(C, {<<"$queue/failing/failing/#">>, 1}),
-    ?retry(
-        100, 50, ?assert(meck:num_calls(emqx_mq_state_storage, create_mq_state, '_') >= 3)
-    ),
-    Results = [
-        Allowed
-     || {_Pid, {emqx_log_throttler, allow, [mq_sub_auto_create_error, _]}, Allowed} <-
-            meck:history(emqx_log_throttler)
-    ],
-    %% The first error is logged; the following ones within the time window are dropped.
-    ?assertMatch([true, false | _], Results),
-    ?assertNot(lists:member(true, tl(Results))),
-    ok = emqtt:disconnect(C).
+    %% Keep all observed calls in one window while using the real allow/2 logic.
+    Throttler = whereis(emqx_log_throttler),
+    ok = sys:suspend(Throttler),
+    try
+        C = connect([]),
+        {ok, _, [1]} = emqtt:subscribe(C, {<<"$queue/failing/failing/#">>, 1}),
+        ?retry(
+            100,
+            50,
+            ?assert(meck:num_calls(emqx_log_throttler, allow, [mq_sub_auto_create_error, '_']) >= 3)
+        ),
+        Results = [
+            Allowed
+         || {_Pid, {emqx_log_throttler, allow, [mq_sub_auto_create_error, _]}, Allowed} <-
+                meck:history(emqx_log_throttler)
+        ],
+        %% The first error is logged; the following ones within the time window are dropped.
+        ?assertMatch([true, false | _], Results),
+        ?assertNot(lists:member(true, tl(Results))),
+        ok = emqtt:disconnect(C)
+    after
+        ok = sys:resume(Throttler)
+    end.
 
 -doc "Discovery for `$q/` subscriptions does not try to auto-create a legacy queue.".
 t_no_auto_create_for_legacy_name(_Config) ->
