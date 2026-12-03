@@ -106,7 +106,7 @@ with_module(Fun) ->
 
 resolve_proto() ->
     %% FIXME: change application to emqx
-    Fallback = atom_to_list(application:get_env(ekka, proto_dist, inet_tcp)),
+    Fallback = atom_to_list(application:get_env(emqx_machine, proto_dist, inet_tcp)),
     %% the -proto_dist boot arg is 'ekka'
     %% and there is a lack of a 'ekka_tls' module,
     %% Also when starting remote console etc, there is no application env to

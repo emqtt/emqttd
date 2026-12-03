@@ -420,7 +420,7 @@ fields("cluster") ->
             sc(
                 hoconsc:enum([inet_tcp, inet6_tcp, inet_tls, inet6_tls]),
                 #{
-                    mapping => "ekka.proto_dist",
+                    mapping => "emqx_machine.proto_dist",
                     default => inet_tcp,
                     'readOnly' => true,
                     desc => ?DESC(cluster_proto_dist)
