@@ -117,7 +117,7 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:gpb),
       common_dep(:hackney),
       # set by hackney (dependency)
-      {:ssl_verify_fun, "1.1.7", override: true},
+      {:ssl_verify_fun, "1.1.9", override: true},
       common_dep(:certifi),
       common_dep(:bcrypt),
       common_dep(:uuid),
@@ -134,7 +134,6 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:crc32cer),
       # transitive dependency of pulsar-client-erl, and direct dep in s3tables bridge
       common_dep(:murmerl3),
-      common_dep(:unicode_util_compat),
       # transitive dep of iotdb-client-erl; pin our fork for OTP 28 compat
       common_dep(:thrift)
     ]
@@ -201,7 +200,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:cowboy, github: "emqx/cowboy", tag: "2.13.0-emqx-6", override: true}
 
   def common_dep(:hackney),
-    do: {:hackney, github: "emqx/hackney", tag: "1.24.1-emqx2", override: true}
+    do: {:hackney, github: "emqx/hackney", tag: "1.24.1-emqx3", override: true}
 
   # Pinned to the emqx fork, which carries the current Mozilla CA bundle.
   # hackney uses certifi:cacerts() as its default trust store.
@@ -312,9 +311,6 @@ defmodule EMQXUmbrella.MixProject do
 
   def common_dep(:brod_oauth),
     do: {:brod_oauth, "0.1.1"}
-
-  def common_dep(:unicode_util_compat),
-    do: {:unicode_util_compat, "0.7.1", override: true}
 
   def common_dep(:egbk), do: {:egbk, github: "emqx/egbk-conv", tag: "0.1.1", override: true}
 
