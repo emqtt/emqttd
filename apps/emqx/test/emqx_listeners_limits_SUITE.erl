@@ -29,7 +29,8 @@ groups() ->
 esockd_only_cases() ->
     [
         t_tarpit_held_then_reset,
-        t_tarpit_size
+        t_tarpit_size,
+        t_monitor_access
     ].
 
 tls_only_cases() ->
@@ -280,6 +281,70 @@ t_tarpit_size(Config) ->
         after
             ok = emqx_config:put_zone_conf(default, [mqtt, limiter], ZoneLimiter)
         end
+    end).
+
+%% monitor_access/2 counts accepted and refused sockets by client IP, then
+%% removes the esockd event handler.
+t_monitor_access(Config) ->
+    Type = ?config(proto, Config),
+    Name = ?FUNCTION_NAME,
+    ListenerId = emqx_listeners:listener_id(Type, Name),
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    ListenerRef = {ListenerId, {{127, 0, 0, 1}, Port}},
+    LConf = listener_config(
+        Type,
+        #{
+            <<"bind">> => format_bind({"127.0.0.1", Port}),
+            <<"max_conn_rate">> => <<"1/1m">>
+        },
+        Config
+    ),
+    ?assertEqual({error, not_found}, emqx_listeners:monitor_access("tcp:nosuch", 1000)),
+    ?assertEqual({error, not_support}, emqx_listeners:monitor_access("ws:default", 1000)),
+    ?assertMatch(
+        {error, {invalid_listener_id, _}}, emqx_listeners:monitor_access("nosuch", 1000)
+    ),
+    with_listener(Type, Name, LConf, fun() ->
+        Self = self(),
+        Monitor = spawn_link(fun() ->
+            Self ! {monitor_result, emqx_listeners:monitor_access(ListenerId, 2000)}
+        end),
+        HandlerOf = fun() ->
+            proplists:get_value(access_event_handler, esockd:get_options(ListenerRef))
+        end,
+        ?retry(50, 40, ?assertNotEqual(undefined, HandlerOf())),
+        ?assertEqual(
+            {error, already_monitoring}, emqx_listeners:monitor_access(ListenerId, 1000)
+        ),
+        %% The first is accepted, the next two are over the rate limit.
+        Socks = [
+            begin
+                {ok, S} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}]),
+                S
+            end
+         || _ <- lists:seq(1, 3)
+        ],
+        Result =
+            receive
+                {monitor_result, R} -> R
+            after 5000 -> ct:fail({no_monitor_result, Monitor})
+            end,
+        lists:foreach(fun gen_tcp:close/1, Socks),
+        Counts = #{accepted => 1, closed_rate_limited => 2},
+        ?assertEqual({ok, #{totals => Counts, peers => [{{127, 0, 0, 1}, Counts}]}}, Result),
+        ?assertEqual(undefined, HandlerOf()),
+        %% The handler is removed early when the caller is gone.
+        {Caller, CallerMRef} = spawn_monitor(fun() ->
+            emqx_listeners:monitor_access(ListenerId, 60000)
+        end),
+        ?retry(50, 40, ?assertNotEqual(undefined, HandlerOf())),
+        exit(Caller, kill),
+        receive
+            {'DOWN', CallerMRef, process, Caller, killed} -> ok
+        end,
+        ?retry(100, 20, ?assertEqual(undefined, HandlerOf())),
+        ok = emqx_listeners:stop_listener(ListenerId),
+        ?assertEqual({error, not_running}, emqx_listeners:monitor_access(ListenerId, 1000))
     end).
 
 esockd_tarpit_opts(ListenerRef) ->
