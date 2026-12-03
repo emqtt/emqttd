@@ -26,13 +26,13 @@ get_connection_id_reuses_bound_clientid_without_query_clientid_test() ->
         <<"clientid">> => <<"client1">>,
         <<"token">> => <<"token1">>
     }),
-    {ok, <<"client1">>, _Packets1, State1} =
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, _Packets1, State1} =
         emqx_coap_proxy_conn:get_connection_id(udp, Peer, State0, Data1),
 
     Data2 = build_request_data(#{
         <<"token">> => <<"token1">>
     }),
-    {ok, <<"client1">>, _Packets2, _State2} =
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, _Packets2, _State2} =
         emqx_coap_proxy_conn:get_connection_id(udp, Peer, State1, Data2).
 
 get_connection_id_falls_back_to_peerid_when_clientid_missing_test() ->

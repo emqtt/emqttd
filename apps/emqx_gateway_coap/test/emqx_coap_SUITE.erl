@@ -31,6 +31,7 @@
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/asserts.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("common_test/include/ct.hrl").
 
 -define(CONF_DEFAULT, <<
@@ -740,6 +741,140 @@ t_invalid_token_rejected_across_udp_sessions(_) ->
     er_coap_channel:close(Channel2),
     er_coap_udp_socket:close(Sock2).
 
+t_invalid_token_does_not_take_over_udp_downlink(_) ->
+    Topic = <<"coap/udp_invalid_token_downlink">>,
+    {ok, Sock1, Channel1} = udp_connect({127, 0, 0, 1}, 5683),
+    Token = connection(Channel1),
+    observe_topic(Channel1, Token, Topic, <<"original-peer">>),
+    timer:sleep(100),
+    [ConnPid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+    OriginalProxyId = current_udp_proxy_id(ConnPid),
+
+    BaselinePayload = <<"before-invalid-request">>,
+    publish(Topic, ?QOS_0, BaselinePayload),
+    _ = assert_notify(Channel1, non, BaselinePayload),
+
+    {ok, Sock2} = gen_udp:open(0, [binary, {active, false}]),
+    InvalidURI = compose_uri(
+        pubsub_uri(binary_to_list(Topic)),
+        #{
+            "clientid" => <<"client1">>,
+            "token" => <<"wrong-token">>
+        },
+        false
+    ),
+    InvalidReq = make_req(post, <<"rejected">>),
+    try
+        ?assertMatch({error, unauthorized, _}, raw_udp_request(Sock2, InvalidURI, InvalidReq)),
+        ?assertEqual(OriginalProxyId, current_udp_proxy_id(ConnPid)),
+
+        DownlinkPayload = <<"after-invalid-request">>,
+        publish(Topic, ?QOS_0, DownlinkPayload),
+        ?assertEqual({error, timeout}, gen_udp:recv(Sock2, 0, 300)),
+        _ = assert_notify(Channel1, non, DownlinkPayload),
+
+        MissingTokenURI = compose_uri(
+            pubsub_uri(binary_to_list(Topic)),
+            #{"clientid" => <<"client1">>},
+            false
+        ),
+        ?assertMatch(
+            {error, bad_request, _},
+            raw_udp_request(Sock2, MissingTokenURI, make_req(post, <<"rejected-again">>))
+        ),
+        AfterMissingTokenPayload = <<"after-missing-token">>,
+        publish(Topic, ?QOS_0, AfterMissingTokenPayload),
+        ?assertEqual({error, timeout}, gen_udp:recv(Sock2, 0, 300)),
+        _ = assert_notify(Channel1, non, AfterMissingTokenPayload),
+
+        ValidURI = compose_uri(
+            pubsub_uri("coap/udp_valid_migration"),
+            #{
+                "clientid" => <<"client1">>,
+                "token" => list_to_binary(Token)
+            },
+            false
+        ),
+        {ok, changed, _} = raw_udp_request(Sock2, ValidURI, make_req(post, <<"accepted">>)),
+        ?assertNotEqual(OriginalProxyId, current_udp_proxy_id(ConnPid)),
+        MigratedPayload = <<"after-valid-migration">>,
+        publish(Topic, ?QOS_0, MigratedPayload),
+        ?assertEqual({error, timeout}, with_message_response(Channel1, 300)),
+        {ok, {_Host, _Port, MigratedData}} = gen_udp:recv(Sock2, 0, 2000),
+        #coap_message{payload = MigratedPayload} = parse_udp_message(MigratedData),
+        ok
+    after
+        _ = catch disconnection(Channel1, Token),
+        gen_udp:close(Sock2),
+        er_coap_channel:close(Channel1),
+        er_coap_udp_socket:close(Sock1)
+    end.
+
+t_valid_udp_migration_does_not_wait_for_old_proxy(_) ->
+    {ok, Sock1, Channel1} = udp_connect({127, 0, 0, 1}, 5683),
+    Token = connection(Channel1),
+    [ConnPid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+    OriginalProxyId = current_udp_proxy_id(ConnPid),
+    {ok, Sock2} = gen_udp:open(0, [binary, {active, false}]),
+    ValidURI = compose_uri(
+        pubsub_uri("coap/udp_nonblocking_migration"),
+        #{
+            "clientid" => <<"client1">>,
+            "token" => list_to_binary(Token)
+        },
+        false
+    ),
+    try
+        ok = sys:suspend(OriginalProxyId),
+        ?assertMatch(
+            {ok, changed, _},
+            raw_udp_request(Sock2, ValidURI, make_req(post, <<"accepted">>))
+        )
+    after
+        _ = catch sys:resume(OriginalProxyId),
+        _ = catch disconnection(Channel1, Token),
+        gen_udp:close(Sock2),
+        er_coap_channel:close(Channel1),
+        er_coap_udp_socket:close(Sock1)
+    end.
+
+t_queued_valid_source_keeps_a_live_downlink_proxy(_) ->
+    Topic = <<"coap/udp_queued_migration">>,
+    {ok, Sock1, Channel1} = udp_connect({127, 0, 0, 1}, 5683),
+    Token = connection(Channel1),
+    observe_topic(Channel1, Token, Topic, <<"queued-migration-peer">>),
+    [ConnPid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+    {ok, Sock2} = gen_udp:open(0, [binary, {active, false}]),
+    ValidURI = compose_uri(
+        pubsub_uri("coap/udp_queued_migration_request"),
+        #{
+            "clientid" => <<"client1">>,
+            "token" => list_to_binary(Token)
+        },
+        false
+    ),
+    try
+        true = erlang:suspend_process(ConnPid),
+        ok = send_raw_udp_request(Sock2, ValidURI, make_req(post, <<"new-source">>)),
+        ok = wait_for_udp_proxy_messages(ConnPid, 1, 20),
+        ok = send_request(Channel1, ValidURI, make_req(post, <<"old-source">>)),
+        ok = wait_for_udp_proxy_messages(ConnPid, 2, 20),
+        true = erlang:resume_process(ConnPid),
+
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(Sock2)),
+        ?assertMatch({ok, changed, _}, with_response(Channel1)),
+        DownlinkPayload = <<"after-queued-migrations">>,
+        publish(Topic, ?QOS_0, DownlinkPayload),
+        _ = assert_notify(Channel1, non, DownlinkPayload),
+        ?assertEqual({error, timeout}, gen_udp:recv(Sock2, 0, 300))
+    after
+        _ = catch erlang:resume_process(ConnPid),
+        _ = catch disconnection(Channel1, Token),
+        gen_udp:close(Sock2),
+        er_coap_channel:close(Channel1),
+        er_coap_udp_socket:close(Sock1)
+    end.
+
 t_wrong_clientid_with_valid_token_rejected_across_udp_sessions(_) ->
     ChId = {{127, 0, 0, 1}, 5683},
     {ok, Sock1} = er_coap_udp_socket:start_link(),
@@ -764,6 +899,203 @@ t_wrong_clientid_with_valid_token_rejected_across_udp_sessions(_) ->
     disconnection(Channel2, Token),
     er_coap_channel:close(Channel2),
     er_coap_udp_socket:close(Sock2).
+
+%% A client moves to a new UDP source with its token. When the proxy of the
+%% address that it used before closes, the client keeps its connection and its
+%% downlink.
+t_old_proxy_close_keeps_moved_client(_) ->
+    Topic = <<"coap/udp_old_proxy_close">>,
+    {ok, Sock1, Channel1} = udp_connect({127, 0, 0, 1}, 5683),
+    Token = connection(Channel1),
+    observe_topic(Channel1, Token, Topic, <<"moved-peer">>),
+    [ConnPid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+    OldProxyId = current_udp_proxy_id(ConnPid),
+    {ok, Sock2} = gen_udp:open(0, [binary, {active, false}]),
+    ValidURI = compose_uri(
+        pubsub_uri("coap/udp_old_proxy_close_request"),
+        #{"clientid" => <<"client1">>, "token" => list_to_binary(Token)},
+        false
+    ),
+    try
+        {ok, changed, _} = raw_udp_request(Sock2, ValidURI, make_req(post, <<"moved">>)),
+        NewProxyId = current_udp_proxy_id(ConnPid),
+        ?assertNotEqual(OldProxyId, NewProxyId),
+        %% The proxy notifies the connection before it answers the call.
+        ok = esockd_udp_proxy:close(OldProxyId),
+        ?assertMatch(#{sockinfo := #{sockstate := running}}, emqx_gateway_conn:info(ConnPid)),
+        ?assertEqual(NewProxyId, current_udp_proxy_id(ConnPid)),
+        Payload = <<"after-old-proxy-close">>,
+        publish(Topic, ?QOS_0, Payload),
+        {ok, {_Host, _Port, Data}} = gen_udp:recv(Sock2, 0, 2000),
+        #coap_message{payload = Payload} = parse_udp_message(Data)
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        gen_udp:close(Sock2),
+        er_coap_channel:close(Channel1),
+        er_coap_udp_socket:close(Sock1)
+    end.
+
+%% A request from another UDP source names the client and fails the token
+%% check. When the proxy of that source closes, the client keeps its connection
+%% and its downlink.
+t_refused_source_proxy_close_keeps_client(_) ->
+    Topic = <<"coap/udp_refused_proxy_close">>,
+    {ok, Sock1, Channel1} = udp_connect({127, 0, 0, 1}, 5683),
+    Token = connection(Channel1),
+    observe_topic(Channel1, Token, Topic, <<"client-peer">>),
+    [ConnPid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+    ProxyId = current_udp_proxy_id(ConnPid),
+    {ok, Sock2} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, Port2} = inet:port(Sock2),
+    InvalidURI = compose_uri(
+        pubsub_uri(binary_to_list(Topic)),
+        #{"clientid" => <<"client1">>, "token" => <<"wrong-token">>},
+        false
+    ),
+    try
+        ?assertMatch(
+            {error, unauthorized, _},
+            raw_udp_request(Sock2, InvalidURI, make_req(post, <<"refused">>))
+        ),
+        ?assertEqual(ProxyId, current_udp_proxy_id(ConnPid)),
+        RefusedProxyId = udp_proxy_of({{127, 0, 0, 1}, Port2}, <<"client1">>),
+        ?assertNotEqual(ProxyId, RefusedProxyId),
+        %% The proxy notifies the connection before it answers the call.
+        ok = esockd_udp_proxy:close(RefusedProxyId),
+        ?assertMatch(#{sockinfo := #{sockstate := running}}, emqx_gateway_conn:info(ConnPid)),
+        ?assertEqual(ProxyId, current_udp_proxy_id(ConnPid)),
+        Payload = <<"after-refused-proxy-close">>,
+        publish(Topic, ?QOS_0, Payload),
+        _ = assert_notify(Channel1, non, Payload)
+    after
+        _ = catch disconnection(Channel1, Token),
+        gen_udp:close(Sock2),
+        er_coap_channel:close(Channel1),
+        er_coap_udp_socket:close(Sock1)
+    end.
+
+t_proxy_conn_reuse_bound_clientid_when_missing(_) ->
+    Peer = {{127, 0, 0, 1}, 12345},
+    State0 = emqx_coap_proxy_conn:initialize([]),
+    Msg1 = #coap_message{
+        type = con,
+        method = post,
+        id = 1,
+        options = #{
+            uri_path => [<<"mqtt">>, <<"connection">>],
+            uri_query => #{<<"clientid">> => <<"client1">>}
+        }
+    },
+    Bin1 = emqx_coap_frame:serialize_pkt(Msg1, emqx_coap_frame:serialize_opts()),
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, _Packets1, State1} =
+        emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State0, Bin1),
+    Msg2 = #coap_message{
+        type = con,
+        method = put,
+        id = 2,
+        options = #{
+            uri_path => [<<"mqtt">>, <<"connection">>],
+            uri_query => #{}
+        }
+    },
+    Bin2 = emqx_coap_frame:serialize_pkt(Msg2, emqx_coap_frame:serialize_opts()),
+    ?assertMatch(
+        {ok, {coap_udp_proxy, Peer, <<"client1">>}, _Packets2, _State2},
+        emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State1, Bin2)
+    ).
+
+t_proxy_conn_keep_bound_clientid_on_different_clientid(_) ->
+    Peer = {{127, 0, 0, 1}, 12345},
+    State0 = emqx_coap_proxy_conn:initialize([]),
+    Msg1 = #coap_message{
+        type = con,
+        method = post,
+        id = 1,
+        options = #{
+            uri_path => [<<"mqtt">>, <<"connection">>],
+            uri_query => #{<<"clientid">> => <<"client1">>}
+        }
+    },
+    Bin1 = emqx_coap_frame:serialize_pkt(Msg1, emqx_coap_frame:serialize_opts()),
+    {ok, {coap_udp_proxy, Peer, <<"client1">>}, _Packets1, State1} =
+        emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State0, Bin1),
+    Msg2 = #coap_message{
+        type = con,
+        method = post,
+        id = 2,
+        options = #{
+            uri_path => [<<"mqtt">>, <<"connection">>],
+            uri_query => #{<<"clientid">> => <<"client2">>}
+        }
+    },
+    Bin2 = emqx_coap_frame:serialize_pkt(Msg2, emqx_coap_frame:serialize_opts()),
+    ?assertMatch(
+        {ok, {coap_udp_proxy, Peer, <<"client1">>}, _Packets2, _State2},
+        emqx_coap_proxy_conn:get_connection_id(dummy, Peer, State1, Bin2)
+    ).
+
+t_proxy_conn_scopes_clientid_by_peer(_) ->
+    Peer1 = {{127, 0, 0, 1}, 10001},
+    Peer2 = {{127, 0, 0, 1}, 10002},
+    Msg = #coap_message{
+        type = con,
+        method = post,
+        id = 1,
+        options = #{
+            uri_path => [<<"mqtt">>, <<"connection">>],
+            uri_query => #{<<"clientid">> => <<"client1">>}
+        }
+    },
+    Bin = emqx_coap_frame:serialize_pkt(Msg, emqx_coap_frame:serialize_opts()),
+    State1 = emqx_coap_proxy_conn:initialize([]),
+    State2 = emqx_coap_proxy_conn:initialize([]),
+    {ok, ProxyCId1, [_], _} =
+        emqx_coap_proxy_conn:get_connection_id(dummy, Peer1, State1, Bin),
+    {ok, ProxyCId2, [_], _} =
+        emqx_coap_proxy_conn:get_connection_id(dummy, Peer2, State2, Bin),
+    ?assertEqual({coap_udp_proxy, Peer1, <<"client1">>}, ProxyCId1),
+    ?assertEqual({coap_udp_proxy, Peer2, <<"client1">>}, ProxyCId2),
+    ?assertNotEqual(ProxyCId1, ProxyCId2).
+
+t_proxy_conn_close_passes_proxy_owner(_) ->
+    %% esockd calls close/2 in the proxy process, so the proxy ID is the caller.
+    ProxyId = self(),
+    ?assertEqual(ok, emqx_coap_proxy_conn:close(self(), #{})),
+    receive
+        {udp_proxy_closed, ProxyId} ->
+            ok
+    after 100 ->
+        error(missing_udp_proxy_closed)
+    end.
+
+t_current_proxy_close_closes_transport(_) ->
+    {ok, Sock, Channel} = udp_connect({127, 0, 0, 1}, 5683),
+    _Token = connection(Channel),
+    [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+    try
+        %% The close of another proxy does not touch the socket.
+        Pid ! {udp_proxy_closed, self()},
+        timer:sleep(100),
+        ?assertMatch(#{sockinfo := #{sockstate := running}}, emqx_gateway_conn:info(Pid)),
+        Pid ! {udp_proxy_closed, current_udp_proxy_id(Pid)},
+        ?retry(
+            100,
+            10,
+            ?assertMatch(
+                #{sockinfo := #{sockstate := closed}},
+                emqx_gateway_conn:info(Pid)
+            )
+        )
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        ?retry(
+            100,
+            10,
+            ?assertEqual([], emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>))
+        ),
+        er_coap_channel:close(Channel),
+        er_coap_udp_socket:close(Sock)
+    end.
 
 %%--------------------------------------------------------------------
 %% helpers
@@ -892,14 +1224,62 @@ make_req(Method, Payload) ->
 make_req(Method, Payload, Opts) ->
     er_coap_message:request(con, Method, Payload, Opts).
 
-do_request(Channel, URI, #coap_message{options = Opts} = Req) ->
+do_request(Channel, URI, Req) ->
+    ok = send_request(Channel, URI, Req),
+    with_response(Channel).
+
+send_request(Channel, URI, #coap_message{options = Opts} = Req) ->
     {_, _, Path, Query} = er_coap_client:resolve_uri(URI),
     Opts2 = [{uri_path, Path}, {uri_query, Query} | Opts],
     Req2 = Req#coap_message{options = Opts2},
     ?LOGT("send request:~ts~nReq:~p~n", [URI, Req2]),
-
     {ok, _} = er_coap_channel:send(Channel, Req2),
-    with_response(Channel).
+    ok.
+
+send_raw_udp_request(Socket, URI, #coap_message{options = Opts} = Req) ->
+    {_, _, Path, Query} = er_coap_client:resolve_uri(URI),
+    MsgId = erlang:unique_integer([positive]) band 16#FFFF,
+    Token = crypto:strong_rand_bytes(4),
+    Req2 = Req#coap_message{
+        id = MsgId,
+        token = Token,
+        options = [{uri_path, Path}, {uri_query, Query} | Opts]
+    },
+    Data = er_coap_message_parser:encode(Req2),
+    gen_udp:send(Socket, {127, 0, 0, 1}, 5683, Data).
+
+raw_udp_request(Socket, URI, Req) ->
+    ok = send_raw_udp_request(Socket, URI, Req),
+    recv_raw_udp_response(Socket).
+
+recv_raw_udp_response(Socket) ->
+    {ok, {_Host, _Port, ResponseData}} = gen_udp:recv(Socket, 0, 2000),
+    #coap_message{method = {Class, Code}, payload = Payload} = parse_udp_message(ResponseData),
+    {Class, Code, Payload}.
+
+wait_for_udp_proxy_messages(Pid, MinCount, 0) ->
+    ?assert(udp_proxy_message_count(Pid) >= MinCount),
+    ok;
+wait_for_udp_proxy_messages(Pid, MinCount, Retries) ->
+    case udp_proxy_message_count(Pid) of
+        Count when Count >= MinCount ->
+            ok;
+        _ ->
+            timer:sleep(10),
+            wait_for_udp_proxy_messages(Pid, MinCount, Retries - 1)
+    end.
+
+udp_proxy_message_count(Pid) ->
+    {messages, Messages} = process_info(Pid, messages),
+    length([
+        Message
+     || Message = {{esockd_udp_proxy, _ProxyId, _Socket}, _Data, _Packets} <- Messages
+    ]).
+
+parse_udp_message(Data) ->
+    {ok, Message, <<>>, _State} =
+        emqx_coap_frame:parse(Data, emqx_coap_frame:initial_parse_state(#{})),
+    Message.
 
 with_response(Channel) ->
     receive
@@ -911,6 +1291,9 @@ with_response(Channel) ->
         {error, timeout}
     end.
 
+%% er_coap_client v1.0.5 decodes the code 4.01 as `uauthorized`.
+return_response({error, uauthorized}, Message) ->
+    return_response({error, unauthorized}, Message);
 return_response({ok, Code}, Message) ->
     {ok, Code, er_coap_message:get_content(Message)};
 return_response({error, Code}, #coap_message{payload = <<>>}) ->
@@ -947,6 +1330,62 @@ with_connection(Checks, Action) ->
         timer:sleep(100)
     end,
     do(Fun).
+
+observe_topic(Channel, Token, Topic, ObserveToken) ->
+    URI = pubsub_uri(binary_to_list(Topic), Token),
+    Req = (make_req(get, <<>>, [{observe, 0}]))#coap_message{token = ObserveToken},
+    {ok, content, _} = do_request(Channel, URI, Req),
+    ok.
+
+assert_notify(Channel, Type, Payload) ->
+    Notify = assert_notify(Channel, Type),
+    ?assertEqual(Payload, notify_payload(Notify)),
+    Notify.
+
+publish(Topic, QoS, Payload) ->
+    emqx:publish(emqx_message:make(<<"coap">>, QoS, Topic, Payload)).
+
+with_message_response(Channel) ->
+    with_message_response(Channel, 2000).
+
+return_message_response({ok, Code}, Message) ->
+    {ok, Code, Message};
+return_message_response({error, Code}, Message) ->
+    {error, Code, Message}.
+
+notify_payload(Notify) ->
+    #coap_content{payload = Payload} = er_coap_message:get_content(Notify),
+    Payload.
+
+%% The proxy that esockd registered for a UDP source and a client ID.
+udp_proxy_of(Peer, ClientId) ->
+    Key = {emqx_coap_proxy_conn, {coap_udp_proxy, Peer, ClientId}},
+    [{connection, Key, ProxyId}] = ets:lookup(esockd_udp_proxy_db, Key),
+    ProxyId.
+
+%% er_coap_client v1.0.5 has no er_coap_udp_socket:connect/2.
+udp_connect(Host, Port) ->
+    {ok, Sock} = er_coap_udp_socket:start_link(),
+    {ok, Channel} = er_coap_udp_socket:get_channel(Sock, {Host, Port}),
+    {ok, Sock, Channel}.
+
+current_udp_proxy_id(Pid) ->
+    {esockd_udp_proxy, ProxyId, _Sock} = element(2, sys:get_state(Pid)),
+    ProxyId.
+
+assert_notify(Channel, Type) ->
+    {ok, content, Notify = #coap_message{type = Type}} = with_message_response(Channel),
+    Notify.
+
+with_message_response(Channel, Timeout) ->
+    receive
+        {coap_response, _ChId, Channel, _Ref, Message = #coap_message{method = Code}} ->
+            return_message_response(Code, Message);
+        {coap_error, _ChId, Channel, _Ref, reset} ->
+            {error, reset}
+    after Timeout ->
+        {error, timeout}
+    end.
 
 receive_deliver(Wait) ->
     receive
