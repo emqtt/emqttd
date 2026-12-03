@@ -68,7 +68,8 @@ end_per_suite(_Config) ->
 init_per_group(Profile, Config) when Profile =:= legacy; Profile =:= hardened ->
     ok = emqx_common_test_helpers:set_security_profile(Profile),
     application:load(emqx_gateway_coap),
-    PrivDir = ?config(priv_dir, Config),
+    PrivDir = filename:join(?config(priv_dir, Config), atom_to_list(Profile)),
+    ok = filelib:ensure_dir(filename:join(PrivDir, "cert")),
     Root = emqx_cth_tls:gen_cert(#{key => ec, issuer => root}),
     Server = emqx_cth_tls:gen_cert(#{key => ec, issuer => Root}),
     {CACertfile, _} = emqx_cth_tls:write_cert(PrivDir, Root),
