@@ -21,7 +21,7 @@
 -export([load/1]).
 
 %% For validators
--export([validator_opts/0, unwrap_in_validator/2]).
+-export([validator_opts/0, validator_opts/1, unwrap_in_validator/2]).
 
 %% @doc Secret value.
 -type t() :: binary().
@@ -48,7 +48,7 @@
 %% The `is_function/2` guard in `convert_secret/2` hides the opaque `emqx_secret:t/1` type.
 -dialyzer({no_opaque, check_closure/2}).
 %% The argument is known to be a closure, but not to be a secret.
--dialyzer({no_opaque, [file_source/1, is_file_secret/1]}).
+-dialyzer({no_opaque, [file_source/1, file_secret_source/1]}).
 
 -define(FILE_SECRET_OPT, file_secret).
 -define(FILE_SECRET_DENIED, <<
@@ -160,7 +160,18 @@ config. The node has its config then, so the secret loader has its rules.
 """.
 -spec validator_opts() -> hocon_tconf:opts().
 validator_opts() ->
-    #{?READ_SECRET_FILES => true}.
+    validator_opts([]).
+
+-doc """
+Like `validator_opts/0`, but only for the secrets under `KeyPath` in the checked
+config.
+
+An update of one entry of a config root checks the whole root. With the key path of
+the update, a validator reads no file for a secret of another entry.
+""".
+-spec validator_opts(emqx_utils_maps:config_key_path()) -> hocon_tconf:opts().
+validator_opts(KeyPath) ->
+    #{?READ_SECRET_FILES => [emqx_utils_conv:bin(Key) || Key <- KeyPath]}.
 
 -doc """
 Unwrap a secret in a schema validator.
@@ -169,26 +180,43 @@ A validator runs in each check of a config: in the boot script, when the node lo
 its config, for the body of an API request, for a config update, in a dry run. The
 first two run before the node has its config, so before the secret loader has its
 rules. No `file://` secret is read then. So a validator reads the file of such a
-secret only in a check that has the options of `validator_opts/0`. Two checks have
+secret only in a check that has the options of `validator_opts/0,1`. Two checks have
 them: the one of `emqx_config_handler` for a config update, and the one of a dry run.
 
-In each other check the result is `file`. The validator must then accept the
-secret without a look at its value. The value is checked when it is used.
+The result is `file` when the validator must not read the file:
+
+- in each other check;
+- for a secret that is not under the key path of `validator_opts/1`;
+- when `node.secret_file_allow_list` does not allow the file. The secret is then
+  empty where it is used, and an empty value is not the value to validate.
+
+The validator must then accept the secret without a look at its value. The value is
+checked when it is used.
 """.
 -spec unwrap_in_validator(emqx_secret:t(Value) | Value, hocon_tconf:opts()) ->
     {value, Value} | file.
 unwrap_in_validator(Secret, Opts) ->
-    case is_file_secret(Secret) andalso not is_map_key(?READ_SECRET_FILES, Opts) of
-        true -> file;
-        false -> {value, emqx_secret:unwrap(Secret)}
+    case file_secret_source(Secret) of
+        {ok, Source} ->
+            case is_in_read_scope(Opts) andalso check_file_source(Source) of
+                ok -> {value, emqx_secret:unwrap(Secret)};
+                _NotInScopeOrDenied -> file
+            end;
+        false ->
+            {value, emqx_secret:unwrap(Secret)}
     end.
 
-is_file_secret(Secret) when is_function(Secret, 0) ->
-    case file_source(Secret) of
-        {ok, _Source} -> true;
-        false -> false
-    end;
-is_file_secret(_Value) ->
+file_secret_source(Secret) when is_function(Secret, 0) ->
+    file_source(Secret);
+file_secret_source(_Value) ->
+    false.
+
+%% HOCON gives a validator the path of its field, in reverse order, as `stack`.
+is_in_read_scope(#{?READ_SECRET_FILES := KeyPath} = Opts) ->
+    Stack = maps:get(stack, Opts, []),
+    FieldPath = [emqx_utils_conv:bin(Name) || Name <- lists:reverse(Stack)],
+    lists:prefix(KeyPath, FieldPath);
+is_in_read_scope(#{}) ->
     false.
 
 -doc """

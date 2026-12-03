@@ -2196,6 +2196,59 @@ t_secret_file_in_validator(TCConfig) ->
     ?assertEqual([], denied_alarms(TCConfig)),
     ok.
 
+-doc """
+A connector with a `file://` secret does not block the requests for the other
+connectors. The check of an update is for all connectors, but a validator reads the
+file only for the connector that is updated. A secret whose file the allow list denies
+does not fail the check either, also for its own connector: the secret is empty when
+it is used.
+""".
+t_secret_file_of_other_connector(TCConfig) ->
+    #{inside := File} = setup_secret_files(?FUNCTION_NAME, TCConfig),
+    <<"file://", Path/binary>> = File,
+    ServiceAccount = #{
+        <<"type">> => <<"service_account">>,
+        <<"project_id">> => <<"project">>,
+        <<"private_key_id">> => <<"key-id">>,
+        <<"private_key">> => <<"key">>,
+        <<"client_email">> => <<"test@project.iam.gserviceaccount.com">>
+    },
+    ok = file:write_file(Path, emqx_utils_json:encode(ServiceAccount)),
+    Type = <<"gcp_pubsub_producer">>,
+    WithFile = #{
+        <<"enable">> => false,
+        <<"authentication">> => #{
+            <<"type">> => <<"service_account_json">>,
+            <<"service_account_json">> => File
+        }
+    },
+    %% A connector with no secret.
+    Other = ?KAFKA_CONNECTOR_BASE#{<<"enable">> => false},
+    reset_denied_alarm(TCConfig),
+    ?assertMatch({201, _}, create(Type, <<"with_file">>, WithFile, TCConfig)),
+    %% The allow list allows the file. A request for another connector does not read it.
+    Spy1 = start_file_read_spy(TCConfig),
+    ?assertMatch({201, _}, create(?CONNECTOR_TYPE, <<"other1">>, Other, TCConfig)),
+    ?assertEqual([], secret_file_reads(Spy1, File, TCConfig)),
+    %% The allow list denies the file.
+    set_secret_file_allow_list([<<"/no/such/dir/*">>], TCConfig),
+    Spy2 = start_file_read_spy(TCConfig),
+    ?assertMatch({201, _}, create(?CONNECTOR_TYPE, <<"other2">>, Other, TCConfig)),
+    ?assertMatch({200, _}, update(?CONNECTOR_TYPE, <<"other1">>, Other, TCConfig)),
+    ?assertMatch({204, _}, delete(?CONNECTOR_TYPE, <<"other2">>, TCConfig)),
+    %% A request for the connector with the secret is not blocked either.
+    ?assertMatch({200, _}, update(Type, <<"with_file">>, WithFile, TCConfig)),
+    ?assertEqual([], secret_file_reads(Spy2, File, TCConfig)),
+    ?assertEqual([], denied_alarms(TCConfig)),
+    %% A probe gives the reason.
+    {400, #{<<"code">> := <<"TEST_FAILED">>, <<"message">> := Message}} =
+        probe(Type, WithFile, TCConfig),
+    ?assertMatch({_, _}, binary:match(Message, Path)),
+    ?assertMatch({_, _}, binary:match(Message, <<"node.secret_file_allow_list">>)),
+    reset_denied_alarm(TCConfig),
+    ?assertMatch({204, _}, delete(Type, <<"with_file">>, TCConfig)),
+    ok.
+
 %% Start to record the files that the node of the test reads.
 start_file_read_spy(TCConfig) ->
     Node = ?config(node, TCConfig),
@@ -2291,7 +2344,7 @@ kafka_connector_with_password(Password) ->
         }
     }.
 
-%% Write one secret file inside a directory and one outside of it.
+%% Write one secret file inside a directory and one outside it.
 %% Returns the directory and both `file://' values.
 setup_secret_files(TestCase, TCConfig) ->
     Base = filename:join(?config(priv_dir, TCConfig), TestCase),

@@ -138,9 +138,19 @@ file_secret_allow_list_test() ->
             {error, #{reason := not_in_allow_list}},
             emqx_schema_secret:check_file_source(FileRef)
         ),
+        %% A validator gets no value for it: the empty secret is not validated.
+        ReadOpts = emqx_schema_secret:validator_opts(),
+        NoReads = emqx_common_test_helpers:file_reads(fun() ->
+            file = emqx_schema_secret:unwrap_in_validator(Secret, ReadOpts)
+        end),
+        ?assertEqual([], NoReads),
         SetAllowList([<<"/tmp/*">>]),
         ?assertEqual(<<"from-file">>, emqx_secret:unwrap(Secret)),
-        ?assertEqual(ok, emqx_schema_secret:check_file_source(FileRef))
+        ?assertEqual(ok, emqx_schema_secret:check_file_source(FileRef)),
+        ?assertEqual(
+            {value, <<"from-file">>},
+            emqx_schema_secret:unwrap_in_validator(Secret, ReadOpts)
+        )
     after
         ok = emqx_config:erase(node),
         NodeConf =:= undefined orelse emqx_config:put([node], NodeConf),
@@ -172,6 +182,43 @@ unwrap_in_validator_test() ->
         ?assertEqual({value, <<"plain">>}, Unwrap(Plain, #{})),
         ?assertEqual({value, <<"plain">>}, Unwrap(Plain, ReadOpts)),
         ?assertEqual({value, <<"raw">>}, Unwrap(<<"raw">>, #{}))
+    after
+        file:delete(File)
+    end.
+
+%% With the key path of an update, a validator reads the file only for a secret under
+%% that path. HOCON gives the validator the path of its field, in reverse order.
+unwrap_in_validator_scope_test() ->
+    File = filename:join("/tmp", ?MODULE_STRING ++ "-scope-" ++ os:getpid()),
+    ok = file:write_file(File, <<"from-file\n">>),
+    try
+        FileSecret = secret(iolist_to_binary(["file://", File])),
+        ReadOpts = emqx_schema_secret:validator_opts([connectors, mqtt, <<"c1">>]),
+        Unwrap = fun(FieldPath) ->
+            Opts = ReadOpts#{stack => lists:reverse(FieldPath)},
+            emqx_schema_secret:unwrap_in_validator(FileSecret, Opts)
+        end,
+        NoReads = emqx_common_test_helpers:file_reads(fun() ->
+            %% Another connector, another type, a shorter path, no path.
+            file = Unwrap([<<"connectors">>, <<"mqtt">>, <<"c2">>, <<"password">>]),
+            file = Unwrap([<<"connectors">>, <<"http">>, <<"c1">>, <<"password">>]),
+            file = Unwrap([<<"connectors">>, <<"mqtt">>]),
+            file = emqx_schema_secret:unwrap_in_validator(FileSecret, ReadOpts)
+        end),
+        ?assertEqual([], NoReads),
+        Reads = emqx_common_test_helpers:file_reads(fun() ->
+            {value, <<"from-file">>} =
+                Unwrap([<<"connectors">>, <<"mqtt">>, <<"c1">>, <<"password">>]),
+            %% Field names can be strings or atoms.
+            {value, <<"from-file">>} =
+                Unwrap(["connectors", mqtt, <<"c1">>, "ssl", "password"])
+        end),
+        ?assertEqual([File, File], Reads),
+        %% A secret that is not from a file has its value for each path.
+        ?assertEqual(
+            {value, <<"plain">>},
+            emqx_schema_secret:unwrap_in_validator(secret(<<"plain">>), ReadOpts)
+        )
     after
         file:delete(File)
     end.
