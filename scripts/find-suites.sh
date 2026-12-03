@@ -5,8 +5,8 @@
 ## file names are separated by comma for rebar3 ct's `--suite` option
 
 ## If SUITEGROUP is set as M_N, it prints group M of N groups.
-## Suites are dealt to groups round-robin in sorted order:
-## group M gets the suites at positions M, M+N, M+2N, ...
+## scripts/ct_groups.py selects configured CI groups. Other group counts
+## deal suites round-robin in sorted order.
 ## SUITEGROUP default value is 1_1
 
 set -euo pipefail
@@ -77,35 +77,34 @@ fi
 TESTDIR="$DIR/test"
 INTEGRATION_TESTDIR="$DIR/integration_test"
 # Get the output of the find command
-IFS=$'\n' read -r -d '' -a FILES < <(find "${TESTDIR}" -name "*_SUITE.erl" 2>/dev/null | LC_ALL=C sort && printf '\0')
+FILES=()
+if [[ -d "${TESTDIR}" ]]; then
+  IFS=$'\n' read -r -d '' -a FILES < <(find "${TESTDIR}" -name "*_SUITE.erl" 2>/dev/null | LC_ALL=C sort && printf '\0')
+fi
+FILES_INTEGRATION=()
 if [[ -d "${INTEGRATION_TESTDIR}" ]]; then
   IFS=$'\n' read -r -d '' -a FILES_INTEGRATION < <(find "${INTEGRATION_TESTDIR}" -name "*_SUITE.erl" 2>/dev/null | LC_ALL=C sort && printf '\0')
 fi
-# shellcheck disable=SC2206
-FILES+=(${FILES_INTEGRATION:-})
+FILES+=("${FILES_INTEGRATION[@]}")
 
 SUITEGROUP_RAW="${SUITEGROUP:-1_1}"
 SUITEGROUP="$(echo "$SUITEGROUP_RAW" | cut -d '_' -f1)"
 SUITEGROUP_COUNT="$(echo "$SUITEGROUP_RAW" | cut -d '_' -f2)"
-
-# Calculate the total number of files
-FILE_COUNT=${#FILES[@]}
 
 if (( SUITEGROUP > SUITEGROUP_COUNT )); then
     echo "Error: SUITEGROUP in the format of M_N, M must be not greater than M"
     exit 1
 fi
 
-# Deal the suites round-robin, so that suites sharing a name prefix
-# land in different groups.
+GROUP_FILES="$(python3 scripts/ct_groups.py "$DIR" "$SUITEGROUP_RAW" "${FILES[@]}")"
 sep=''
-for (( i = SUITEGROUP - 1; i < FILE_COUNT; i += SUITEGROUP_COUNT )); do
-    path="${FILES[$i]}"
+while IFS= read -r path; do
+    [ -n "$path" ] || continue
     if [[ "$RELATIVE_OUTPUT" == "1" ]]; then
         path="${path#"${DIR}"/}"
         path="${path#./}"
     fi
     echo -n "${sep}${path}"
     sep=','
-done
+done <<< "$GROUP_FILES"
 echo
