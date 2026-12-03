@@ -516,10 +516,8 @@ augment_channel_config(
     ConfigRoot,
     BridgeV2Type,
     BridgeName,
-    Config0
+    Config
 ) ->
-    LogMeta = #{config_root => ConfigRoot, type => bin(BridgeV2Type), name => bin(BridgeName)},
-    Config = emqx_connector_resource:deny_secret_files(Namespace, LogMeta, Config0),
     AugmentedConf = Config#{
         bridge_namespace => Namespace,
         config_root => ConfigRoot,
@@ -818,7 +816,8 @@ create_dry_run(Namespace, ConfRootKey, Type, Conf0) ->
     RawConf = #{ConfRootKeyBin => #{TypeBin => #{<<"temp_name">> => Conf1}}},
     %% Check config
     try
-        CheckOpts = emqx_schema_secret:validator_opts(Namespace),
+        %% In this check a validator can read the file of a `file://` secret.
+        CheckOpts = emqx_schema_secret:validator_opts(),
         CheckedConf =
             hocon_tconf:check_plain(
                 emqx_bridge_v2_schema,
@@ -830,7 +829,7 @@ create_dry_run(Namespace, ConfRootKey, Type, Conf0) ->
         LogMeta = #{config_root => ConfRootKey, type => TypeBin, name => Name},
         maybe
             %% Fail before the connector starts when a secret cannot read its file.
-            ok ?= emqx_connector_resource:check_secret_files(Namespace, LogMeta, CheckedConf),
+            ok ?= emqx_connector_resource:check_secret_files(LogMeta, CheckedConf),
             %% Check that the connector exists and do the dry run if it exists
             ConnectorType = connector_type(Type),
             {ok, ConnectorRawConf} ?=
@@ -900,9 +899,7 @@ create_dry_run_helper(Namespace, ConfRootKey, BridgeV2Type, ConnectorRawConf, Br
                     end
             end
         end,
-    emqx_connector_resource:create_dry_run(
-        Namespace, ConnectorType, ConnectorRawConf, OnReadyCallback
-    ).
+    emqx_connector_resource:create_dry_run(ConnectorType, ConnectorRawConf, OnReadyCallback).
 
 get_metrics(Namespace, ConfRootKey, Type, Name) ->
     ChanResId = lookup_chan_id_in_conf(Namespace, ConfRootKey, Type, Name),

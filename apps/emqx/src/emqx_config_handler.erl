@@ -292,13 +292,7 @@ safe_handle_update_request(ConfInfo) ->
             {error, {config_update_crashed, Reason}}
     end.
 
-handle_update_request(#conf_info{namespace = Namespace} = ConfInfo) when is_binary(Namespace) ->
-    %% No step of the update reads a file for a secret of a namespace config.
-    emqx_secret_loader:in_namespace(Namespace, fun() -> do_handle_update_request(ConfInfo) end);
 handle_update_request(ConfInfo) ->
-    do_handle_update_request(ConfInfo).
-
-do_handle_update_request(ConfInfo) ->
     maybe
         {ok, NewRawConf, OverrideConf, Opts} ?=
             process_update_request(ConfInfo),
@@ -373,11 +367,10 @@ check_and_save_configs(ConfInfo, NewRawConf, OverrideConf, Opts) ->
     } = ConfInfo,
     Schema = schema(SchemaModule, ConfKeyPath),
     Kind = maps:get(kind, ClusterRPCOpts, ?KIND_INITIATE),
-    %% In this check a validator can read the file of a `file://` secret, when the
-    %% check is for the global config.
+    %% In this check a validator can read the file of a `file://` secret.
     CheckOpts = maps:merge(
         check_opts(ConfInfo#conf_info.namespace, Kind),
-        emqx_schema_secret:validator_opts(ConfInfo#conf_info.namespace)
+        emqx_schema_secret:validator_opts()
     ),
     {AppEnvs, NewConf} = emqx_config:check_config(Schema, NewRawConf, CheckOpts),
     OldConf = get_root(ConfKeyPath, ConfInfo#conf_info.namespace),

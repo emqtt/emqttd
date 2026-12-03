@@ -65,54 +65,8 @@ parse_url_allows_private_when_disabled_test() ->
     end).
 
 %%--------------------------------------------------------------------
-%% `file://' secrets in a namespace
+%% `file://' secrets in a dry run
 %%--------------------------------------------------------------------
-
-deny_secret_files_test_() ->
-    Conf = #{
-        server => <<"localhost:1883">>,
-        username => <<"user">>,
-        password => emqx_schema_secret:convert_secret(<<"file:///run/secrets/password">>, #{})
-    },
-    PlainConf = Conf#{password := emqx_schema_secret:convert_secret(<<"plain">>, #{})},
-    LogMeta = #{config_root => connectors, type => <<"mqtt">>, name => <<"c1">>},
-    %% `local': the log handler sends the reports to the process that runs the setup.
-    {setup, local,
-        fun() ->
-            ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}})
-        end,
-        fun(_) -> logger:remove_handler(?MODULE) end, [
-            {"the global namespace keeps the secret", fun() ->
-                ?assertEqual(
-                    Conf, emqx_connector_resource:deny_secret_files(global, LogMeta, Conf)
-                ),
-                ?assertEqual([], denied_logs())
-            end},
-            {"a namespace gets an empty secret, and the log names the file", fun() ->
-                NewConf = emqx_connector_resource:deny_secret_files(<<"ns1">>, LogMeta, Conf),
-                ?assertEqual(<<>>, emqx_secret:unwrap(maps:get(password, NewConf))),
-                ?assertEqual(maps:remove(password, Conf), maps:remove(password, NewConf)),
-                ?assertMatch(
-                    [
-                        #{
-                            namespace := <<"ns1">>,
-                            paths := [<<"/run/secrets/password">>],
-                            config_root := connectors,
-                            type := <<"mqtt">>,
-                            name := <<"c1">>
-                        }
-                    ],
-                    denied_logs()
-                )
-            end},
-            {"a namespace keeps a secret that is not a file", fun() ->
-                ?assertEqual(
-                    PlainConf,
-                    emqx_connector_resource:deny_secret_files(<<"ns1">>, LogMeta, PlainConf)
-                ),
-                ?assertEqual([], denied_logs())
-            end}
-        ]}.
 
 check_secret_files_test_() ->
     File = <<"/run/secrets/password">>,
@@ -138,18 +92,13 @@ check_secret_files_test_() ->
             logger:remove_handler(?MODULE)
         end,
         [
-            {"the global namespace: the allow list decides", fun() ->
-                ?assertEqual(
-                    ok, emqx_connector_resource:check_secret_files(global, LogMeta, Conf)
-                ),
+            {"the allow list decides", fun() ->
+                ?assertEqual(ok, emqx_connector_resource:check_secret_files(LogMeta, Conf)),
                 SetAllowList([<<"/run/secrets/*">>]),
-                ?assertEqual(
-                    ok, emqx_connector_resource:check_secret_files(global, LogMeta, Conf)
-                ),
+                ?assertEqual(ok, emqx_connector_resource:check_secret_files(LogMeta, Conf)),
                 ?assertEqual([], denied_logs()),
                 SetAllowList([<<"/etc/emqx/*">>]),
-                {error, Message} =
-                    emqx_connector_resource:check_secret_files(global, LogMeta, Conf),
+                {error, Message} = emqx_connector_resource:check_secret_files(LogMeta, Conf),
                 ?assertMatch({_, _}, binary:match(Message, File)),
                 ?assertMatch(
                     {_, _}, binary:match(Message, <<"node.secret_file_allow_list">>)
@@ -168,36 +117,16 @@ check_secret_files_test_() ->
                     denied_logs()
                 ),
                 ?assertEqual(
-                    ok, emqx_connector_resource:check_secret_files(global, LogMeta, PlainConf)
-                )
-            end},
-            {"a namespace: no file is allowed", fun() ->
-                SetAllowList([<<"**">>]),
-                {error, Message} =
-                    emqx_connector_resource:check_secret_files(<<"ns1">>, LogMeta, Conf),
-                ?assertMatch({_, _}, binary:match(Message, <<"in a namespace">>)),
-                ?assertMatch(
-                    [
-                        #{
-                            msg := "namespaced_secret_file_read_denied",
-                            namespace := <<"ns1">>,
-                            paths := [File],
-                            name := <<"c1">>
-                        }
-                    ],
-                    denied_logs()
-                ),
-                ?assertEqual(
-                    ok,
-                    emqx_connector_resource:check_secret_files(<<"ns1">>, LogMeta, PlainConf)
+                    ok, emqx_connector_resource:check_secret_files(LogMeta, PlainConf)
                 ),
                 ?assertEqual([], denied_logs())
             end}
         ]}.
 
-log(#{msg := {report, #{msg := Msg} = Report}, level := error}, #{config := #{pid := Pid}}) when
-    Msg =:= "namespaced_secret_file_read_denied"; Msg =:= "secret_file_read_denied"
-->
+log(
+    #{msg := {report, #{msg := "secret_file_read_denied"} = Report}, level := error},
+    #{config := #{pid := Pid}}
+) ->
     Pid ! {connector_denied_log, Report},
     ok;
 log(_Event, _Config) ->

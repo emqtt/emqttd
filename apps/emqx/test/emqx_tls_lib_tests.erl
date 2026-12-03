@@ -430,18 +430,7 @@ do_test_file_validations(Context) ->
                     Reads = emqx_common_test_helpers:file_reads(fun() ->
                         {ok, _} = emqx_tls_lib:ensure_ssl_files_in_mutable_certs_dir("/tmp", SSL)
                     end),
-                    ?assert(lists:member(PasswordFile, Reads)),
-                    %% For a config of a namespace, the file is not read. The key
-                    %% cannot be decoded then.
-                    NamespaceReads = emqx_common_test_helpers:file_reads(fun() ->
-                        {error, #{
-                            reason := bad_password_or_invalid_keyfile,
-                            which_option := <<"keyfile">>
-                        }} = emqx_secret_loader:in_namespace(<<"ns1">>, fun() ->
-                            emqx_tls_lib:ensure_ssl_files_in_mutable_certs_dir("/tmp", SSL)
-                        end)
-                    end),
-                    ?assertNot(lists:member(PasswordFile, NamespaceReads))
+                    ?assert(lists:member(PasswordFile, Reads))
                 after
                     file:delete(PasswordFile)
                 end

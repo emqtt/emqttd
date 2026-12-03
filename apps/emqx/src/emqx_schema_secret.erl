@@ -15,10 +15,10 @@
 %% HOCON Schema API
 -export([convert_secret/2, source/1]).
 
--export([file_sources/1, deny_file_sources/1]).
+-export([file_sources/1]).
 
 %% For validators
--export([validator_opts/1, unwrap_in_validator/2]).
+-export([validator_opts/0, unwrap_in_validator/2]).
 
 %% @doc Secret value.
 -type t() :: binary().
@@ -123,27 +123,25 @@ source(Secret) ->
     Secret.
 
 -doc """
-Return the options that let a validator read the file of a `file://` secret in a check
-of a config of `Namespace`, see `unwrap_in_validator/2`.
+Return the check options that let a validator read the file of a `file://` secret,
+see `unwrap_in_validator/2`.
 
-Only a check of the global config gets such an option. Add the result to the options
-of a check that follows a request to change or to test the config.
+Add them to the options of a check that follows a request to change or to test a
+config. The node has its config then, so the secret loader has its rules.
 """.
--spec validator_opts(?global_ns | binary()) -> hocon_tconf:opts().
-validator_opts(?global_ns) ->
-    #{?READ_SECRET_FILES => true};
-validator_opts(Namespace) when is_binary(Namespace) ->
-    #{}.
+-spec validator_opts() -> hocon_tconf:opts().
+validator_opts() ->
+    #{?READ_SECRET_FILES => true}.
 
 -doc """
 Unwrap a secret in a schema validator.
 
-A validator runs in each check of a config: in the boot script, at boot, for the
-body of an API request, in a dry run, for a namespace. Most of these checks do not
-know who set the secret, and some run before the secret loader has its rules. So
-a validator reads the file of a `file://` secret only in a check that has the
-options of `validator_opts/1` for the global config. Two checks have them: the one of
-`emqx_config_handler` for a config update, and the one of a dry run.
+A validator runs in each check of a config: in the boot script, when the node loads
+its config, for the body of an API request, for a config update, in a dry run. The
+first two run before the node has its config, so before the secret loader has its
+rules. No `file://` secret is read then. So a validator reads the file of such a
+secret only in a check that has the options of `validator_opts/0`. Two checks have
+them: the one of `emqx_config_handler` for a config update, and the one of a dry run.
 
 In each other check the result is `file`. The validator must then accept the
 secret without a look at its value. The value is checked when it is used.
@@ -171,40 +169,19 @@ Return the `file://` sources of the secrets in `Term` that load their value from
 """.
 -spec file_sources(term()) -> [binary()].
 file_sources(Term) ->
-    {_, Sources} = deny_file_sources(Term),
-    Sources.
+    lists:reverse(file_sources(Term, [])).
 
--doc """
-Replace each secret in `Term` that loads its value from a file with an empty secret.
-
-`Term` is a checked config: a map, a list, or a value in one of them.
-Return the new term and the `file://` sources of the replaced secrets.
-""".
--spec deny_file_sources(Term) -> {Term, [binary()]} when Term :: term().
-deny_file_sources(Term0) ->
-    {Term, Sources} = deny_file_sources(Term0, []),
-    {Term, lists:reverse(Sources)}.
-
-deny_file_sources(Map, Acc0) when is_map(Map) ->
-    maps:fold(
-        fun(Key, Value0, {MapAcc, Acc1}) ->
-            {Value, Acc} = deny_file_sources(Value0, Acc1),
-            {MapAcc#{Key := Value}, Acc}
-        end,
-        {Map, Acc0},
-        Map
-    );
-deny_file_sources([Head0 | Tail0], Acc0) ->
-    {Head, Acc1} = deny_file_sources(Head0, Acc0),
-    {Tail, Acc} = deny_file_sources(Tail0, Acc1),
-    {[Head | Tail], Acc};
-deny_file_sources(Secret, Acc) when is_function(Secret, 0) ->
+file_sources(Map, Acc) when is_map(Map) ->
+    maps:fold(fun(_Key, Value, Acc1) -> file_sources(Value, Acc1) end, Acc, Map);
+file_sources([Head | Tail], Acc) ->
+    file_sources(Tail, file_sources(Head, Acc));
+file_sources(Secret, Acc) when is_function(Secret, 0) ->
     case file_source(Secret) of
-        {ok, Source} -> {emqx_secret:wrap(<<>>), [Source | Acc]};
-        false -> {Secret, Acc}
+        {ok, Source} -> [Source | Acc];
+        false -> Acc
     end;
-deny_file_sources(Term, Acc) ->
-    {Term, Acc}.
+file_sources(_Term, Acc) ->
+    Acc.
 
 file_source(Secret) ->
     try emqx_secret:term(Secret) of

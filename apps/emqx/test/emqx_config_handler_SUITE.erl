@@ -123,9 +123,7 @@ get_config(TCConfig, KeyPath) when is_list(TCConfig) ->
 remove_config(TCConfig, KeyPath) ->
     emqx:remove_config(KeyPath, update_config_opts(TCConfig)).
 
-pre_config_update([secret_file_test], #{<<"secret">> := FileRef} = UpdateReq, _RawConf, _) ->
-    Secret = emqx_schema_secret:convert_secret(FileRef, #{}),
-    ets:insert(?pre_post_table, {pre_secret, emqx_secret:unwrap(Secret)}),
+pre_config_update([secret_file_test], UpdateReq, _RawConf, _) ->
     {ok, UpdateReq};
 pre_config_update([sysmon], UpdateReq, _RawConf, ExtraContext) ->
     ets:insert(?pre_post_table, {pre, #{extra_context => ExtraContext}}),
@@ -161,8 +159,7 @@ propagated_pre_config_update(_ConfKeyPath, _UpdateReq, _RawConf, ExtraContext) -
     ets:insert(?pre_post_table, {propagated_pre, #{extra_context => ExtraContext}}),
     ok.
 
-post_config_update([secret_file_test], _UpdateReq, #{secret := Secret}, _OldConf, _AppEnvs, _) ->
-    ets:insert(?pre_post_table, {post_secret, emqx_secret:unwrap(Secret)}),
+post_config_update([secret_file_test], _UpdateReq, _NewConf, _OldConf, _AppEnvs, _) ->
     ok;
 post_config_update(
     [sysmon], _UpdateReq, _NewConf, _OldConf, _AppEnvs, ExtraContext
@@ -433,81 +430,26 @@ t_check_failed(TCConfig) when is_list(TCConfig) ->
     ?assertEqual(Origin, New),
     ok.
 
-%% An update of the global config can read the file of a `file://' secret, in the
-%% validators and in the callbacks. No step of an update of a namespace config can.
+%% In the check of a config update, a validator can read the file of a `file://' secret.
 t_secret_file() ->
     [{matrix, true}].
 t_secret_file(matrix) ->
-    [[?global], [?namespace]];
+    [[?global]];
 t_secret_file(TCConfig) when is_list(TCConfig) ->
     File = filename:join(?config(priv_dir, TCConfig), "secret"),
     ok = file:write_file(File, <<"secret">>),
     KeyPath = [secret_file_test],
-    ok = emqx_config:add_allowed_namespaced_config_root(<<"secret_file_test">>),
     ok = add_handler(KeyPath, ?MODULE),
     on_exit(fun() -> emqx_config:erase(secret_file_test) end),
-    FileRef = iolist_to_binary(["file://", File]),
-    Update = fun(Secret, Opts, ClusterRPCOpts) ->
-        ets:delete_all_objects(?pre_post_table),
-        UpdateArgs = {{update, #{<<"secret">> => Secret}}, Opts},
-        {Reads, Result} = file_reads(fun() ->
-            emqx_config_handler:update_config(?MODULE, KeyPath, UpdateArgs, ClusterRPCOpts)
-        end),
-        {Result, lists:sort(ets:tab2list(?pre_post_table)), [F || F <- Reads, F =:= File]}
-    end,
-    GlobalSteps = [
-        {post_secret, <<"secret">>},
-        {pre_secret, <<"secret">>},
-        {validator_secret, {value, <<"secret">>}}
-    ],
-    GlobalReads = [File, File, File],
-    case is_namespaced(TCConfig) of
-        false ->
-            ?assertMatch(
-                {{ok, _}, GlobalSteps, GlobalReads},
-                Update(FileRef, #{persistent => false}, #{})
-            );
-        true ->
-            ?assertMatch(
-                {
-                    {ok, _},
-                    [
-                        {post_secret, <<"plain">>},
-                        {pre_secret, <<"plain">>},
-                        {validator_secret, {value, <<"plain">>}}
-                    ],
-                    []
-                },
-                Update(<<"plain">>, #{namespace => ?NS}, #{})
-            ),
-            %% The node that starts the update rejects the secret in the check of the
-            %% config. The step before the check reads no file.
-            ?assertMatch(
-                {{error, _}, [{pre_secret, <<>>}], []},
-                Update(FileRef, #{namespace => ?NS}, #{})
-            ),
-            %% A replica saves what the node that started the update accepted. No step
-            %% reads the file.
-            ?assertMatch(
-                {
-                    {ok, _},
-                    [{post_secret, <<>>}, {pre_secret, <<>>}, {validator_secret, file}],
-                    []
-                },
-                Update(FileRef, #{namespace => ?NS}, #{kind => replicate})
-            ),
-            %% The rule ends with the update of the namespace config.
-            ?assertMatch(
-                {{ok, _}, GlobalSteps, GlobalReads},
-                Update(FileRef, #{persistent => false}, #{})
-            )
-    end.
-
-%% Run `Fun', and return the files that it reads together with its result.
-file_reads(Fun) ->
-    Spy = emqx_common_test_helpers:start_file_read_spy(),
-    Result = Fun(),
-    {emqx_common_test_helpers:stop_file_read_spy(Spy), Result}.
+    ets:delete_all_objects(?pre_post_table),
+    Req = #{<<"secret">> => iolist_to_binary(["file://", File])},
+    Reads = emqx_common_test_helpers:file_reads(fun() ->
+        {ok, _} = emqx_config_handler:update_config(
+            ?MODULE, KeyPath, {{update, Req}, #{persistent => false}}
+        )
+    end),
+    ?assertEqual([{validator_secret, {value, <<"secret">>}}], ets:tab2list(?pre_post_table)),
+    ?assertEqual([File], [F || F <- Reads, F =:= File]).
 
 t_stop(_Config) ->
     OldPid = erlang:whereis(emqx_config_handler),
