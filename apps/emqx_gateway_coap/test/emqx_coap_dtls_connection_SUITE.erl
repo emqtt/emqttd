@@ -399,12 +399,81 @@ t_token_resumes_on_new_dtls_session(_Config) ->
         emqx_coap_dtls_client_socket:close(Sock2)
     end.
 
+%% A client logs in and the login returns ACL rules and a client attribute. The
+%% client then resumes its session on a new DTLS session with its client ID and
+%% token. The channel that resumes the session has the same rules and attributes
+%% in its client info, and applies them.
+t_token_resume_keeps_acl_and_client_attrs(_Config) ->
+    %% The second rule applies only to a client that has the attribute.
+    Rules = [
+        emqx_authz_rule:compile({deny, all, publish, [<<"coap/acl/denied">>]}),
+        emqx_authz_rule:compile(
+            {deny, {client_attr, <<"tenant">>, <<"tenant-1">>}, publish, [
+                <<"coap/acl/tenant_denied">>
+            ]}
+        )
+    ],
+    Acl = #{rules => Rules},
+    ClientAttrs = #{<<"tenant">> => <<"tenant-1">>},
+    ok = meck:expect(
+        emqx_access_control,
+        authenticate,
+        fun(_) -> {ok, #{acl => Acl, client_attrs => ClientAttrs}} end
+    ),
+    {ok, Sock1, Channel1} = dtls_connect(),
+    Token = connection(Channel1, <<"client1">>),
+    try
+        ?assertMatch({ok, changed, _}, publish(Channel1, "coap/acl/allowed", Token)),
+        ?assertEqual({error, unauthorized}, publish(Channel1, "coap/acl/denied", Token)),
+        ?assertEqual({error, unauthorized}, publish(Channel1, "coap/acl/tenant_denied", Token))
+    after
+        er_coap_channel:close(Channel1),
+        emqx_coap_dtls_client_socket:close(Sock1)
+    end,
+    OldPids = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+
+    {ok, Sock2, Channel2} = dtls_connect(),
+    try
+        %% The first request on the new DTLS session resumes the session.
+        ?assertMatch({ok, changed, _}, publish(Channel2, "coap/acl/allowed", Token)),
+        Pid2 = resumed_channel(<<"client1">>, OldPids),
+        ?assertMatch(
+            #{clientinfo := #{acl := Acl, client_attrs := ClientAttrs}},
+            emqx_gateway_conn:info(Pid2)
+        ),
+        %% Denied by authorization: the reply has no payload.
+        ?assertEqual({error, unauthorized}, publish(Channel2, "coap/acl/denied", Token)),
+        ?assertEqual({error, unauthorized}, publish(Channel2, "coap/acl/tenant_denied", Token)),
+        ?assertMatch({ok, changed, _}, publish(Channel2, "coap/acl/allowed", Token))
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        er_coap_channel:close(Channel2),
+        emqx_coap_dtls_client_socket:close(Sock2)
+    end.
+
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
 
 dtls_connect() ->
     emqx_coap_dtls_client_socket:connect({127, 0, 0, 1}, 5684, [{verify, verify_none}]).
+
+%% The channel that is registered for the client now and was not before.
+%% A channel that gave up its session stays in the registry until its process
+%% exits.
+resumed_channel(ClientId, OldPids) ->
+    [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId) -- OldPids,
+    Pid.
+
+%% The client sends on the DTLS session of `Channel`. The host and port of the
+%% URI are not used.
+publish(Channel, Topic, Token) ->
+    URI = emqx_coap_SUITE:compose_uri(
+        "coaps://127.0.0.1/ps/" ++ Topic,
+        #{"clientid" => <<"client1">>, "token" => Token},
+        false
+    ),
+    emqx_coap_SUITE:do_request(Channel, URI, emqx_coap_SUITE:make_req(post, <<"x">>)).
 
 connection(Channel, ClientId) ->
     URI = emqx_coap_SUITE:compose_uri(
