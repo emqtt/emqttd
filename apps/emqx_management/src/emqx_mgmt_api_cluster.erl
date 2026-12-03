@@ -396,7 +396,7 @@ format_invitation_info(L) when is_list(L) ->
     ).
 
 get_cluster_info() ->
-    ClusterName = application:get_env(ekka, cluster_name, emqxcl),
+    ClusterName = emqx_cluster:name(),
     Description = emqx:get_config([cluster, description], <<"">>),
     #{
         name => ClusterName,
