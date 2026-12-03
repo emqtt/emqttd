@@ -475,3 +475,102 @@ t_session_hwm_history_limit(_Config) ->
         emqx_utils_json:decode(Payload),
     ?assertEqual(2, Count),
     ?assertEqual(2, length(Rows)).
+
+%%------------------------------------------------------------------------------
+%% TPS HWM history API tests
+%%------------------------------------------------------------------------------
+
+tps_hwm_setup(Config) ->
+    %% Pin timezone so the period labels are host-independent.
+    OrigTz = emqx_config:get([license, high_watermark_timezone], system),
+    emqx_config:put([license, high_watermark_timezone], <<"+00:00">>),
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
+    %% Seed three days across two months so daily and monthly responses differ.
+    %% 2026-04-18T00:00:00Z
+    ok = emqx_license_session_hwm:observe(tps, 1_776_470_400_000, 1000),
+    ok = emqx_license_session_hwm:sync(),
+    %% 2026-04-19T00:00:00Z
+    ok = emqx_license_session_hwm:observe(tps, 1_776_556_800_000, 2000),
+    ok = emqx_license_session_hwm:sync(),
+    %% 2026-05-01T00:00:00Z
+    ok = emqx_license_session_hwm:observe(tps, 1_777_593_600_000, 500),
+    ok = emqx_license_session_hwm:sync(),
+    [{orig_tz, OrigTz} | Config].
+
+tps_hwm_uri(Query) ->
+    uri(["license", "tps_hwm_history"]) ++ Query.
+
+-doc "Without a `period` query the TPS history returns monthly peaks.".
+t_tps_hwm_history_default_monthly({init, Config}) ->
+    tps_hwm_setup(Config);
+t_tps_hwm_history_default_monthly({'end', Config}) ->
+    session_hwm_teardown(Config);
+t_tps_hwm_history_default_monthly(_Config) ->
+    {ok, 200, Payload} = request(get, tps_hwm_uri(""), []),
+    #{<<"period">> := Period, <<"data">> := Rows} = emqx_utils_json:decode(Payload),
+    ?assertEqual(<<"monthly">>, Period),
+    ?assertMatch(
+        [
+            #{<<"period">> := <<"2026-05">>, <<"high_watermark">> := 500},
+            #{<<"period">> := <<"2026-04">>, <<"high_watermark">> := 2000}
+        ],
+        filter_by_period(Rows, [<<"2026-05">>, <<"2026-04">>])
+    ).
+
+-doc "`period=daily` returns one TPS row per day, newest first, with the response fields.".
+t_tps_hwm_history_daily({init, Config}) ->
+    tps_hwm_setup(Config);
+t_tps_hwm_history_daily({'end', Config}) ->
+    session_hwm_teardown(Config);
+t_tps_hwm_history_daily(_Config) ->
+    {ok, 200, Payload} = request(get, tps_hwm_uri("?period=daily"), []),
+    #{<<"period">> := Period, <<"data">> := Rows} = emqx_utils_json:decode(Payload),
+    ?assertEqual(<<"daily">>, Period),
+    Seeded = filter_by_period(Rows, [<<"2026-05-01">>, <<"2026-04-19">>, <<"2026-04-18">>]),
+    ?assertMatch(
+        [
+            #{<<"period">> := <<"2026-05-01">>, <<"high_watermark">> := 500},
+            #{<<"period">> := <<"2026-04-19">>, <<"high_watermark">> := 2000},
+            #{<<"period">> := <<"2026-04-18">>, <<"high_watermark">> := 1000}
+        ],
+        Seeded
+    ),
+    ?assertEqual(
+        [[<<"high_watermark">>, <<"observed_at">>, <<"period">>]],
+        lists:usort([lists:sort(maps:keys(R)) || R <- Seeded])
+    ).
+
+-doc "`limit` caps the number of TPS rows.".
+t_tps_hwm_history_limit({init, Config}) ->
+    tps_hwm_setup(Config);
+t_tps_hwm_history_limit({'end', Config}) ->
+    session_hwm_teardown(Config);
+t_tps_hwm_history_limit(_Config) ->
+    {ok, 200, Payload} = request(get, tps_hwm_uri("?period=daily&limit=2"), []),
+    #{<<"period">> := <<"daily">>, <<"count">> := Count, <<"data">> := Rows} =
+        emqx_utils_json:decode(Payload),
+    ?assertEqual(2, Count),
+    ?assertEqual(2, length(Rows)).
+
+-doc "An invalid `period` value is rejected with 400.".
+t_tps_hwm_history_bad_period({init, Config}) ->
+    Config;
+t_tps_hwm_history_bad_period({'end', _Config}) ->
+    ok;
+t_tps_hwm_history_bad_period(_Config) ->
+    ?assertMatch({ok, 400, _}, request(get, tps_hwm_uri("?period=yearly"), [])).
+
+-doc "Session and TPS rows share a table, but each endpoint returns only its own rows.".
+t_hwm_history_endpoints_independent({init, Config}) ->
+    %% Seeds session rows only, on 2026-04-18, 2026-04-19 and 2026-05-01.
+    session_hwm_setup(Config);
+t_hwm_history_endpoints_independent({'end', Config}) ->
+    session_hwm_teardown(Config);
+t_hwm_history_endpoints_independent(_Config) ->
+    Periods = [<<"2026-05-01">>, <<"2026-04-19">>, <<"2026-04-18">>],
+    {ok, 200, TpsPayload} = request(get, tps_hwm_uri("?period=daily"), []),
+    #{<<"data">> := TpsRows} = emqx_utils_json:decode(TpsPayload),
+    ?assertEqual([], filter_by_period(TpsRows, Periods)),
+    {ok, 200, SessionPayload} = request(get, session_hwm_uri("?period=daily"), []),
+    #{<<"data">> := SessionRows} = emqx_utils_json:decode(SessionPayload),
+    ?assertMatch([_, _, _], filter_by_period(SessionRows, Periods)).

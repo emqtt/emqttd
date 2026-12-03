@@ -22,9 +22,9 @@ tps_alarm_sustain_duration {
 }
 
 high_watermark_timezone {
-    label: "Session High Watermark Timezone"
+    label: "High Watermark Timezone"
     desc: """~
-        Timezone used to determine the local day boundary for session high-watermark history.
+        Timezone used to determine the local day boundary for the session and TPS high-watermark history.
         Use `system` to follow the node host local timezone, or provide an explicit offset such as `+02:00`."""
 }
 

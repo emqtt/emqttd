@@ -38,6 +38,11 @@ desc_session_hwm_history_api.desc:
 desc_session_hwm_history_api.label:
 """Session High-Watermark History"""
 
+desc_tps_hwm_history_api.desc:
+"""Get TPS high-watermark history. Returns daily or monthly peaks of the cluster message rate, in messages per second."""
+desc_tps_hwm_history_api.label:
+"""TPS High-Watermark History"""
+
 param_history_period.desc:
 """Aggregation period: `daily` returns one row per day, `monthly` folds daily peaks into month-level maximums. Defaults to `monthly`."""
 param_history_period.label:
@@ -72,6 +77,11 @@ resp_row_hwm.desc:
 """Peak session count observed during this period."""
 resp_row_hwm.label:
 """High Watermark"""
+
+resp_row_tps_hwm.desc:
+"""Peak cluster message rate observed during this period, in messages per second. The rate is the cluster total of one sample: MQTT messages sent plus received, summed over all nodes. It is not the sum of per-node peaks. EMQX takes a sample every 5 seconds, and each sample is the average rate over a 10-second window."""
+resp_row_tps_hwm.label:
+"""TPS High Watermark"""
 
 resp_row_observed_at.desc:
 """Timestamp (RFC 3339) when the peak was observed."""
