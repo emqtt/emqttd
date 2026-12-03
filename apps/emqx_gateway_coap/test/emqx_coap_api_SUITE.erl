@@ -495,13 +495,13 @@ cleanup_client(ClientPid) ->
     ).
 
 start_silent_client() ->
-    spawn(fun coap_silent_client/0).
+    start_client(fun coap_silent_client/0).
 
 start_block2_client() ->
     start_block2_client(block2_payload()).
 
 start_block2_client(Payload) ->
-    spawn(fun() -> coap_block2_client(Payload) end).
+    start_client(fun() -> coap_block2_client(Payload) end).
 
 start_fake_channel(ClientId, Responses) ->
     Pid = spawn(fun() -> fake_channel_loop(Responses) end),
