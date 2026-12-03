@@ -286,6 +286,17 @@ jobs:
           --arch $ARCH \
           --builder $BUILDER \
           --pkgtype pkg
+    - name: Test EL10 RPM on SLES 16.1
+      # A manual rebuild can select a tag that predates the SLES-compatible RPM.
+      if: >-
+        matrix.os == 'el10' &&
+        (!github.event.inputs.ref || hashFiles('scripts/test/sles-rpm.Dockerfile') != '')
+      env:
+        PROFILE: ${{ matrix.profile }}
+        ARCH: ${{ matrix.arch }}
+      run: |
+        docker build --platform "linux/$ARCH" --progress=plain --output type=cacheonly \
+          --file scripts/test/sles-rpm.Dockerfile "_packages/$PROFILE"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: package-${{ matrix.profile }}-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.builder }}-${{ matrix.otp }}-${{ matrix.elixir }}
