@@ -942,6 +942,42 @@ t_forward_keeps_publisher_headers(Config) ->
     ),
     ok = emqtt:stop(Subscriber).
 
+-doc """
+A payload on a cluster link topic that is too large or that does not decode is dropped.
+On the message forwarding topic the publishing client stays connected, and the link still
+forwards messages. On the route replication topic the client is disconnected.
+""".
+t_link_payload_rejected('init', Config) ->
+    header_forwarding_init(?FUNCTION_NAME, Config);
+t_link_payload_rejected('end', Config) ->
+    header_forwarding_end(Config).
+
+t_link_payload_rejected(Config) ->
+    [SourceNode] = nodes_source(Config),
+    [TargetNode] = nodes_target(Config),
+    SourceCluster = ?ON(SourceNode, emqx_cluster_link_config:cluster()),
+    Declared = 16#FFFFFFFF,
+    TooLarge = <<131, 80, Declared:32, (zlib:compress(<<"x">>))/binary>>,
+    Malformed = <<131, 0, 1, 2>>,
+    MsgTopic = <<"$LINK/cluster/msg/", SourceCluster/binary>>,
+    RouteTopic = <<"$LINK/cluster/route/", SourceCluster/binary>>,
+    Client = emqx_cluster_link_cth:connect_client_unlink(<<"t_link_payload_rejected">>, TargetNode),
+    {ok, _} = emqtt:publish(Client, MsgTopic, TooLarge, qos1),
+    {ok, _} = emqtt:publish(Client, MsgTopic, Malformed, qos1),
+    ?assert(is_process_alive(Client)),
+    {Subscriber, _Sent} = publish_via_link(<<"t/after">>, #{}, Config),
+    ?assertReceive({publish, #{topic := <<"t/after">>, payload := <<"hello">>}}),
+    ok = emqtt:stop(Subscriber),
+    MRef = monitor(process, Client),
+    {_, {ok, Event}} = ?wait_async_action(
+        emqtt:publish(Client, RouteTopic, TooLarge, qos1),
+        #{?snk_kind := "cluster_link_routerepl_protocol_error", ?snk_meta := #{node := TargetNode}},
+        10_000
+    ),
+    ?assertMatch(#{reason := {payload_too_large, Declared}, payload_bytes := 15}, Event),
+    ?assertNot(maps:is_key(payload, Event), Event),
+    ?assertReceive({'DOWN', MRef, process, Client, _}, 10_000).
+
 header_forwarding_init(TCName, Config) ->
     ok = snabbkaffe:start_trace(),
     {SourceClusterSpec, TargetClusterSpec} = mk_interlinked_clusters(TCName, 1, 1, Config),
