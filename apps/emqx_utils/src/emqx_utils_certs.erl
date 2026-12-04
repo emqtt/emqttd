@@ -16,17 +16,22 @@ never kept anywhere.
 
 Key parameters:
 
-* The default key type is `ec`, using `secp256r1`: smaller keys and
-  faster handshakes than RSA, and universally supported by TLS
-  clients. `rsa` (2048 bits) is also available for callers that need
-  it, and is what the default falls back to on a crypto library
-  without `secp256r1` (see `default_key_type/0`). Both are the current
-  minimum widely accepted for a server certificate.
+* A CA gets an `rsa` key of 3072 bits by default, and signs with
+  SHA-256. A TLS client that supports only the P-256 curve, which is
+  common on small devices, can still verify an RSA signature. 3072 bits
+  is the smallest RSA key size that CNSA 1.0 allows.
+* A leaf certificate gets an `ec` key on `secp256r1` (P-256) by
+  default: smaller keys and faster handshakes than RSA, and supported
+  by practically all TLS clients. On a crypto library without
+  `secp256r1` the default is `rsa` (see `default_key_type/0`).
+* Every `rsa` key has 3072 bits.
 * Certificates are valid for 3650 days (about ten years) starting one
   day in the past, so a small clock skew between the generating node
   and a client does not make the certificate look not-yet-valid.
 
-This module has no callers. It is a pure cryptography library.
+The node's default TLS certificate (`emqx_default_cert`) comes from
+`self_signed_bundle/1`. A change to a default here changes that
+certificate.
 """.
 
 %% ASN.1 record fields and values (e.g. `namedCurve`, `generalTime`)
@@ -46,7 +51,8 @@ This module has no callers. It is a pure cryptography library.
 
 -define(VALIDITY_DAYS, 3650).
 -define(CURVE, secp256r1).
--define(RSA_KEY_SIZE, 2048).
+-define(RSA_KEY_SIZE, 3072).
+-define(CA_KEY_TYPE, rsa).
 
 -type pem() :: binary().
 -type pem_pair() :: #{cert_pem := pem(), key_pem := pem()}.
@@ -69,13 +75,13 @@ This module has no callers. It is a pure cryptography library.
 Generates a root CA certificate and its private key.
 
 Options: `cn` (required) becomes the subject common name; `org` is the
-subject organization name (defaults to `"EMQX"`); `key_type` is `ec` or
-`rsa` (default: `default_key_type/0`). `cn` must not contain control characters or any of
+subject organization name (defaults to `"EMQX"`); `key_type` is `rsa`
+(the default) or `ec`. `cn` must not contain control characters or any of
 `#`, `+`, `/`; violating this raises an error.
 """.
 -spec generate_ca(#{cn := string(), org => string(), key_type => key_type()}) -> pem_pair().
 generate_ca(#{cn := _} = Opts) ->
-    Key = gen_key(maps:get(key_type, Opts, default_key_type())),
+    Key = gen_key(maps:get(key_type, Opts, ?CA_KEY_TYPE)),
     Subject = subject(Opts),
     TBS = tbs_certificate(Subject, Subject, Key, Key, ca_extensions()),
     Der = public_key:pkix_sign(TBS, Key),
@@ -130,9 +136,10 @@ self_signed_bundle(Opts) ->
 
 %%--------------------------------------------------------------------
 -doc """
-The key type used when the caller does not choose one: `ec` when the crypto
-library supports `secp256r1`, otherwise `rsa`. A caller that asks for `ec`
-explicitly gets `{curve_unsupported, secp256r1}` on such a library instead.
+The key type of a leaf certificate when the caller does not choose one: `ec`
+when the crypto library supports `secp256r1`, otherwise `rsa`. A caller that
+asks for `ec` explicitly gets `{curve_unsupported, secp256r1}` on such a library
+instead. A CA does not use this default: `generate_ca/1` defaults to `rsa`.
 """.
 -spec default_key_type() -> key_type().
 default_key_type() ->
