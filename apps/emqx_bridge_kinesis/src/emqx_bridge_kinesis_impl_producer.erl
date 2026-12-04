@@ -501,8 +501,9 @@ on_format_query_result({ok, Result}) ->
 on_format_query_result(Result) ->
     Result.
 
-%% The schema validator ensures that exactly one of them is set.
-stream(#{stream_arn := StreamARN}) when is_binary(StreamARN), StreamARN =/= <<>> ->
+%% `stream_name' holds the name or the ARN of the stream.  The schema validator ensures that a
+%% value that starts with `arn:' is a Kinesis stream ARN.
+stream(#{stream_name := <<"arn:", _/binary>> = StreamARN}) ->
     {stream_arn, StreamARN};
 stream(#{stream_name := StreamName}) ->
     StreamName.

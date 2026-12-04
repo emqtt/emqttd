@@ -383,14 +383,10 @@ mock_metadata_credentials(Result) ->
 stream_arn(StreamName) ->
     <<"arn:aws:kinesis:us-east-1:000000000000:stream/", StreamName/binary>>.
 
-with_stream_arn(TCConfig, StreamARN) ->
+with_stream_name(TCConfig, StreamName) ->
     emqx_bridge_v2_testlib:proplist_update(TCConfig, action_config, fun(Old) ->
         #{<<"parameters">> := Params} = Old,
-        Old#{
-            <<"parameters">> => (maps:without([<<"stream_name">>], Params))#{
-                <<"stream_arn">> => StreamARN
-            }
-        }
+        Old#{<<"parameters">> => Params#{<<"stream_name">> => StreamName}}
     end).
 
 assert_body_contains(Body, Pattern) ->
@@ -1321,11 +1317,11 @@ t_metadata_credentials_refresh_failure(_TCConfig) ->
     gen_server:stop(Pid),
     ok.
 
-%% Checks that an action can identify the stream by its ARN, both for the writes and for the
-%% health check.
+%% Checks that an action can identify the stream by its ARN in `stream_name', both for the
+%% writes and for the health check.
 t_stream_arn(TCConfig0) ->
     ShardIt = get_shard_iterator(TCConfig0),
-    TCConfig = with_stream_arn(TCConfig0, stream_arn(?STREAM_NAME)),
+    TCConfig = with_stream_name(TCConfig0, stream_arn(?STREAM_NAME)),
     ok = meck:new(erlcloud_httpc, [passthrough]),
     on_exit(fun() -> meck:unload(erlcloud_httpc) end),
     {201, _} = create_connector_api(TCConfig, #{}),
@@ -1369,7 +1365,7 @@ t_stream_arn(TCConfig0) ->
 
 %% Checks that the action health check reports a stream ARN that does not exist.
 t_stream_arn_unhealthy(TCConfig0) ->
-    TCConfig = with_stream_arn(TCConfig0, stream_arn(<<"no_such_stream">>)),
+    TCConfig = with_stream_name(TCConfig0, stream_arn(<<"no_such_stream">>)),
     {201, _} = create_connector_api(TCConfig, #{}),
     ?assertMatch(
         {201, #{
@@ -1380,16 +1376,20 @@ t_stream_arn_unhealthy(TCConfig0) ->
     ),
     ok.
 
-%% Checks that exactly one of the stream name and the stream ARN is set, and that the ARN has
-%% the shape of a Kinesis stream ARN.
+%% Checks that a value that starts with `arn:' must have the shape of a Kinesis stream ARN, and
+%% that the stream is still required.
 t_stream_validation(TCConfig) ->
     {201, _} = create_connector_api(TCConfig, #{}),
     lists:foreach(
-        fun({Parameters, Pattern}) ->
+        fun({StreamName, Pattern}) ->
             TCConfig1 = emqx_bridge_v2_testlib:proplist_update(
                 TCConfig, action_config, fun(Old) ->
                     Params0 = maps:get(<<"parameters">>, Old),
-                    Params = maps:merge(maps:without([<<"stream_name">>], Params0), Parameters),
+                    Params =
+                        case StreamName of
+                            undefined -> maps:without([<<"stream_name">>], Params0);
+                            _ -> Params0#{<<"stream_name">> => StreamName}
+                        end,
                     Old#{<<"parameters">> => Params}
                 end
             ),
@@ -1397,18 +1397,12 @@ t_stream_validation(TCConfig) ->
             assert_body_contains(Body, Pattern)
         end,
         [
+            {undefined, <<"stream_name">>},
+            {<<"arn:aws:kinesis:us-east-1:000000000000:stream0">>,
+                <<"must be a stream name or a Kinesis stream ARN">>},
             {
-                #{<<"stream_name">> => ?STREAM_NAME, <<"stream_arn">> => stream_arn(?STREAM_NAME)},
-                <<"cannot be set together">>
-            },
-            {#{}, <<"one of stream_name and stream_arn must be set">>},
-            {
-                #{<<"stream_arn">> => <<"000000000000:stream/stream0">>},
-                <<"must be a Kinesis stream ARN">>
-            },
-            {
-                #{<<"stream_arn">> => <<"arn:aws:sqs:us-east-1:000000000000:stream/stream0">>},
-                <<"must be a Kinesis stream ARN">>
+                <<"arn:aws:sqs:us-east-1:000000000000:stream/stream0">>,
+                <<"must be a stream name or a Kinesis stream ARN">>
             }
         ]
     ),
