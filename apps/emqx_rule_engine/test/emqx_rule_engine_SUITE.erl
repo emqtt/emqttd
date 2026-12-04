@@ -80,12 +80,13 @@ groups() ->
             t_direct_dispatch,
             t_republish_message_ingress,
             t_republish_delayed_message,
-            t_republish_no_nested_republish,
-            t_republish_triggers_other_actions,
+            t_republish_chain,
             t_republish_loop_breaks,
-            t_republish_flag_cleared,
-            t_republish_flag_cleared_on_error,
-            t_fallback_republish_does_not_block_rule_republish,
+            t_republish_depth_limit,
+            t_republish_triggers_other_actions,
+            t_republish_stack_cleared,
+            t_republish_stack_cleared_on_error,
+            t_fallback_republish_does_not_push,
             t_sqlselect_message_publish_event_keep_original_props_1,
             t_sqlselect_message_publish_event_keep_original_props_2,
             t_sqlselect_missing_template_vars_render_as_undefined,
@@ -2694,62 +2695,105 @@ t_republish_delayed_message(_Config) ->
     delete_rule(Rule).
 
 -doc """
-A message published by a `republish` action does not trigger the `republish`
-action of another rule. The skipped action counts as discarded in the metrics
-of the rule that owns it.
+A `republish` action can trigger the `republish` action of another rule: rule A
+republishes from `chain/a` to `chain/b`, and rule B from `chain/b` to `chain/c`.
 """.
-t_republish_no_nested_republish(_Config) ->
-    RuleA = <<"t_republish_no_nested_republish_a">>,
-    RuleB = <<"t_republish_no_nested_republish_b">>,
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"nested/a\"">>,
-        id => RuleA,
-        actions => [republish_action(<<"nested/b">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleA) end),
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"nested/b\"">>,
-        id => RuleB,
-        actions => [republish_action(<<"nested/c">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleB) end),
-    {ok, Client} = emqtt:start_link([{clientid, <<"republish-nested-client">>}]),
-    on_exit(fun() -> catch emqtt:stop(Client) end),
-    {ok, _} = emqtt:connect(Client),
-    {ok, _, _} = emqtt:subscribe(Client, <<"nested/b">>, 0),
-    {ok, _, _} = emqtt:subscribe(Client, <<"nested/c">>, 0),
-    ok = emqtt:publish(Client, <<"nested/a">>, <<"payload">>, 0),
+t_republish_chain(_Config) ->
+    RuleA = <<"t_republish_chain_a">>,
+    RuleB = <<"t_republish_chain_b">>,
+    ok = create_republish_rule(RuleA, <<"chain/a">>, <<"chain/b">>),
+    ok = create_republish_rule(RuleB, <<"chain/b">>, <<"chain/c">>),
+    Client = start_republish_test_client(<<"chain/#">>),
+    ok = emqtt:publish(Client, <<"chain/a">>, <<"payload">>, 0),
     Received = collect_publishes(1000, 100),
     ?assertEqual(
-        #{<<"nested/b">> => 1},
+        #{<<"chain/a">> => 1, <<"chain/b">> => 1, <<"chain/c">> => 1},
         count_by_topic(Received),
         #{received => Received}
     ),
     ?assertMatch(
-        #{
-            matched := 1,
-            'actions.total' := 1,
-            'actions.success' := 1,
-            'actions.discarded' := 0
-        },
+        #{'actions.total' := 1, 'actions.success' := 1, 'actions.discarded' := 0},
         get_counters(RuleA)
     ),
     ?assertMatch(
-        #{
-            matched := 1,
-            'actions.total' := 1,
-            'actions.success' := 0,
-            'actions.failed' := 0,
-            'actions.discarded' := 1
-        },
+        #{'actions.total' := 1, 'actions.success' := 1, 'actions.discarded' := 0},
         get_counters(RuleB)
     ),
     ok.
 
 -doc """
-A message published by a `republish` action still triggers the other actions
-of a rule: the `console` debug action and a function action. Only the
-`republish` action of that rule is skipped.
+Two rules that republish into each other's source topic do not loop. Rule A
+republishes from `loop/a` to `loop/b`, rule B from `loop/b` to `loop/a`. The
+message from rule B triggers rule A again, and the `republish` action of rule A
+is skipped because rule A is already in the republish stack.
+""".
+t_republish_loop_breaks(_Config) ->
+    RuleA = <<"t_republish_loop_breaks_a">>,
+    RuleB = <<"t_republish_loop_breaks_b">>,
+    ok = create_republish_rule(RuleA, <<"loop/a">>, <<"loop/b">>),
+    ok = create_republish_rule(RuleB, <<"loop/b">>, <<"loop/a">>),
+    Client = start_republish_test_client(<<"loop/#">>),
+    ok = emqtt:publish(Client, <<"loop/a">>, <<"payload">>, 0),
+    Received = collect_publishes(1000, 100),
+    ?assertEqual(
+        #{<<"loop/a">> => 2, <<"loop/b">> => 1},
+        count_by_topic(Received),
+        #{received => Received}
+    ),
+    ?assertMatch(
+        #{
+            matched := 2,
+            'actions.total' := 2,
+            'actions.success' := 1,
+            'actions.failed' := 0,
+            'actions.discarded' := 1
+        },
+        get_counters(RuleA)
+    ),
+    ?assertMatch(
+        #{'actions.total' := 1, 'actions.success' := 1, 'actions.discarded' := 0},
+        get_counters(RuleB)
+    ),
+    ok.
+
+-doc """
+A chain of `republish` actions stops at the depth limit. Six rules republish
+from `depth/N` to `depth/N+1`. The first five publish, and the `republish`
+action of the sixth is skipped.
+""".
+t_republish_depth_limit(_Config) ->
+    RuleIds = [republish_depth_rule_id(N) || N <- lists:seq(0, 5)],
+    lists:foreach(fun create_republish_depth_rule/1, lists:seq(0, 5)),
+    Client = start_republish_test_client(<<"depth/#">>),
+    ok = emqtt:publish(Client, <<"depth/0">>, <<"payload">>, 0),
+    Received = collect_publishes(1000, 100),
+    ?assertEqual(
+        maps:from_list([{depth_topic(N), 1} || N <- lists:seq(0, 5)]),
+        count_by_topic(Received),
+        #{received => Received}
+    ),
+    {Allowed, [Last]} = lists:split(5, RuleIds),
+    lists:foreach(
+        fun(RuleId) ->
+            ?assertMatch(
+                #{'actions.success' := 1, 'actions.discarded' := 0},
+                get_counters(RuleId),
+                #{rule_id => RuleId}
+            )
+        end,
+        Allowed
+    ),
+    ?assertMatch(
+        #{'actions.total' := 1, 'actions.success' := 0, 'actions.discarded' := 1},
+        get_counters(Last)
+    ),
+    ok.
+
+-doc """
+When the `republish` action of a rule is skipped, the other actions of the rule
+still run: the `console` debug action and a function action. Rule A has these
+three actions and republishes from `other/a` to `other/b`. Rule B republishes
+back to `other/a`, so rule A runs twice, and its second `republish` is skipped.
 """.
 t_republish_triggers_other_actions(_Config) ->
     RuleA = <<"t_republish_triggers_other_actions_a">>,
@@ -2757,106 +2801,54 @@ t_republish_triggers_other_actions(_Config) ->
     {ok, _} = create_rule(#{
         sql => <<"SELECT * FROM \"other/a\"">>,
         id => RuleA,
-        actions => [republish_action(<<"other/b">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleA) end),
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"other/b\"">>,
-        id => RuleB,
         actions => [
             #{function => console},
             #{function => <<(atom_to_binary(?MODULE))/binary, ":action_response">>},
-            republish_action(<<"other/c">>)
+            republish_action(<<"other/b">>)
         ]
     }),
-    on_exit(fun() -> delete_rule(RuleB) end),
-    {ok, Client} = emqtt:start_link([{clientid, <<"republish-other-actions-client">>}]),
-    on_exit(fun() -> catch emqtt:stop(Client) end),
-    {ok, _} = emqtt:connect(Client),
-    {ok, _, _} = emqtt:subscribe(Client, <<"other/#">>, 0),
+    on_exit(fun() -> delete_rule(RuleA) end),
+    ok = create_republish_rule(RuleB, <<"other/b">>, <<"other/a">>),
+    Client = start_republish_test_client(<<"other/#">>),
     ok = snabbkaffe:start_trace(),
     on_exit(fun snabbkaffe:stop/0),
-    {_, {ok, #{selected := Selected}}} =
-        ?wait_async_action(
-            emqtt:publish(Client, <<"other/a">>, <<"payload">>, 0),
-            #{?snk_kind := action_response},
-            5000
-        ),
-    ?assertMatch(#{topic := <<"other/b">>, payload := <<"payload">>}, Selected),
+    ok = emqtt:publish(Client, <<"other/a">>, <<"payload">>, 0),
     Received = collect_publishes(1000, 100),
     ?assertEqual(
-        #{<<"other/a">> => 1, <<"other/b">> => 1},
+        #{<<"other/a">> => 2, <<"other/b">> => 1},
         count_by_topic(Received),
         #{received => Received}
     ),
+    Trace = snabbkaffe:collect_trace(0),
+    ?assertMatch(
+        [#{topic := <<"other/a">>}, #{topic := <<"other/a">>}],
+        ?projection(selected, ?of_kind(action_response, Trace))
+    ),
     ?assertMatch(
         #{
-            matched := 1,
-            'actions.total' := 3,
-            'actions.success' := 2,
+            matched := 2,
+            'actions.total' := 6,
+            'actions.success' := 5,
             'actions.failed' := 0,
             'actions.discarded' := 1
         },
-        get_counters(RuleB)
+        get_counters(RuleA)
     ),
     snabbkaffe:stop(),
     ok.
 
 -doc """
-Two rules that republish into each other's source topic do not loop: the
-first `republish` publishes once, and the second one is skipped.
+The republish stack does not stay set after a `republish`: a second message
+from the same publishing process is republished too.
 """.
-t_republish_loop_breaks(_Config) ->
-    RuleA = <<"t_republish_loop_breaks_a">>,
-    RuleB = <<"t_republish_loop_breaks_b">>,
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"loop/a\"">>,
-        id => RuleA,
-        actions => [republish_action(<<"loop/b">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleA) end),
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"loop/b\"">>,
-        id => RuleB,
-        actions => [republish_action(<<"loop/a">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleB) end),
-    {ok, Client} = emqtt:start_link([{clientid, <<"republish-loop-client">>}]),
-    on_exit(fun() -> catch emqtt:stop(Client) end),
-    {ok, _} = emqtt:connect(Client),
-    {ok, _, _} = emqtt:subscribe(Client, <<"loop/a">>, 0),
-    {ok, _, _} = emqtt:subscribe(Client, <<"loop/b">>, 0),
-    ok = emqtt:publish(Client, <<"loop/a">>, <<"payload">>, 0),
-    Received = collect_publishes(1000, 100),
-    ?assertEqual(
-        #{<<"loop/a">> => 1, <<"loop/b">> => 1},
-        count_by_topic(Received),
-        #{received => Received}
-    ),
-    ?assertMatch(#{'actions.total' := 1, 'actions.discarded' := 0}, get_counters(RuleA)),
-    ?assertMatch(#{'actions.total' := 1, 'actions.discarded' := 1}, get_counters(RuleB)),
-    ok.
-
--doc """
-The republish-in-progress flag does not stay set after a `republish`: a second
-message from the same publishing process is republished too.
-""".
-t_republish_flag_cleared(_Config) ->
-    {ok, Rule} = create_rule(#{
-        sql => <<"SELECT * FROM \"cleared/a\"">>,
-        id => ?TMP_RULEID,
-        actions => [republish_action(<<"cleared/b">>)]
-    }),
-    on_exit(fun() -> delete_rule(Rule) end),
-    {ok, Client} = emqtt:start_link([{clientid, <<"republish-cleared-client">>}]),
-    on_exit(fun() -> catch emqtt:stop(Client) end),
-    {ok, _} = emqtt:connect(Client),
-    {ok, _, _} = emqtt:subscribe(Client, <<"cleared/b">>, 0),
+t_republish_stack_cleared(_Config) ->
+    ok = create_republish_rule(?TMP_RULEID, <<"cleared/a">>, <<"cleared/b">>),
+    _Client = start_republish_test_client(<<"cleared/b">>),
     %% Publish from the test process, so that the rule runs in this process.
     _ = emqx_broker:publish(emqx_message:make(<<"cleared/a">>, <<"1">>)),
-    ?assertEqual(undefined, erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY)),
+    ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     _ = emqx_broker:publish(emqx_message:make(<<"cleared/a">>, <<"2">>)),
-    ?assertEqual(undefined, erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY)),
+    ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     Received = collect_publishes(1000, 100),
     ?assertEqual(
         [{<<"cleared/b">>, <<"1">>}, {<<"cleared/b">>, <<"2">>}],
@@ -2869,11 +2861,12 @@ t_republish_flag_cleared(_Config) ->
     ok.
 
 -doc """
-The republish-in-progress flag is set while the republished message passes the
-`message.ingress` hooks, and it is cleared when the ingress fails or raises.
-A `republish` called while the flag is set is discarded.
+The rule id is in the republish stack while the republished message passes the
+`message.ingress` hooks, and the stack is restored when the ingress fails or
+raises. A `republish` is discarded when its rule is in the stack, or when the
+stack is full.
 """.
-t_republish_flag_cleared_on_error(_Config) ->
+t_republish_stack_cleared_on_error(_Config) ->
     TestPid = self(),
     ok = emqx_hooks:put(
         'message.ingress',
@@ -2883,24 +2876,14 @@ t_republish_flag_cleared_on_error(_Config) ->
     on_exit(fun() ->
         emqx_hooks:del('message.ingress', {?MODULE, republish_ingress_reject})
     end),
-    Args = emqx_rule_actions:pre_process_action_args(
-        republish,
-        #{
-            topic => <<"flag/target">>,
-            qos => 0,
-            retain => false,
-            payload => <<"${payload}">>,
-            mqtt_properties => #{},
-            user_properties => <<"${user_properties}">>,
-            direct_dispatch => false
-        }
-    ),
+    Args = republish_test_args(<<"stack/target">>),
     Selected = #{payload => <<"payload">>},
     Env = #{metadata => #{rule_id => ?TMP_RULEID}},
     %% The ingress hook rejects the message.
     ?assertEqual(error, emqx_rule_actions:republish(Selected, Env, Args)),
-    ?assertReceive({republish_ingress_reject, true}),
-    ?assertEqual(undefined, erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY)),
+    RuleId = ?TMP_RULEID,
+    ?assertReceive({republish_ingress_reject, [RuleId]}),
+    ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     %% The ingress raises.
     ok = meck:new(emqx_message_ingress, [passthrough, no_history]),
     on_exit(fun() -> catch meck:unload(emqx_message_ingress) end),
@@ -2911,68 +2894,56 @@ t_republish_flag_cleared_on_error(_Config) ->
         mocked_ingress_crash,
         emqx_rule_actions:republish(Selected, Env, Args)
     ),
-    ?assertEqual(undefined, erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY)),
+    ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     ok = meck:unload(emqx_message_ingress),
-    %% A republish while the flag is set is discarded.
-    _ = erlang:put(?REPUBLISH_IN_PROGRESS_PD_KEY, true),
-    try
-        ?assertThrow(
-            {discard, nested_republish},
-            emqx_rule_actions:republish(Selected, Env, Args)
-        )
-    after
-        erlang:erase(?REPUBLISH_IN_PROGRESS_PD_KEY)
-    end,
+    %% The rule is already in the stack.
+    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, [<<"other">>, ?TMP_RULEID]),
+    ?assertThrow(
+        {discard, republish_loop},
+        emqx_rule_actions:republish(Selected, Env, Args)
+    ),
+    %% The stack is full.
+    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, [<<"r1">>, <<"r2">>, <<"r3">>, <<"r4">>, <<"r5">>]),
+    ?assertThrow(
+        {discard, republish_depth_limit},
+        emqx_rule_actions:republish(Selected, Env, Args)
+    ),
+    _ = erlang:erase(?REPUBLISH_STACK_PD_KEY),
     ok.
 
 -doc """
-A message published by the `republish` fallback action of a resource can
-trigger the `republish` action of a rule. The `republish` action of that rule
-then publishes a message that does not trigger another `republish`.
+The `republish` fallback action of a resource does not push to the republish
+stack. The fallback publishes to `fallback/1`, and a chain of five rules that
+republish from `fallback/N` to `fallback/N+1` all publish, which would exceed
+the depth limit if the fallback counted.
 """.
-t_fallback_republish_does_not_block_rule_republish(_Config) ->
-    RuleB = <<"t_fallback_republish_b">>,
-    RuleC = <<"t_fallback_republish_c">>,
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"fallback/b\"">>,
-        id => RuleB,
-        actions => [republish_action(<<"fallback/c">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleB) end),
-    {ok, _} = create_rule(#{
-        sql => <<"SELECT * FROM \"fallback/c\"">>,
-        id => RuleC,
-        actions => [republish_action(<<"fallback/d">>)]
-    }),
-    on_exit(fun() -> delete_rule(RuleC) end),
-    {ok, Client} = emqtt:start_link([{clientid, <<"fallback-republish-client">>}]),
-    on_exit(fun() -> catch emqtt:stop(Client) end),
-    {ok, _} = emqtt:connect(Client),
-    {ok, _, _} = emqtt:subscribe(Client, <<"fallback/#">>, 0),
-    Args = emqx_rule_actions:pre_process_action_args(
-        republish,
-        #{
-            topic => <<"fallback/b">>,
-            qos => 0,
-            retain => false,
-            payload => <<"${payload}">>,
-            mqtt_properties => #{},
-            user_properties => <<"${user_properties}">>,
-            direct_dispatch => false
-        }
-    ),
+t_fallback_republish_does_not_push(_Config) ->
+    RuleIds = [fallback_chain_rule_id(N) || N <- lists:seq(1, 5)],
+    lists:foreach(fun create_fallback_chain_rule/1, lists:seq(1, 5)),
+    _Client = start_republish_test_client(<<"fallback/#">>),
     Selected = #{payload => <<"payload">>},
     Env = #{metadata => #{rule_id => <<"fallback-action-id">>}},
-    ?assertEqual(ok, emqx_rule_actions:fallback_republish(Selected, Env, Args)),
-    ?assertEqual(undefined, erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY)),
+    ?assertEqual(
+        ok,
+        emqx_rule_actions:fallback_republish(Selected, Env, republish_test_args(<<"fallback/1">>))
+    ),
+    ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     Received = collect_publishes(1000, 100),
     ?assertEqual(
-        #{<<"fallback/b">> => 1, <<"fallback/c">> => 1},
+        maps:from_list([{fallback_topic(N), 1} || N <- lists:seq(1, 6)]),
         count_by_topic(Received),
         #{received => Received}
     ),
-    ?assertMatch(#{'actions.success' := 1, 'actions.discarded' := 0}, get_counters(RuleB)),
-    ?assertMatch(#{'actions.success' := 0, 'actions.discarded' := 1}, get_counters(RuleC)),
+    lists:foreach(
+        fun(RuleId) ->
+            ?assertMatch(
+                #{'actions.success' := 1, 'actions.discarded' := 0},
+                get_counters(RuleId),
+                #{rule_id => RuleId}
+            )
+        end,
+        RuleIds
+    ),
     ok.
 
 t_sqlselect_message_publish_event_keep_original_props_1(_Config) ->
@@ -5259,10 +5230,58 @@ republish_message_ingress(Ctx, Msg = #message{headers = Headers}, TestPid, Rewri
     end.
 
 republish_ingress_reject(_Ctx, #message{headers = #{republish_by := _}}, TestPid) ->
-    TestPid ! {republish_ingress_reject, erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY)},
+    TestPid ! {republish_ingress_reject, erlang:get(?REPUBLISH_STACK_PD_KEY)},
     {stop, {error, rejected_by_test}};
 republish_ingress_reject(_Ctx, Msg, _TestPid) ->
     {ok, Msg}.
+
+create_republish_rule(RuleId, SourceTopic, TargetTopic) ->
+    {ok, _} = create_rule(#{
+        sql => <<"SELECT * FROM \"", SourceTopic/binary, "\"">>,
+        id => RuleId,
+        actions => [republish_action(TargetTopic)]
+    }),
+    on_exit(fun() -> delete_rule(RuleId) end),
+    ok.
+
+start_republish_test_client(TopicFilter) ->
+    {ok, Client} = emqtt:start_link([{clientid, <<"republish-test-client">>}]),
+    on_exit(fun() -> catch emqtt:stop(Client) end),
+    {ok, _} = emqtt:connect(Client),
+    {ok, _, _} = emqtt:subscribe(Client, TopicFilter, 0),
+    Client.
+
+republish_test_args(Topic) ->
+    emqx_rule_actions:pre_process_action_args(
+        republish,
+        #{
+            topic => Topic,
+            qos => 0,
+            retain => false,
+            payload => <<"${payload}">>,
+            mqtt_properties => #{},
+            user_properties => <<"${user_properties}">>,
+            direct_dispatch => false
+        }
+    ).
+
+depth_topic(N) ->
+    <<"depth/", (integer_to_binary(N))/binary>>.
+
+republish_depth_rule_id(N) ->
+    <<"t_republish_depth_limit_", (integer_to_binary(N))/binary>>.
+
+create_republish_depth_rule(N) ->
+    create_republish_rule(republish_depth_rule_id(N), depth_topic(N), depth_topic(N + 1)).
+
+fallback_topic(N) ->
+    <<"fallback/", (integer_to_binary(N))/binary>>.
+
+fallback_chain_rule_id(N) ->
+    <<"t_fallback_republish_does_not_push_", (integer_to_binary(N))/binary>>.
+
+create_fallback_chain_rule(N) ->
+    create_republish_rule(fallback_chain_rule_id(N), fallback_topic(N), fallback_topic(N + 1)).
 
 %% Collect `{Topic, Payload}' of the MQTT messages that arrive within `Timeout'
 %% milliseconds of each other, at most `Max' of them.

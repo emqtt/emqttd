@@ -115,8 +115,8 @@ republish(Selected, Env, Args) ->
 
 -doc """
 Republish for the `republish` fallback action of a resource.
-Unlike `republish/3`, it does not set the republish-in-progress flag, so a
-rule that the fallback message triggers can run its own `republish` action.
+Unlike `republish/3`, it does not push to the republish stack, so it does not
+count towards the depth limit of the rules that the fallback message triggers.
 """.
 fallback_republish(Selected, Env, Args) ->
     do_republish(Selected, Env, Args, fallback_action).
@@ -140,13 +140,16 @@ do_republish(
         },
         #{tag => ?TAG}
     );
-do_republish(Selected, Env, Args, rule_action) ->
-    case erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY) of
+do_republish(Selected, #{metadata := #{rule_id := RuleId}} = Env, Args, rule_action) ->
+    Stack = get_republish_stack(),
+    case lists:member(RuleId, Stack) of
         true ->
-            %% The message that triggered this rule comes from a `republish'
-            %% action that is still in progress in this process.
-            throw({discard, nested_republish});
-        _ ->
+            %% A `republish' action of this rule is still in progress in this
+            %% process, so this message comes from a loop.
+            throw({discard, republish_loop});
+        false when length(Stack) >= ?REPUBLISH_MAX_DEPTH ->
+            throw({discard, republish_depth_limit});
+        false ->
             render_and_publish(Selected, Env, Args, rule_action)
     end;
 do_republish(Selected, Env, Args, fallback_action) ->
@@ -304,28 +307,36 @@ safe_publish(Kind, RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch)
 
 -doc """
 Run the ingress and the publish of a republished message.
-For a rule action, set the republish-in-progress flag in the process dictionary
-first. The `message.ingress`, `message.publish` and `message.dropped` hooks of
-the message run in this process, so a rule that these hooks trigger sees the
-flag and does not republish again. The previous value is restored afterwards,
-also when the ingress or the publish raises.
-A fallback action does not set the flag.
+For a rule action, push the rule id to the republish stack in the process
+dictionary first. The `message.ingress`, `message.publish` and
+`message.dropped` hooks of the message run in this process, so a rule that
+these hooks trigger sees the stack: its `republish` action is skipped when the
+rule is already in the stack, or when the stack is full. The previous stack is
+restored afterwards, also when the ingress or the publish raises.
+A fallback action does not push to the stack.
 """.
 ingress_and_publish(rule_action, RuleId, Msg, DirectDispatch) ->
-    Prev = erlang:put(?REPUBLISH_IN_PROGRESS_PD_KEY, true),
+    Prev = erlang:get(?REPUBLISH_STACK_PD_KEY),
+    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, [RuleId | get_republish_stack()]),
     try
         do_ingress_and_publish(RuleId, Msg, DirectDispatch)
     after
-        restore_republish_in_progress(Prev)
+        restore_republish_stack(Prev)
     end;
 ingress_and_publish(fallback_action, RuleId, Msg, DirectDispatch) ->
     do_ingress_and_publish(RuleId, Msg, DirectDispatch).
 
-restore_republish_in_progress(undefined) ->
-    _ = erlang:erase(?REPUBLISH_IN_PROGRESS_PD_KEY),
+get_republish_stack() ->
+    case erlang:get(?REPUBLISH_STACK_PD_KEY) of
+        undefined -> [];
+        Stack -> Stack
+    end.
+
+restore_republish_stack(undefined) ->
+    _ = erlang:erase(?REPUBLISH_STACK_PD_KEY),
     ok;
-restore_republish_in_progress(Prev) ->
-    _ = erlang:put(?REPUBLISH_IN_PROGRESS_PD_KEY, Prev),
+restore_republish_stack(Prev) ->
+    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, Prev),
     ok.
 
 do_ingress_and_publish(RuleId, Msg, DirectDispatch) ->
