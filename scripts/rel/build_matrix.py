@@ -16,7 +16,7 @@ Elixir build row stay inline in build_packages.yaml; the Elixir build is not an
 offered download.
 
 The platform list differs between release lines. When this file is merged
-forward (dev-58 -> dev-59 -> dev-510), set the lists to the platforms that line
+forward (dev-58 -> dev-510), set the lists to the platforms that line
 builds.
 
 Run directly with no arguments, it prints the expanded matrix as JSON (handy

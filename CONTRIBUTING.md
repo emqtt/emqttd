@@ -50,9 +50,9 @@ every later branch without a separate pull request.
   fail, and a maintainer must then repair the chain by hand. Your change reaches `master` through
   the chain.
 
-The 5.x and 6.x lines are separate chains. A change merged into `dev-58` reaches `dev-59` and
-`dev-510`. It does not reach `dev-60`. When a change applies to both lines, open one pull request
-against the earliest branch of each chain.
+The 5.x and 6.x lines are separate chains. A change merged into `dev-58` reaches `dev-510`. The
+sync skips `dev-59` because 5.9 reached its end of life. It does not reach `dev-60`. When a change
+applies to both lines, open one pull request against the earliest branch of each chain.
 
 ## Commit Message Guidelines
 
@@ -145,9 +145,9 @@ File name pattern: `changes/(ce|ee)/(feat|perf|fix)-<PR-id>.en.md`, where:
 
 ### Changes that do not apply to every downstream release line
 
-A change merged into `dev-58` syncs forward into `dev-59` and then into `dev-510`. Its changelog
-file goes with it. Some changes do not apply to every line in that path. For example, a fix for a
-bug that exists only in 5.8 has no effect on 5.9 or 5.10.
+A change merged into `dev-58` syncs forward into `dev-510`. Its changelog file goes with it. Some
+changes do not apply to every line in that path. For example, a fix for a bug that exists only in
+5.8 has no effect on 5.10.
 
 When a change does not apply to every release line in the sync path, name the release lines that
 it applies to in a Markdown comment in the changelog file. Put the comment after the description,
@@ -156,14 +156,15 @@ because `scripts/rel/format-changelog.sh` adds the pull request link to the firs
 ```markdown
 Fixed a crash when ...
 
-<!-- Release lines: 5.8 only. The bug is not in 5.9 or 5.10. -->
+<!-- Release lines: 5.8 only. The bug is not in 5.10. -->
 ```
 
 The release manager uses the comment to resolve the file:
 
-- The sync pull request from `dev-58` into `dev-59` can delete the file before it lands in `dev-59`.
+- The sync pull request from `dev-58` into `dev-510` can delete the file before it lands in
+  `dev-510`.
 - When the file reaches a line that the change does not apply to, the release manager skips it in
-  the release notes of that line, for example 5.9.x.
+  the release notes of that line, for example 5.10.x.
 - `scripts/rel/format-changelog.sh` copies the comment into its output. The release manager
   removes the comment from the formatted release notes.
 
@@ -179,7 +180,7 @@ as `M.N.0`.
 For a pull request based on `dev-58`, the script prints one comma-separated line:
 
 ```
-5.8.12, 5.9.4, 5.10.6
+5.8.13, 5.10.6
 ```
 
 Put each of those versions in the `Release version:` field.

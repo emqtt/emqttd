@@ -5,7 +5,7 @@
 # Example: if HEAD is on a v5.8 topic branch (last reachable e-tag is e5.8.11),
 # this prints
 #
-#     5.8.12, 5.9.3, 5.10.5
+#     5.8.12, 5.10.6
 #
 # computed by running `git describe <remote>/dev-XX --tags --match 'eX.Y.*'
 # --exclude '*-*'` against the matching dev-XX branch (so the answers reflect
@@ -15,7 +15,7 @@
 # from the lookup; the script computes "next patch after the most recent GA".
 #
 # Branches in the forward-sync chain:
-#   v5: dev-58 -> dev-59 -> dev-510
+#   v5: dev-58 -> dev-510 (skip over dev-59 because 5.9 reached EOL)
 #   v6: dev-60 -> dev-61 -> dev-62 -> dev-63
 #
 # The script auto-detects the remote pointing at github.com:emqx/emqx from
@@ -98,7 +98,7 @@ start_minor="${BASH_REMATCH[2]}"
 # Forward-sync chain per major version.
 # ---------------------------------------------------------------------------
 case "$start_major" in
-    5) chain=(58 59 510) ;;
+    5) chain=(58 510) ;;
     6) chain=(60 61 62 63) ;;
     *)
         echo "error: unsupported major version $start_major" >&2
@@ -107,8 +107,15 @@ case "$start_major" in
 esac
 
 # Encode the starting minor the same way the chain entries are encoded:
-# v5 chain entries are e.g. 58, 59, 510 (concatenation of major+minor).
+# v5 chain entries are e.g. 58, 510 (concatenation of major+minor).
 start_key="${start_major}${start_minor}"
+
+# A release line that is not in the chain (for example an EOL line) has no
+# downstream branch, so there is nothing to print.
+if [[ ! " ${chain[*]} " == *" ${start_key} "* ]]; then
+    echo "error: release line ${start_major}.${start_minor} (tag ${prev_tag}) is not in the forward-sync chain" >&2
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # For each step in the chain >= start, look up dev-<N>'s latest GA tag and
