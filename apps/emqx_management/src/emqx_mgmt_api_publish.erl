@@ -16,6 +16,7 @@
 -define(BAD_REQUEST, 400).
 -define(PUBLISH_REJECTED, 406).
 -define(DISPATCH_ERROR, 503).
+-define(DELAYED_HTTP_PUBLISH, '$delayed_http_publish').
 
 -behaviour(minirest_api).
 
@@ -227,8 +228,17 @@ publish_batch(post, #{body := Body}) ->
     end.
 
 publish_message(Message) ->
-    Result = emqx_mgmt:publish(Message, #{hook_prohibition_as_error => true}),
+    PublishMessage = maybe_mark_http_delayed_publish(Message),
+    Result = emqx_mgmt:publish(PublishMessage, #{hook_prohibition_as_error => true}),
     publish_result_to_http_reply(Message, Result).
+
+maybe_mark_http_delayed_publish(Message = #message{topic = <<"$delayed/", _/binary>>}) ->
+    case emqx:get_config([delayed, enable], false) of
+        true -> emqx_message:set_header(?DELAYED_HTTP_PUBLISH, true, Message);
+        false -> Message
+    end;
+maybe_mark_http_delayed_publish(Message) ->
+    Message.
 
 make_bad_req_reply(invalid_topic_name) ->
     make_publish_error_response(?RC_TOPIC_NAME_INVALID);
@@ -267,6 +277,10 @@ is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
 %% No preceding payload format indicator to compare against.
 %% Content-Type check should be done at HTTP layer but not here.
 %% 153                Payload format invalid                  400
+publish_result_to_http_reply(
+    _Message, {blocked, #message{headers = #{delayed_invalid_topic := true}}}
+) ->
+    {?BAD_REQUEST, make_bad_req_reply(invalid_topic_name)};
 publish_result_to_http_reply(
     Message, {blocked, #message{headers = #{delayed_publish_accepted := true}}}
 ) ->
