@@ -776,10 +776,19 @@ decode_payload(Payload) ->
 Decode a payload in external term format, compressed or not.
 Return `{error, {payload_too_large, Bytes}}` when the payload, or the declared size of a
 compressed payload, is larger than `MaxBytes`.
+For a compressed payload that declares more than 32 MB, the zlib stream is inflated in
+chunks before `binary_to_term/2` runs. Return `{error, declared_size_mismatch}` when it
+inflates to a different size, and `{error, malformed_zlib_stream}` when zlib cannot inflate
+it or it needs a preset dictionary.
+Return `{error, invalid_payload}` when `binary_to_term/2` cannot decode the payload.
 """.
 -spec decode_payload(binary(), pos_integer()) ->
     {ok, term()}
-    | {error, invalid_payload | inflated_size_mismatch | {payload_too_large, non_neg_integer()}}.
+    | {error,
+        invalid_payload
+        | declared_size_mismatch
+        | malformed_zlib_stream
+        | {payload_too_large, non_neg_integer()}}.
 decode_payload(Payload, MaxBytes) when byte_size(Payload) > MaxBytes ->
     {error, {payload_too_large, byte_size(Payload)}};
 decode_payload(<<?ETF_VERSION, ?ETF_COMPRESSED, Size:32, Zlib/binary>> = Payload, MaxBytes) ->
@@ -811,6 +820,8 @@ check_inflated_size(Size, Zlib, _MaxBytes) ->
         ok = zlib:inflateInit(Z),
         check_inflated_size_loop(Z, zlib:safeInflate(Z, Zlib), Size, 0)
     catch
+        error:data_error ->
+            {error, malformed_zlib_stream};
         error:_ ->
             {error, invalid_payload}
     after
@@ -820,17 +831,17 @@ check_inflated_size(Size, Zlib, _MaxBytes) ->
 check_inflated_size_loop(Z, {continue, Output}, Size, Inflated0) ->
     case Inflated0 + iolist_size(Output) of
         Inflated when Inflated > Size ->
-            {error, inflated_size_mismatch};
+            {error, declared_size_mismatch};
         Inflated ->
             check_inflated_size_loop(Z, zlib:safeInflate(Z, []), Size, Inflated)
     end;
 check_inflated_size_loop(_Z, {finished, Output}, Size, Inflated) ->
     case Inflated + iolist_size(Output) of
         Size -> ok;
-        _ -> {error, inflated_size_mismatch}
+        _ -> {error, declared_size_mismatch}
     end;
 check_inflated_size_loop(_Z, _Result, _Size, _Inflated) ->
-    {error, inflated_size_mismatch}.
+    {error, malformed_zlib_stream}.
 
 %%--------------------------------------------------------------------
 %% emqx_external_broker

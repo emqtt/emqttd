@@ -381,16 +381,37 @@ decode_payload_inflated_size_test_() ->
             {ok, <<0, _/binary>>}, emqx_cluster_link_mqtt:decode_payload(Valid, 1 bsl 30)
         ),
         ?_assertEqual(
-            {error, inflated_size_mismatch},
+            {error, declared_size_mismatch},
             emqx_cluster_link_mqtt:decode_payload(<<131, 80, Declared:32, Stream/binary>>, 1 bsl 30)
         ),
         ?_assertEqual(
-            {error, inflated_size_mismatch},
+            {error, declared_size_mismatch},
             emqx_cluster_link_mqtt:decode_payload(
                 <<131, 80, Declared:32, (binary:part(Stream, 0, 100))/binary>>, 1 bsl 30
             )
+        ),
+        ?_assertEqual(
+            {error, malformed_zlib_stream},
+            emqx_cluster_link_mqtt:decode_payload(<<131, 80, Declared:32, "garbage">>, 1 bsl 30)
+        ),
+        ?_assertEqual(
+            {error, malformed_zlib_stream},
+            emqx_cluster_link_mqtt:decode_payload(
+                <<131, 80, Declared:32, (dictionary_stream())/binary>>, 1 bsl 30
+            )
         )
     ]}.
+
+%% A zlib stream that needs a preset dictionary to inflate.
+dictionary_stream() ->
+    Z = zlib:open(),
+    try
+        ok = zlib:deflateInit(Z),
+        _ = zlib:deflateSetDictionary(Z, <<"dictionary">>),
+        iolist_to_binary(zlib:deflate(Z, <<"dictionary dictionary">>, finish))
+    after
+        zlib:close(Z)
+    end.
 
 rejected_payloads_test_() ->
     Rejected = [declared_huge(), <<131, 0, 1, 2>>, <<>>],
