@@ -9,6 +9,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
+-include_lib("emqx/include/asserts.hrl").
 
 -define(TOPIC, <<"t/crash_report">>).
 -define(WILL_PAYLOAD, <<"will-payload-5a1f6b0c">>).
@@ -80,21 +81,21 @@ t_crash_report_keeps_no_payload(Config) ->
     end),
     Client = connect(Config, [{will_topic, <<"t/will">>}, {will_payload, ?WILL_PAYLOAD}]),
     {ok, _, [0]} = emqtt:subscribe(Client, ?TOPIC, 0),
-    {ConnPid, Events} = capture_log_events(fun() ->
-        _ = emqx:publish(emqx_message:make(?TOPIC, ?PAYLOAD_1)),
-        Pid =
-            receive
-                {Ref, delivering, Pid0} -> Pid0
-            after 5000 -> ct:fail(no_delivery)
-            end,
-        MRef = monitor(process, Pid),
-        _ = emqx:publish(emqx_message:make(?TOPIC, ?PAYLOAD_2)),
-        ok = wait_for_pending_delivery(Pid, 50),
-        Pid ! {Ref, crash},
-        receive
-            {'DOWN', MRef, process, Pid, _} -> Pid
-        after 5000 -> ct:fail(connection_did_not_stop)
-        end
+    ?assertMatch([{_, ?TOPIC, {ok, 1}}], emqx:publish(emqx_message:make(?TOPIC, ?PAYLOAD_1))),
+    {Ref, delivering, ConnPid} = ?assertReceive({Ref, delivering, _}, 5000),
+    Parent = parent(ConnPid),
+    MRef = monitor(process, ConnPid),
+    Events = emqx_cth_log_capture:capture_events(info, fun() ->
+        %% The process is busy with the first delivery. `emqx:publish/1` puts
+        %% the second one in its mailbox before it returns.
+        ?assertMatch(
+            [{_, ?TOPIC, {ok, 1}}], emqx:publish(emqx_message:make(?TOPIC, ?PAYLOAD_2))
+        ),
+        ConnPid ! {Ref, crash},
+        ?assertReceive({'DOWN', MRef, process, ConnPid, _}, 5000),
+        %% The parent handles the exit before it answers, so its report is
+        %% logged by now.
+        _ = sys:get_state(Parent)
     end),
     %% The crash report of the connection process is there,
     %% and it shows the shape of the reason.
@@ -145,54 +146,15 @@ connect(Config, Opts) ->
 port(ws) -> 8083;
 port(_) -> 1883.
 
-wait_for_pending_delivery(_Pid, 0) ->
-    ct:fail(no_pending_delivery);
-wait_for_pending_delivery(Pid, Retries) ->
-    {messages, Messages} = process_info(Pid, messages),
-    case [M || {deliver, _, _} = M <- Messages] of
-        [_ | _] ->
-            ok;
-        [] ->
-            ok = timer:sleep(100),
-            wait_for_pending_delivery(Pid, Retries - 1)
-    end.
-
-%% Collect every log event at the `info` level and above, in any form: a
-%% report, a format string or a string.
-capture_log_events(Fun) ->
-    ok = logger:add_handler(?MODULE, ?MODULE, #{
-        level => info,
-        config => #{test_pid => self()},
-        filter_default => log,
-        filters => []
-    }),
-    PrevLevel = emqx_logger:get_primary_log_level(),
-    ok = emqx_logger:set_primary_log_level(info),
-    try
-        Result = Fun(),
-        {Result, collect_log_events([])}
-    after
-        ok = emqx_logger:set_primary_log_level(PrevLevel),
-        ok = logger:remove_handler(?MODULE)
-    end.
-
-%% logger handler callback
-log(Event, #{config := #{test_pid := Pid}}) ->
-    Pid ! {log_event, Event},
-    ok.
-
-collect_log_events(Acc) ->
-    receive
-        {log_event, Event} -> collect_log_events([Event | Acc])
-    after 1000 -> lists:reverse(Acc)
-    end.
+%% The process that started the connection process.
+parent(Pid) ->
+    {dictionary, Dictionary} = process_info(Pid, dictionary),
+    [Parent | _] = proplists:get_value('$ancestors', Dictionary),
+    Parent.
 
 mentions(Event, Pid) ->
-    binary:match(print(Event), print(Pid)) =/= nomatch.
+    binary:match(emqx_utils:format(Event), emqx_utils:format(Pid)) =/= nomatch.
 
 assert_no_payload(Event) ->
-    Printed = print(Event),
+    Printed = emqx_utils:format(Event),
     ?assertEqual(nomatch, binary:match(Printed, ?PAYLOADS), Printed).
-
-print(Term) ->
-    unicode:characters_to_binary(io_lib:format("~0p", [Term])).
