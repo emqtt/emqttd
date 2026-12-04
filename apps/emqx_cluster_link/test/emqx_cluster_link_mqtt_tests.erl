@@ -381,11 +381,11 @@ decode_payload_inflated_size_test_() ->
             {ok, <<0, _/binary>>}, emqx_cluster_link_mqtt:decode_payload(Valid, 1 bsl 30)
         ),
         ?_assertEqual(
-            {error, inflated_size_mismatch},
+            {error, declared_size_mismatch},
             emqx_cluster_link_mqtt:decode_payload(<<131, 80, Declared:32, Stream/binary>>, 1 bsl 30)
         ),
         ?_assertEqual(
-            {error, inflated_size_mismatch},
+            {error, declared_size_mismatch},
             emqx_cluster_link_mqtt:decode_payload(
                 <<131, 80, Declared:32, (binary:part(Stream, 0, 100))/binary>>, 1 bsl 30
             )
