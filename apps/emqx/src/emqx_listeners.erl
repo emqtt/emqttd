@@ -964,7 +964,7 @@ esockd_opts(ListenerId, Type, Name, ConnMod, Opts0) ->
         limiter => Limiter,
         access_rules => esockd_access_rules(maps:get(access_rules, Opts0, [])),
         tune_fun => {emqx_olp, backoff_new_conn, [Zone]},
-        tarpit => tarpit_opts(Zone, Opts0),
+        tarpit => tarpit_opts(Opts0),
         connection_mfargs =>
             {ConnMod, start_link, [
                 #{
@@ -997,23 +997,20 @@ esockd_opts(ListenerId, Type, Name, ConnMod, Opts0) ->
     ).
 
 %% Size 0 turns the tarpit off.
-tarpit_opts(Zone, #{tarpit := #{delay := Delay, size := Size}} = Opts) when Delay > 0 ->
-    #{size => tarpit_size(Size, Zone, Opts, Delay), delay => Delay};
-tarpit_opts(_Zone, _Opts) ->
+tarpit_opts(#{tarpit := #{delay := Delay, size := Size}} = Opts) when Delay > 0 ->
+    #{size => tarpit_size(Size, Opts, Delay), delay => Delay};
+tarpit_opts(_Opts) ->
     #{size => 0, delay => 1}.
 
-tarpit_size(Size, _Zone, _Opts, _Delay) when is_integer(Size) ->
+%% `auto' reads only the listener's own rate, so the size depends on nothing
+%% outside the listener config.
+tarpit_size(Size, _Opts, _Delay) when is_integer(Size) ->
     Size;
-tarpit_size(auto, Zone, Opts, Delay) ->
-    ZoneRate = emqx_config:get_zone_conf(Zone, [mqtt, limiter, max_conn_rate], infinity),
-    ListenerRate = maps:get(max_conn_rate, Opts, infinity),
-    case [Capacity * 1000 / IntervalMs || {Capacity, IntervalMs} <- [ZoneRate, ListenerRate]] of
-        [] ->
-            0;
-        Rates ->
-            %% Connections per second, the lower of the zone and listener rates.
-            esockd_tarpit:auto_size(lists:min(Rates), Delay)
-    end.
+tarpit_size(auto, #{max_conn_rate := {Capacity, IntervalMs}}, Delay) ->
+    %% Connections per second.
+    esockd_tarpit:auto_size(Capacity * 1000 / IntervalMs, Delay);
+tarpit_size(auto, _Opts, _Delay) ->
+    0.
 
 socket_tcp_opts(#{tcp_options := #{buffer_retention_strategy := packet}} = Opts) ->
     TcpOpts = tcp_opts(Opts),

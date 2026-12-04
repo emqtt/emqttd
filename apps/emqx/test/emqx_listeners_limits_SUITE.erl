@@ -265,19 +265,20 @@ t_tarpit_size(Config) ->
                 <<"tarpit">> => #{<<"delay">> => <<"10s">>, <<"size">> => <<"auto">>}
             })
         ),
-        %% A lower zone rate applies at the next listener change.
+        %% `auto' reads the listener's rate only, not the zone's.
         ZoneLimiter = emqx_config:get_zone_conf(default, [mqtt, limiter], #{}),
         try
             ok = emqx_config:put_zone_conf(
                 default, [mqtt, limiter], ZoneLimiter#{max_conn_rate => {10, 1000}}
             ),
             ?assertEqual(
-                #{size => 50, delay => 5000},
+                #{size => 500, delay => 5000},
                 Update(#{
                     <<"max_conn_rate">> => <<"100/s">>,
                     <<"tarpit">> => #{<<"delay">> => <<"5s">>}
                 })
-            )
+            ),
+            ?assertMatch(#{size := 0}, Update(#{<<"max_conn_rate">> => <<"infinity">>}))
         after
             ok = emqx_config:put_zone_conf(default, [mqtt, limiter], ZoneLimiter)
         end

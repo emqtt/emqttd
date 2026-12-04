@@ -1611,9 +1611,9 @@ listener_tarpit_delay.label:
 listener_tarpit_size.desc:
 """The maximum number of connections held at a time by this listener, on each node.
 
-<code>auto</code> derives the size from the connection rate: rate (connections per second) multiplied by the delay (seconds). The rate is the listener's or the zone's <code>max_conn_rate</code>, whichever is lower. The held clients then come back at about the rate the listener accepts. The size is at most 10% of the maximum number of file descriptors of the node. With no connection rate limit, nothing is held.
+<code>auto</code> derives the size from the listener's <code>max_conn_rate</code>: rate (connections per second) multiplied by the delay (seconds). The held clients then come back at about the rate the listener accepts. The size is at most 10% of the maximum number of file descriptors of the node.
 
-The size is computed when the listener starts or its configuration changes. A change of the zone's rate takes effect at the next change of the listener.
+<code>auto</code> does not use the zone's <code>max_conn_rate</code>. A listener with no <code>max_conn_rate</code> of its own gets the size 0 from <code>auto</code>. To hold the connections that the zone's rate limit refuses on such a listener, set a number.
 
 <code>0</code> turns the tarpit off."""
 
