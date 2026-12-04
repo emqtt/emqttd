@@ -79,9 +79,16 @@ jobs:
           echo "::error::The source version does not match the selected release tag"
           exit 1
         fi
-        if [ "$TASK" = publish ] && [ "$(jq -r .official_release <<< "$metadata")" != true ]; then
-          echo "::error::Only a GA release can be published to the stable Snap channel"
-          exit 1
+        if [ "$TASK" = publish ]; then
+          if [ "$(jq -r .official_release <<< "$metadata")" != true ]; then
+            echo "::error::Only a GA release can be published to the stable Snap channel"
+            exit 1
+          fi
+          IFS=. read -r major minor _ <<< "$TAG"
+          if [ "$major.$minor" != "$LATEST_RELEASE_LINE" ]; then
+            echo "::notice::Skipping Snap stable publication for $TAG (LATEST_RELEASE_LINE=$LATEST_RELEASE_LINE)"
+            TASK=skip
+          fi
         fi
         case "$ARCHITECTURE" in
           both) architectures='["amd64","arm64"]' ;;
