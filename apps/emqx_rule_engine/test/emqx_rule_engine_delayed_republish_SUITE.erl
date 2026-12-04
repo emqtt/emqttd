@@ -163,8 +163,8 @@ delayed_republish(Config, Mode) ->
 
 received_metrics() ->
     #{
-        received => emqx_metrics:val('messages.received'),
-        qos1_received => emqx_metrics:val('messages.qos1.received')
+        received => emqx_metrics:val_global('messages.received'),
+        qos1_received => emqx_metrics:val_global('messages.qos1.received')
     }.
 
 assert_received_metrics(Before, Count) ->
