@@ -66,8 +66,11 @@ stream_name.label:
 
 stream_arn.desc:
 """The ARN of the Amazon Kinesis stream to publish messages to, for example <code>arn:aws:kinesis:us-east-1:123456789012:stream/my_stream</code>.
-Use it for a stream in another AWS account. The owner of the stream must grant access to the connector credentials with a resource-based policy on the stream.
-The action health check calls <code>DescribeStreamSummary</code> on the stream, so the policy must allow it together with <code>PutRecord</code> and <code>PutRecords</code>.
+Use it for a stream in another AWS account. Both accounts must allow the access:
+- The account that owns the stream grants access to the connector credentials with a resource-based policy on the stream.
+- The account of the connector credentials allows the same actions on the stream ARN with an identity-based policy.
+Both policies must allow <code>DescribeStreamSummary</code>, which the action health check calls, together with <code>PutRecord</code> and <code>PutRecords</code>.
+The connector health check calls <code>ListStreams</code> in the account of the connector credentials. A policy on the stream cannot grant it, so the identity-based policy must also allow <code>kinesis:ListStreams</code>.
 Set either this field or <code>stream_name</code>."""
 
 stream_arn.label:
