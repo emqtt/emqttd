@@ -19,16 +19,32 @@
 all() ->
     [
         {group, persistence_enabled},
-        {group, persistence_disabled}
+        {group, persistence_disabled},
+        {group, delayed}
     ].
 
 groups() ->
-    Tcs = emqx_common_test_helpers:all(?MODULE),
+    Delayed = [t_delayed_publish, t_transformed_delayed_publish],
+    Tcs = emqx_common_test_helpers:all(?MODULE) -- Delayed,
     [
         {persistence_enabled, Tcs},
-        {persistence_disabled, Tcs}
+        {persistence_disabled, Tcs},
+        {delayed, Delayed}
     ].
 
+init_per_group(delayed, Config) ->
+    Apps = emqx_cth_suite:start(
+        [
+            emqx_conf,
+            emqx_message_transformation,
+            {emqx_modules, #{config => "delayed.max_delayed_messages = 2"}},
+            {emqx_retainer, #{config => "retainer.stop_publish_clear_msg = true"}},
+            emqx_management,
+            emqx_mgmt_api_test_util:emqx_dashboard()
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(Config)}
+    ),
+    [{apps, Apps} | Config];
 init_per_group(persistence_disabled, Config) ->
     Apps = emqx_cth_suite:start(
         [
@@ -413,26 +429,79 @@ t_publish_offline_api(_) ->
     ResponseMap = decode_json(Response),
     ?assertEqual([<<"id">>], lists:sort(maps:keys(ResponseMap))).
 
-%% Checks that we return HTTP response status code 200 for delayed messages, even if there
-%% are no subscribers at the time of publishing.
-t_delayed_message_always_200({init, Config}) ->
+-doc "Single and bulk HTTP replies report which delayed messages the broker queued.".
+t_delayed_publish({init, Config}) ->
     Config;
-t_delayed_message_always_200({'end', _Config}) ->
-    ok;
-t_delayed_message_always_200(Config) when is_list(Config) ->
-    Request = #{
-        <<"topic">> => <<"$delayed/1/t">>,
-        <<"payload">> => <<"delayed">>
-    },
+t_delayed_publish({'end', _Config}) ->
+    Delayed = emqx_mgmt_api_test_util:api_path(["mqtt", "delayed"]),
+    {200, _} = emqx_mgmt_api_test_util:simple_request(put, Delayed, #{enable => true}),
+    ok = emqx_delayed:clear_all();
+t_delayed_publish(Config) when is_list(Config) ->
+    Publish = emqx_mgmt_api_test_util:api_path(["publish"]),
+    Bulk = emqx_mgmt_api_test_util:api_path(["publish", "bulk"]),
+    Request = #{topic => <<"$delayed/60/test">>, payload => <<"queued">>},
+    Clear = Request#{retain => true, payload => <<>>},
+    Error = delayed_rejection(),
+    ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Clear)),
     ?assertMatch(
         {200, #{<<"id">> := _}},
-        emqx_mgmt_api_test_util:simple_request(
-            post,
-            emqx_mgmt_api_test_util:api_path(["publish"]),
-            Request
-        )
+        emqx_mgmt_api_test_util:simple_request(post, Publish, Request)
     ),
-    ok.
+    ?assertMatch(
+        {406, [Error, #{<<"id">> := _}]},
+        emqx_mgmt_api_test_util:simple_request(post, Bulk, [Clear, Request])
+    ),
+    ?assertEqual(2, emqx_delayed:delayed_count()),
+    ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Request)),
+    Delayed = emqx_mgmt_api_test_util:api_path(["mqtt", "delayed"]),
+    {200, _} = emqx_mgmt_api_test_util:simple_request(put, Delayed, #{enable => false}),
+    ?assertMatch(
+        {202, #{<<"reason_code">> := ?RC_NO_MATCHING_SUBSCRIBERS}},
+        emqx_mgmt_api_test_util:simple_request(post, Publish, Request)
+    ).
+
+-doc "Report queue admission for HTTP messages transformed to a delayed topic.".
+t_transformed_delayed_publish({init, Config}) ->
+    Config;
+t_transformed_delayed_publish({'end', _Config}) ->
+    ok;
+t_transformed_delayed_publish(Config) when is_list(Config) ->
+    Publish = emqx_mgmt_api_test_util:api_path(["publish"]),
+    Bulk = emqx_mgmt_api_test_util:api_path(["publish", "bulk"]),
+    Transform = emqx_mgmt_api_test_util:api_path(["message_transformations"]),
+    Delayed = emqx_mgmt_api_test_util:api_path(["mqtt", "delayed", "messages"]),
+    Input = <<"api/delayed/input">>,
+    Target = <<"api/delayed/target">>,
+    {201, _} = emqx_mgmt_api_test_util:simple_request(post, Transform, #{
+        name => <<"to_delayed">>,
+        topics => [Input],
+        failure_action => drop,
+        operations => [#{key => <<"topic">>, value => <<"'$delayed/60/", Target/binary, "'">>}]
+    }),
+    Request = #{topic => Input, payload => <<"queued">>},
+    ?assertMatch(
+        {200, #{<<"id">> := _}}, emqx_mgmt_api_test_util:simple_request(post, Publish, Request)
+    ),
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"topic">> := Target}]}},
+        emqx_mgmt_api_test_util:simple_request(get, Delayed, [])
+    ),
+    Error = delayed_rejection(),
+    Clear = Request#{retain => true, payload => <<>>},
+    ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Clear)),
+    ?assertEqual(1, emqx_delayed:delayed_count()),
+    ?assertMatch(
+        {406, [#{<<"id">> := _}, Error]},
+        emqx_mgmt_api_test_util:simple_request(post, Bulk, [Request, Request])
+    ),
+    ?assertEqual(2, emqx_delayed:delayed_count()),
+    ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Request)).
+
+delayed_rejection() ->
+    #{
+        <<"reason_code">> => ?RC_IMPLEMENTATION_SPECIFIC_ERROR,
+        <<"message">> => <<"delayed_publish_rejected">>
+    }.
 
 receive_assert(Topic, Qos, Payload) ->
     receive

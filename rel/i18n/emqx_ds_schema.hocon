@@ -176,7 +176,7 @@ emqx_ds_schema {
     desc:
       """~
       Maximum message queue length of the optimistic transaction leader process used by built-in durable storage backends.
-      When this limit is reached, the leader starts automatically aborting new pending transactions and prompting clients to retry later.~"""
+      When this limit is reached, the leader starts aborting the oldest pending transactions and returns a recoverable error, so clients can retry later.~"""
   }
 
   otx_olp_max_ops {
