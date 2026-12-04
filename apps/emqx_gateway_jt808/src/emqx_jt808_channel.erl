@@ -335,9 +335,7 @@ do_handle_in(Frame = ?MSG(?MC_AUTH), Channel0) ->
         {ok, _NFrame, Channel} ->
             case authenticate(Frame, Channel) of
                 true ->
-                    NChannel0 = normalize_authenticated_phone(Frame, Channel),
-                    NChannel = process_connect(Frame, ensure_connected(NChannel0)),
-                    authack({0, MsgSn, NChannel});
+                    accept_authenticated(Frame, MsgSn, Channel);
                 false ->
                     authack({1, MsgSn, Channel})
             end;
@@ -523,6 +521,26 @@ handle_auth_error(
         <<"body">> => #{<<"seq">> => MsgSn, <<"result">> => 1, <<"id">> => ?MC_AUTH}
     },
     {ok, [{outgoing, Reply}], state_inc_sn(Channel)}.
+
+accept_authenticated(Frame, MsgSn, Channel) ->
+    NChannel0 = normalize_authenticated_phone(Frame, Channel),
+    #channel{clientinfo = #{mountpoint := Mountpoint}} = NChannel0,
+    case emqx_mountpoint:check(Mountpoint) of
+        ok ->
+            NChannel = process_connect(Frame, ensure_connected(NChannel0)),
+            authack({0, MsgSn, NChannel});
+        {error, Reason} ->
+            log(
+                warning,
+                #{
+                    msg => "connection_refused_due_to_invalid_mountpoint",
+                    reason => Reason,
+                    mountpoint => Mountpoint
+                },
+                NChannel0
+            ),
+            authack({1, MsgSn, Channel})
+    end.
 
 authack(
     {Code, MsgSn,
