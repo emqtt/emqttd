@@ -30,6 +30,8 @@ init_per_suite(Conf) ->
                 {ok, #{clientid_override => <<"overridden-clientid">>}};
             (#{clientid := <<"client-with-auth-attrs">>}) ->
                 {ok, #{client_attrs => #{<<"tenant">> => <<"tenant-1">>}}};
+            (#{clientid := <<"client-with-wildcard-attr">>}) ->
+                {ok, #{client_attrs => #{<<"tenant">> => <<"+">>}}};
             (_) ->
                 {ok, #{}}
         end
@@ -112,6 +114,40 @@ t_mountpoint_after_authn(_) ->
         }},
         emqx_gateway_ctx:authenticate(Ctx, Info)
     ),
+    ok.
+
+-doc "A client whose rendered mountpoint has `+` or `#` fails to authenticate.".
+t_mountpoint_wildcard_level_refused(_) ->
+    Ctx = #{gwname => mqttsn, cm => self()},
+    Refuse = fun(ClientId) ->
+        Info = #{mountpoint => <<"mqttsn/${clientid}/">>, clientid => ClientId},
+        emqx_gateway_ctx:authenticate(Ctx, Info)
+    end,
+    Reports = emqx_cth_log_capture:capture(warning, fun() ->
+        ?assertEqual({error, not_authorized}, Refuse(<<"+">>)),
+        ?assertEqual({error, not_authorized}, Refuse(<<"#">>))
+    end),
+    ?assertMatch(
+        [
+            #{
+                msg := "connection_refused_due_to_invalid_mountpoint",
+                gateway := mqttsn,
+                clientid := <<"+">>,
+                mountpoint := <<"mqttsn/+/">>
+            },
+            #{clientid := <<"#">>, mountpoint := <<"mqttsn/#/">>}
+        ],
+        Reports
+    ),
+    ?assertEqual({error, not_authorized}, Refuse(<<"a#b">>)),
+    ?assertEqual({error, not_authorized}, Refuse(<<"a+b">>)),
+    ?assertMatch({ok, #{mountpoint := <<"mqttsn/a-b/">>}}, Refuse(<<"a-b">>)),
+    %% a value from the authentication result is checked too
+    Info = #{
+        mountpoint => <<"mqttsn/${client_attrs.tenant}/">>,
+        clientid => <<"client-with-wildcard-attr">>
+    },
+    ?assertEqual({error, not_authorized}, emqx_gateway_ctx:authenticate(Ctx, Info)),
     ok.
 
 default_result(Info) -> Info#{zone => default, is_superuser => false, auth_expire_at => undefined}.

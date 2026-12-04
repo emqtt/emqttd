@@ -81,9 +81,16 @@ jobs:
           echo "::error::The source version does not match the selected release tag"
           exit 1
         fi
-        if [ "$TASK" = publish ] && [ "$(jq -r .official_release <<< "$metadata")" != true ]; then
-          echo "::error::Only a GA release can be published to the stable Snap channel"
-          exit 1
+        if [ "$TASK" = publish ]; then
+          if [ "$(jq -r .official_release <<< "$metadata")" != true ]; then
+            echo "::error::Only a GA release can be published to the stable Snap channel"
+            exit 1
+          fi
+          IFS=. read -r major minor _ <<< "$TAG"
+          if [ "$major.$minor" != "$LATEST_RELEASE_LINE" ]; then
+            echo "::notice::Skipping Snap stable publication for $TAG (LATEST_RELEASE_LINE=$LATEST_RELEASE_LINE)"
+            TASK=skip
+          fi
         fi
         case "$ARCHITECTURE" in
           both) architectures='["amd64","arm64"]' ;;
@@ -158,7 +165,7 @@ jobs:
         name: snap-${{ matrix.arch }}
         path: ${{ steps.snapcraft.outputs.snap }}
         if-no-files-found: error
-    - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+    - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -193,7 +200,7 @@ jobs:
       matrix:
         arch: ${{ fromJSON(needs.prepare.outputs.architectures) }}
     steps:
-    - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+    - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
