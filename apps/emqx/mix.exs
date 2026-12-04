@@ -6,7 +6,7 @@ defmodule EMQX.MixProject do
   def project do
     [
       app: :emqx,
-      version: "6.0.5",
+      version: "6.0.6",
       build_path: "../../_build",
       erlc_paths: erlc_paths(),
       erlc_options: [
