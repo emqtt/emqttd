@@ -130,6 +130,22 @@ create_tables() ->
 %%------------------------------------------------------------------------------
 %% Hooks
 %%------------------------------------------------------------------------------
+%% The retainer can suppress a retained clear and let the publish hook chain continue.
+on_message_publish(
+    Msg = #message{
+        topic = <<"$delayed/", _/binary>> = Topic,
+        headers = #{allow_publish := false},
+        from = From
+    }
+) ->
+    ?SLOG(info, #{
+        msg => "delayed_publish_rejected",
+        reason =>
+            "A publish hook blocked this message before the broker could queue it for delayed delivery.",
+        topic => Topic,
+        from => From
+    }),
+    {stop, Msg};
 on_message_publish(
     Msg = #message{
         id = Id,
@@ -151,12 +167,15 @@ on_message_publish(
                 end
         end,
     PubMsg = Msg#message{topic = Topic1},
-    Headers = PubMsg#message.headers,
-    case store(#delayed_message{key = {PubAt, Id}, delayed = Delayed, msg = PubMsg}) of
-        ok -> ok;
-        {error, Error} -> ?SLOG(error, #{msg => "store_delayed_message_fail", error => Error})
-    end,
-    {stop, PubMsg#message{headers = Headers#{allow_publish => false}}};
+    Headers =
+        case store(#delayed_message{key = {PubAt, Id}, delayed = Delayed, msg = PubMsg}) of
+            ok ->
+                #{allow_publish => false, delayed_publish_accepted => true};
+            {error, Error} ->
+                ?SLOG(error, #{msg => "store_delayed_message_fail", error => Error}),
+                #{allow_publish => false, delayed_publish_rejected => true}
+        end,
+    {stop, emqx_message:set_headers(Headers, PubMsg)};
 on_message_publish(Msg) ->
     {ok, Msg}.
 
