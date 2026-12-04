@@ -23,7 +23,15 @@ BuildRoot: %{_tmppath}/%{_name}-%{_version}-root
 Provides: %{_name}
 AutoReq: 0
 
-Requires: libatomic procps which findutils ncurses
+Requires: procps which findutils ncurses
+%if 0%{?rhel} == 10
+# The el10 package is also installed on SLES 16.1. Package names differ between the two,
+# so require the library by soname and the commands by path.
+Requires: libatomic.so.1()(64bit)
+Requires: /usr/bin/awk /usr/bin/logger
+%else
+Requires: libatomic
+%endif
 
 %if 0%{?rhel} == 7 && "%{_arch}" == "x86_64"
 Requires: openssl11
