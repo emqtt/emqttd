@@ -57,7 +57,13 @@ endpoint.label:
 """Amazon Kinesis Endpoint"""
 
 stream_name.desc:
-"""The Amazon Kinesis Stream to publish messages to."""
+"""The name or the ARN of the Amazon Kinesis stream to publish messages to.
+Kinesis looks up a name in the AWS account of the connector credentials.
+For a stream in another AWS account, use its ARN, for example <code>arn:aws:kinesis:us-east-1:123456789012:stream/my_stream</code>. Both accounts must allow the access:
+- The account that owns the stream grants access to the connector credentials with a resource-based policy on the stream.
+- The account of the connector credentials allows the same actions on the stream ARN with an identity-based policy.
+Both policies must allow <code>DescribeStreamSummary</code>, which the action health check calls for an ARN, together with <code>PutRecord</code> and <code>PutRecords</code>.
+The connector health check calls <code>ListStreams</code> in the account of the connector credentials. A policy on the stream cannot grant it, so the identity-based policy must also allow <code>kinesis:ListStreams</code>."""
 
 stream_name.label:
 """Amazon Kinesis Stream"""
