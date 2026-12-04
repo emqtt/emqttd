@@ -2443,9 +2443,20 @@ fix_mountpoint(#{mountpoint := MountPoint} = ClientInfo) ->
     ClientInfo#{mountpoint := MountPoint1}.
 
 fix_mountpoint(_PipelineOutput, #channel{clientinfo = ClientInfo0} = Channel0) ->
-    ClientInfo = fix_mountpoint(ClientInfo0),
+    ClientInfo = #{mountpoint := MountPoint} = fix_mountpoint(ClientInfo0),
     Channel = Channel0#channel{clientinfo = ClientInfo},
-    {ok, Channel}.
+    case emqx_mountpoint:check(MountPoint) of
+        ok ->
+            {ok, Channel};
+        {error, Reason} ->
+            ?SLOG(warning, #{
+                msg => "connection_refused_due_to_invalid_mountpoint",
+                reason => Reason,
+                clientid => maps:get(clientid, ClientInfo, undefined),
+                mountpoint => MountPoint
+            }),
+            {error, ?RC_NOT_AUTHORIZED, Channel0}
+    end.
 
 %% Re-init limiter if zone changed during authentication.
 maybe_update_limiter(_, #channel{clientinfo = #{old_zone := _} = ClientInfo} = Channel0) ->
