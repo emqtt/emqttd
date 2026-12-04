@@ -142,30 +142,6 @@ updates:
         patterns:
           - "*"
 
-  # dev-59
-  - package-ecosystem: github-actions
-    directory: "/"
-    target-branch: dev-59
-    reviewers:
-      - "emqx/emqx-review-board"
-    schedule:
-      interval: weekly
-    groups:
-      actions:
-        patterns:
-          - "*"
-  - package-ecosystem: github-actions
-    directory: "/.github/actions/package-macos/"
-    target-branch: dev-59
-    reviewers:
-      - "emqx/emqx-review-board"
-    schedule:
-      interval: weekly
-    groups:
-      actions-package-macos:
-        patterns:
-          - "*"
-
   # dev-58
   - package-ecosystem: github-actions
     directory: "/"
