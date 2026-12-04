@@ -48,6 +48,7 @@
     listener_id/2,
     validate_listener_name/1,
     parse_listener_id/1,
+    parse_listener_id_safe/1,
     parse_listener_id_without_atom/1,
     esockd_access_rules/1
 ]).
@@ -292,7 +293,7 @@ monitor_access(Id, DurationMs) when is_integer(DurationMs), DurationMs > 0 ->
 
 esockd_listener_ref(Id) ->
     maybe
-        {ok, #{type := Type, name := Name}} ?= parse_listener_id(Id),
+        {ok, #{type := Type, name := Name}} ?= parse_listener_id_safe(Id),
         ok ?= check_esockd_listener_type(Type),
         #{bind := Bind} ?= emqx_config:get([listeners, Type, Name], {error, not_found}),
         {ok, {listener_id(Type, Name), emqx_default_address:listen_on(mqtt, Bind)}}
@@ -1267,14 +1268,34 @@ listener_id_part_to_binary(Value) when is_atom(Value) ->
 listener_id_part_to_binary(Value) when is_list(Value) ->
     unicode:characters_to_binary(Value).
 
--spec parse_listener_id(listener_id() | unicode:chardata()) ->
-    {ok, #{type => atom(), name => atom()}} | {error, term()}.
+-spec parse_listener_id(listener_id()) -> {ok, #{type => atom(), name => atom()}} | {error, term()}.
 parse_listener_id(Id) ->
     case parse_listener_id_without_atom(Id) of
         {ok, #{type := Type, name := Name}} ->
             {ok, #{type => binary_to_existing_atom(Type), name => binary_to_atom(Name)}};
         {error, _} = Error ->
             Error
+    end.
+
+-doc """
+Same as `parse_listener_id/1`, but creates no atom, so it is safe for input
+from outside, such as a CLI argument. A configured listener's name is an
+existing atom, so a name that is not one returns `{error, not_found}`.
+""".
+-spec parse_listener_id_safe(listener_id() | unicode:chardata()) ->
+    {ok, #{type => atom(), name => atom()}}
+    | {error, not_found | {invalid_listener_id, binary()}}.
+parse_listener_id_safe(Id) ->
+    maybe
+        {ok, #{type := Type, name := Name}} ?= parse_listener_id_without_atom(Id),
+        {ok, NameAtom} ?= existing_listener_name(Name),
+        {ok, #{type => binary_to_existing_atom(Type), name => NameAtom}}
+    end.
+
+existing_listener_name(Name) ->
+    case emqx_utils:safe_to_existing_atom(Name) of
+        {ok, Atom} -> {ok, Atom};
+        {error, _} -> {error, not_found}
     end.
 
 -spec parse_listener_id_without_atom(listener_id() | unicode:chardata()) ->

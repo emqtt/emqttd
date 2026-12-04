@@ -301,6 +301,12 @@ t_monitor_access(Config) ->
         Config
     ),
     ?assertEqual({error, not_found}, emqx_listeners:monitor_access("tcp:nosuch", 1000)),
+    %% An unknown name creates no atom.
+    UnknownName = "pr20286_" ++ integer_to_list(erlang:unique_integer([positive])),
+    ?assertEqual(
+        {error, not_found}, emqx_listeners:monitor_access("tcp:" ++ UnknownName, 1000)
+    ),
+    ?assertMatch({error, _}, emqx_utils:safe_to_existing_atom(UnknownName)),
     ?assertEqual({error, not_support}, emqx_listeners:monitor_access("ws:default", 1000)),
     ?assertMatch(
         {error, {invalid_listener_id, _}}, emqx_listeners:monitor_access("nosuch", 1000)
