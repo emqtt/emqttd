@@ -11,6 +11,10 @@
 %% per-namespace state (e.g. kv_store_*) read it to scope their keys.
 -define(RULE_NAMESPACE_PD_KEY, '$rule_engine_namespace').
 
+%% Process dictionary key set while a `republish' action publishes its message
+%% in this process.  A `republish' action that runs while it is set is skipped.
+-define(REPUBLISH_IN_PROGRESS_PD_KEY, '$rule_engine_republish_in_progress').
+
 -define(RES_SEP, <<":">>).
 -define(NS_SEG, <<"ns">>).
 

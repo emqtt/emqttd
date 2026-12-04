@@ -22,6 +22,9 @@
     republish/3
 ]).
 
+%% Called by the `republish' fallback action of a resource.
+-export([fallback_republish/3]).
+
 %% Internal exports
 -export([pre_process_args/3]).
 
@@ -107,14 +110,26 @@ console(Selected, #{metadata := #{rule_id := RuleId}} = Envs, _Args) ->
         [RuleId, Selected, Envs]
     ).
 
-republish(
+republish(Selected, Env, Args) ->
+    do_republish(Selected, Env, Args, rule_action).
+
+-doc """
+Republish for the `republish` fallback action of a resource.
+Unlike `republish/3`, it does not set the republish-in-progress flag, so a
+rule that the fallback message triggers can run its own `republish` action.
+""".
+fallback_republish(Selected, Env, Args) ->
+    do_republish(Selected, Env, Args, fallback_action).
+
+do_republish(
     _Selected,
     #{
         topic := Topic,
         headers := #{republish_by := RuleId},
         metadata := #{rule_id := RuleId}
     },
-    _Args
+    _Args,
+    _Kind
 ) ->
     ?SLOG(
         error,
@@ -125,7 +140,19 @@ republish(
         },
         #{tag => ?TAG}
     );
-republish(
+do_republish(Selected, Env, Args, rule_action) ->
+    case erlang:get(?REPUBLISH_IN_PROGRESS_PD_KEY) of
+        true ->
+            %% The message that triggered this rule comes from a `republish'
+            %% action that is still in progress in this process.
+            throw({discard, nested_republish});
+        _ ->
+            render_and_publish(Selected, Env, Args, rule_action)
+    end;
+do_republish(Selected, Env, Args, fallback_action) ->
+    render_and_publish(Selected, Env, Args, fallback_action).
+
+render_and_publish(
     Selected,
     #{metadata := #{rule_id := RuleId} = Metadata} = Env,
     #{
@@ -138,7 +165,8 @@ republish(
             user_properties := UserPropertiesTemplate,
             direct_dispatch := DirectDispatchTemplate
         }
-    }
+    },
+    Kind
 ) ->
     % NOTE: rendering missing bindings as string "undefined"
     {TopicString, _Errors1} = render_template(TopicTemplate, Selected),
@@ -193,7 +221,7 @@ republish(
         "republish_message",
         TraceInfo
     ),
-    safe_publish(RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch).
+    safe_publish(Kind, RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch).
 
 %%--------------------------------------------------------------------
 %% internal functions
@@ -258,7 +286,7 @@ mount_rule_namespace(#{namespace := Namespace}, Topic) when is_binary(Namespace)
 mount_rule_namespace(_Metadata, Topic) ->
     Topic.
 
-safe_publish(RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch) ->
+safe_publish(Kind, RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch) ->
     Msg = #message{
         id = emqx_guid:gen(),
         qos = QoS,
@@ -272,6 +300,35 @@ safe_publish(RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch) ->
         payload = Payload,
         timestamp = erlang:system_time(millisecond)
     },
+    ingress_and_publish(Kind, RuleId, Msg, DirectDispatch).
+
+-doc """
+Run the ingress and the publish of a republished message.
+For a rule action, set the republish-in-progress flag in the process dictionary
+first. The `message.ingress`, `message.publish` and `message.dropped` hooks of
+the message run in this process, so a rule that these hooks trigger sees the
+flag and does not republish again. The previous value is restored afterwards,
+also when the ingress or the publish raises.
+A fallback action does not set the flag.
+""".
+ingress_and_publish(rule_action, RuleId, Msg, DirectDispatch) ->
+    Prev = erlang:put(?REPUBLISH_IN_PROGRESS_PD_KEY, true),
+    try
+        do_ingress_and_publish(RuleId, Msg, DirectDispatch)
+    after
+        restore_republish_in_progress(Prev)
+    end;
+ingress_and_publish(fallback_action, RuleId, Msg, DirectDispatch) ->
+    do_ingress_and_publish(RuleId, Msg, DirectDispatch).
+
+restore_republish_in_progress(undefined) ->
+    _ = erlang:erase(?REPUBLISH_IN_PROGRESS_PD_KEY),
+    ok;
+restore_republish_in_progress(Prev) ->
+    _ = erlang:put(?REPUBLISH_IN_PROGRESS_PD_KEY, Prev),
+    ok.
+
+do_ingress_and_publish(RuleId, Msg, DirectDispatch) ->
     IngressResult =
         case DirectDispatch of
             true -> {ok, Msg};
