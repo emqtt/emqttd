@@ -383,12 +383,12 @@ check_compat(Dump1 = #{release := Rel1}, Dump2 = #{release := Rel2}) when Rel2 >
 check_compat(_, _) ->
     ok.
 
-%% 6.0.5 introduced the cursor API after 6.1.5 was released. The 6.1
-%% baseline therefore cannot describe it until a later 6.1 release. Cursor
-%% lookup checks the remote node's supported BPAPI version before calling it.
+%% 6.0.5 introduced the cursor API after 6.1.5 and 6.2.3 were released. Those
+%% baselines cannot describe it until a later release. Cursor lookup checks the
+%% remote node's supported BPAPI version before calling it.
 %% Continue to compare this API against every baseline that contains it and
 %% against the current tree; check_targets_exported/1 also checks its target.
-comparison_apis([6, 0], [6, 1], APIs1, APIs2) ->
+comparison_apis([6, 0], [6, Minor], APIs1, APIs2) when Minor =:= 1; Minor =:= 2 ->
     Key = {emqx_mgmt_cursor, 1},
     case maps:is_key(Key, APIs2) of
         true -> APIs1;
@@ -867,7 +867,9 @@ comparison_apis_cursor_test() ->
     APIs = #{Cursor => cursor, Other => other},
     ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 1], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([6, 0], [6, 1], APIs, #{Cursor => cursor})),
-    ?assertEqual(APIs, comparison_apis([6, 0], [6, 2], APIs, #{})),
+    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 2], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 2], APIs, #{Cursor => cursor})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 3], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([5, 10], [6, 1], APIs, #{})).
 
 -endif.
