@@ -299,7 +299,7 @@ do_handle_in(Frame = ?MSG(?MC_GENERAL_RESPONSE), Channel = #channel{inflight = I
     dispatch_and_reply(Channel#channel{inflight = NewInflight});
 do_handle_in(Frame = ?MSG(?MC_REGISTER), Channel0) ->
     #{<<"header">> := #{<<"msg_sn">> := MsgSn}} = Frame,
-    case
+    {ok, _NFrame, Channel} =
         emqx_utils:pipeline(
             [
                 fun enrich_conninfo/2,
@@ -308,15 +308,12 @@ do_handle_in(Frame = ?MSG(?MC_REGISTER), Channel0) ->
             ],
             Frame,
             Channel0
-        )
-    of
-        {ok, _NFrame, Channel} ->
-            case register_(Frame, Channel) of
-                {ok, NChannel} ->
-                    handle_out({?MS_REGISTER_ACK, 0}, MsgSn, NChannel);
-                {error, ResCode} ->
-                    handle_out({?MS_REGISTER_ACK, ResCode}, MsgSn, Channel)
-            end
+        ),
+    case register_(Frame, Channel) of
+        {ok, NChannel} ->
+            handle_out({?MS_REGISTER_ACK, 0}, MsgSn, NChannel);
+        {error, ResCode} ->
+            handle_out({?MS_REGISTER_ACK, ResCode}, MsgSn, Channel)
     end;
 do_handle_in(Frame = ?MSG(?MC_AUTH), Channel0) ->
     #{<<"header">> := #{<<"msg_sn">> := MsgSn}} = Frame,
@@ -466,7 +463,7 @@ handle_deliver(
             metrics_inc('messages.delivered', Channel, erlang:length(NMessages)),
             discard_downlink_messages(Dropped, Channel),
             {Frames, NChannel1} = msgs2frame(NMessages, Channel),
-            NQueue = lists:foldl(fun(F, Q) -> queue:in(F, Q) end, Queue, Frames),
+            NQueue = lists:foldl(fun queue:in/2, Queue, Frames),
             {Outgoings, NChannel} = dispatch_frame(NChannel1#channel{mqueue = NQueue}),
             {ok, [{outgoing, Outgoings}], NChannel}
     end.
