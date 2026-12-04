@@ -283,8 +283,9 @@ handle_call(
         'session.subscribed',
         [ClientInfo, MountedTopic, NSubOpts]
     ),
-    %% modify session state
-    SubReq = #{topic => Topic, token => Token, subopts => NSubOpts},
+    %% The session keeps the topic with the mountpoint, as a CoAP observe
+    %% does. A notification is matched on this topic, and the REST API lists it.
+    SubReq = #{topic => MountedTopic, token => Token, subopts => NSubOpts},
     TempMsg = #coap_message{type = non},
     %% FIXME: The subopts is not used for emqx_coap_session
     Result = emqx_coap_session:process_subscribe(
@@ -312,7 +313,7 @@ handle_call(
     ),
 
     %% modify session state
-    UnSubReq = Topic,
+    UnSubReq = MountedTopic,
     TempMsg = #coap_message{type = non},
     Result = emqx_coap_session:process_subscribe(
         UnSubReq, TempMsg, #{}, Session
