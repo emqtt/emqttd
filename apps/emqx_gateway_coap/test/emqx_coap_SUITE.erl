@@ -100,17 +100,44 @@ init_per_testcase(_, Config) ->
     ok = meck:new(emqx_access_control, [passthrough]),
     Config.
 
-end_per_testcase(t_heartbeat, Config) ->
+end_per_testcase(TestCase, Config) ->
+    try
+        end_testcase(TestCase, Config)
+    after
+        close_udp_peers()
+    end.
+
+end_testcase(t_heartbeat, Config) ->
     OldConf = ?config(old_conf, Config),
     {ok, _} = emqx_gateway_conf:update_gateway(coap, OldConf),
     ok;
-end_per_testcase(t_connection_with_expire, Config) ->
+end_testcase(t_connection_with_expire, Config) ->
     snabbkaffe:stop(),
     meck:unload(emqx_access_control),
     Config;
-end_per_testcase(_, Config) ->
+end_testcase(_, Config) ->
     ok = meck:unload(emqx_access_control),
     Config.
+
+close_udp_peers() ->
+    %% Closing a client UDP socket does not close its gateway peer. If a later
+    %% case reuses the source port, it inherits that peer's captured config.
+    ListenerRef = {'coap:udp:default', 5683},
+    Peers = supervisor:which_children(esockd:listener(ListenerRef)),
+    lists:foreach(fun({_, Pid, _, _}) -> stop_udp_peer(Pid) end, Peers),
+    ?retry(10, 500, ?assertEqual(0, esockd:get_current_connections(ListenerRef))).
+
+stop_udp_peer(Pid) ->
+    try
+        proc_lib:stop(Pid, shutdown, 5000)
+    catch
+        exit:Reason:Stacktrace ->
+            %% A peer may also stop on its own while teardown is running.
+            case is_process_alive(Pid) of
+                false -> ok;
+                true -> erlang:raise(exit, Reason, Stacktrace)
+            end
+    end.
 
 default_config() ->
     ?CONF_DEFAULT.
@@ -692,6 +719,30 @@ t_clients_get_subscription_api(_) ->
         true
     end,
     with_connection(Fun).
+
+-doc """
+A client on a gateway with a mountpoint gets a subscription through the REST
+API. The subscription is listed with the mountpoint, as a CoAP observe is, and
+the REST API removes it by the topic without the mountpoint.
+""".
+t_clients_subscription_api_with_mountpoint(_) ->
+    update_coap_with_mountpoint(<<"mp/">>),
+    try
+        with_connection(fun(_Channel, _Token) ->
+            Path = "/gateways/coap/clients/client1/subscriptions",
+            SubReq = #{topic => <<"tx">>, qos => 0, nl => 0, rap => 0, rh => 0},
+            ?assertMatch({201, #{topic := <<"mp/tx">>}}, request(post, Path, SubReq)),
+            ?assertMatch({200, [#{topic := <<"mp/tx">>}]}, request(get, Path)),
+            [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+            ?assert(emqx_broker:subscribed(Pid, <<"mp/tx">>)),
+            ?assertMatch({204, _}, request(delete, Path ++ "/tx")),
+            ?assertEqual({200, []}, request(get, Path)),
+            ?assertNot(emqx_broker:subscribed(Pid, <<"mp/tx">>)),
+            true
+        end)
+    after
+        update_coap_with_mountpoint(<<>>)
+    end.
 
 t_on_offline_event(_) ->
     Fun = fun(Channel) ->

@@ -13,7 +13,7 @@ include env.sh
 
 # Dashboard version
 # from https://github.com/emqx/emqx-dashboard5
-export EMQX_DASHBOARD_VERSION ?= 2.0.5-beta.1
+export EMQX_DASHBOARD_VERSION ?= 2.0.6
 
 .PHONY: print-dashboard-version
 print-dashboard-version:
@@ -147,7 +147,8 @@ endif
 ## env SUITES=apps/appname/test/test_SUITE.erl CASES=t_foo make apps/appname-ct
 define gen-app-ct-target
 $1-ct: $(REBAR) $(ELIXIR_COMMON_DEPS) merge-config clean-test-cluster-config render-test-env
-	$(eval RESOLVED_SUITES := $(shell $(SCRIPTS)/find-suites.sh $1))
+	$(eval RESOLVED_SUITES := $(shell $(SCRIPTS)/find-suites.sh $1 || printf '\n__CT_SUITES_ERROR__\n'))
+	$(if $(filter __CT_SUITES_ERROR__,$(RESOLVED_SUITES)),$(error CT suite selection failed for $1))
 ifneq ($(RESOLVED_SUITES),)
 	env ERL_FLAGS="-kernel prevent_overlapping_partitions false" \
 	    PROFILE=$(PROFILE)-test \
@@ -163,7 +164,8 @@ endef
 
 define gen-plugin-ct-target
 $1-ct: $(REBAR) $(ELIXIR_COMMON_DEPS) merge-config clean-test-cluster-config render-test-env
-	$(eval RESOLVED_SUITES := $(shell $(SCRIPTS)/find-suites.sh --relative $1))
+	$(eval RESOLVED_SUITES := $(shell $(SCRIPTS)/find-suites.sh --relative $1 || printf '\n__CT_SUITES_ERROR__\n'))
+	$(if $(filter __CT_SUITES_ERROR__,$(RESOLVED_SUITES)),$(error CT suite selection failed for $1))
 ifneq ($(RESOLVED_SUITES),)
 	cd $1 && env ERL_FLAGS="-kernel prevent_overlapping_partitions false" \
 	    TEST=1 \

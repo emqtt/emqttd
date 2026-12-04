@@ -7,6 +7,8 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 
+-import(emqx_gateway_test_utils, [request/2, request/3]).
+
 -include_lib("er_coap_client/include/coap.hrl").
 -include_lib("emqx/include/asserts.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -75,10 +77,13 @@ init_per_suite(Config) ->
         [
             {emqx_conf, iolist_to_binary([?CONF_DEFAULT, "\n", ConfMTLS])},
             emqx_gateway,
-            emqx_auth
+            emqx_auth,
+            emqx_management,
+            {emqx_dashboard, "dashboard.listeners.http { enable = true, bind = 18083 }"}
         ],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
+    emqx_common_test_http:create_default_app(),
     [{suite_apps, Apps}, {client_certs, ClientCerts} | Config].
 
 gen_client_cert(Root, CN) ->
@@ -93,6 +98,9 @@ init_per_testcase(_CaseName, Config) ->
     ok = meck:new(emqx_access_control, [passthrough]),
     Config.
 
+end_per_testcase(t_token_resume_keeps_subscriptions, Config) ->
+    emqx_coap_SUITE:update_coap_with_mountpoint(<<>>),
+    end_per_testcase(default, Config);
 end_per_testcase(_CaseName, _Config) ->
     ok = meck:unload(emqx_access_control).
 
@@ -301,7 +309,7 @@ t_token_resumes_on_new_dtls_session(_Config) ->
             {ok, changed, _},
             emqx_coap_SUITE:do_request(Channel2, publish_uri(<<"client1">>, Token), Req)
         ),
-        [Pid2] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        Pid2 = resumed_channel(<<"client1">>, [Pid1]),
         ?assertNotEqual(Pid1, Pid2),
         ?assertMatch(
             #{clientinfo := #{clientid := <<"client1">>}}, emqx_gateway_conn:info(Pid2)
@@ -362,6 +370,49 @@ t_token_resume_keeps_acl_and_client_attrs(_Config) ->
         ?assertMatch({ok, changed, _}, publish(Channel2, "coap/acl/allowed", Token))
     after
         _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        er_coap_channel:close(Channel2),
+        er_coap_dtls_socket:close(Sock2)
+    end.
+
+-doc """
+A client that resumes its session on a new DTLS session stays visible in the
+management API. The channel that takes the session writes its channel info, so
+the client is in the client list, the lookup by client ID answers, and the
+gateway counts the connection.
+""".
+t_token_resume_writes_channel_info(_Config) ->
+    ClientId = <<"client1">>,
+    %% A channel of an earlier case can still be on its way out.
+    wait_until(fun() -> listed_clients() =:= [] end),
+    {ok, Sock1, Channel1} = dtls_connect(),
+    Token = connection(Channel1, ClientId),
+    [Pid1] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+    wait_chan_info(ClientId, Pid1),
+    ?assertEqual([ClientId], listed_clients()),
+    ?assertEqual(1, current_connections()),
+    er_coap_channel:close(Channel1),
+    er_coap_dtls_socket:close(Sock1),
+    MRef = monitor(process, Pid1),
+
+    {ok, Sock2, Channel2} = dtls_connect(),
+    try
+        %% The first request on the new DTLS session resumes the session.
+        ?assertMatch({ok, changed, _}, publish(Channel2, "coap/dtls_takeover", Token)),
+        Pid2 = resumed_channel(ClientId, [Pid1]),
+        %% The channel that gave up the session exits and removes its own row.
+        receive
+            {'DOWN', MRef, process, Pid1, _} -> ok
+        after 5000 -> error(first_channel_is_alive)
+        end,
+        wait_chan_info(ClientId, Pid2),
+        ?assertEqual([ClientId], listed_clients()),
+        ?assertMatch(
+            {200, #{clientid := ClientId}},
+            request(get, "/gateways/coap/clients/client1")
+        ),
+        ?assertEqual(1, current_connections())
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
         er_coap_channel:close(Channel2),
         er_coap_dtls_socket:close(Sock2)
     end.
@@ -456,8 +507,117 @@ t_token_check_call_without_peercert(_Config) ->
 %% Helpers
 %%--------------------------------------------------------------------
 
+-doc """
+On a gateway with a mountpoint, a client observes a topic and gets a
+subscription through the REST API. It then resumes its session on a new DTLS
+session with its client ID and token. The channel that resumes the session has
+both subscriptions, with the mountpoint, and the new DTLS session gets the
+notifications of the observed topic with the token of the observe request.
+""".
+t_token_resume_keeps_subscriptions(_Config) ->
+    ClientId = <<"client1">>,
+    emqx_coap_SUITE:update_coap_with_mountpoint(<<"mp/">>),
+    {ok, Sock1, Channel1} = dtls_connect(),
+    Token = connection(Channel1, ClientId),
+    [Pid1] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+    ok = emqx_coap_SUITE:observe_topic(Channel1, Token, <<"t/observe">>, <<"observe1">>),
+    SubReq = #{topic => <<"t/api">>, qos => 0, nl => 0, rap => 0, rh => 0},
+    {201, _} = request(post, "/gateways/coap/clients/client1/subscriptions", SubReq),
+    emqx_coap_SUITE:publish(<<"mp/t/observe">>, 0, <<"before-resume">>),
+    %% The CoAP client of the test sends the observe request with a token of
+    %% its own.
+    #coap_message{token = ObserveToken} =
+        emqx_coap_SUITE:assert_notify(Channel1, non, <<"before-resume">>),
+    er_coap_channel:close(Channel1),
+    er_coap_dtls_socket:close(Sock1),
+    MRef = monitor(process, Pid1),
+
+    {ok, Sock2} = raw_dtls_connect(),
+    try
+        %% The first request on the new DTLS session resumes the session.
+        ?assertMatch(#coap_message{method = {ok, changed}}, raw_publish(Sock2, Token)),
+        Pid2 = resumed_channel(ClientId, [Pid1]),
+        %% The subscriptions of the channel that gave up the session end with
+        %% its process.
+        receive
+            {'DOWN', MRef, process, Pid1, _} -> ok
+        after 5000 -> error(first_channel_is_alive)
+        end,
+        ?assertEqual(
+            [<<"mp/t/api">>, <<"mp/t/observe">>],
+            lists:sort([Topic || {Topic, _} <- emqx_broker:subscriptions(Pid2)])
+        ),
+        emqx_coap_SUITE:publish(<<"mp/t/observe">>, 0, <<"after-resume">>),
+        ?assertMatch(
+            #coap_message{type = non, token = ObserveToken, payload = <<"after-resume">>},
+            raw_recv(Sock2)
+        )
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        _ = catch ssl:close(Sock2)
+    end.
+
+-doc """
+A new DTLS session resumes the session of a client, and then the channel that
+holds the session fails to hand it over. The new DTLS session is refused, and
+its channel drops the subscriptions that the resume made.
+""".
+t_token_resume_without_handover_drops_subscriptions(_Config) ->
+    ClientId = <<"client1">>,
+    Topic = <<"coap/dtls_resume_no_handover">>,
+    {ok, Sock1, Channel1} = dtls_connect(),
+    Token = connection(Channel1, ClientId),
+    ok = emqx_coap_SUITE:observe_topic(Channel1, Token, Topic, <<"observe1">>),
+    ok = meck:new(emqx_coap_channel, [passthrough, no_history]),
+    ok = meck:expect(
+        emqx_coap_channel,
+        handle_call,
+        fun
+            ({takeover, 'end'}, _From, _Channel) ->
+                meck:exception(exit, {shutdown, handover_failed});
+            (Req, From, Channel) ->
+                meck:passthrough([Req, From, Channel])
+        end
+    ),
+    {ok, Sock2} = raw_dtls_connect(),
+    try
+        ?assertMatch(#coap_message{method = {error, unauthorized}}, raw_publish(Sock2, Token)),
+        %% The first channel stops on the failed handover, and the second
+        %% channel keeps no subscription.
+        wait_until(fun() -> emqx_broker:subscribers(Topic) =:= [] end)
+    after
+        meck:unload(emqx_coap_channel),
+        _ = catch ssl:close(Sock2),
+        er_coap_channel:close(Channel1),
+        er_coap_dtls_socket:close(Sock1)
+    end.
+
 dtls_connect() ->
     er_coap_dtls_socket:connect({127, 0, 0, 1}, 5684, [{verify, verify_none}]).
+
+%% A DTLS session without the CoAP client of the test. The CoAP client resets a
+%% notification for a request that it did not send itself.
+raw_dtls_connect() ->
+    ssl:connect({127, 0, 0, 1}, 5684, [
+        binary, {protocol, dtls}, {active, false}, {verify, verify_none}
+    ]).
+
+raw_publish(Sock, Token) ->
+    Req = emqx_coap_SUITE:make_req(post, <<"x">>),
+    {_, _, Path, Query} = er_coap_client:resolve_uri(publish_uri(<<"client1">>, Token)),
+    ok = ssl:send(
+        Sock,
+        er_coap_message_parser:encode(Req#coap_message{
+            id = erlang:unique_integer([positive]) band 16#FFFF,
+            token = crypto:strong_rand_bytes(4),
+            options = [{uri_path, Path}, {uri_query, Query}]
+        })
+    ),
+    raw_recv(Sock).
+
+raw_recv(Sock) ->
+    {ok, Data} = ssl:recv(Sock, 0, 5000),
+    emqx_coap_SUITE:parse_udp_message(Data).
 
 %% Connect to the listener that asks for a client certificate.
 mtls_connect(Config, Name) ->
@@ -465,6 +625,24 @@ mtls_connect(Config, Name) ->
     er_coap_dtls_socket:connect({127, 0, 0, 1}, 5685, [
         {verify, verify_none}, {certfile, Certfile}, {keyfile, Keyfile}
     ]).
+
+%% The connection process writes the channel info after it sends the reply.
+wait_chan_info(ClientId, Pid) ->
+    wait_until(fun() -> is_map(emqx_gateway_cm:get_chan_info(coap, ClientId, Pid)) end).
+
+wait_until(Fun) ->
+    emqx_common_test_helpers:wait_for(?FUNCTION_NAME, ?LINE, Fun, 5000).
+
+%% The client IDs in the client list of the gateway.
+listed_clients() ->
+    {200, #{data := Clients}} = request(get, "/gateways/coap/clients"),
+    [ClientId || #{clientid := ClientId} <- Clients].
+
+%% The connection count in the gateway list.
+current_connections() ->
+    {200, Gateways} = request(get, "/gateways"),
+    [Count] = [N || #{name := <<"coap">>, current_connections := N} <- Gateways],
+    Count.
 
 %% The channel that is registered for the client now and was not before.
 %% A channel that gave up its session stays in the registry until its process
