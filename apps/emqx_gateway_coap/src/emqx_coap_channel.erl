@@ -283,8 +283,9 @@ handle_call(
         'session.subscribed',
         [ClientInfo, MountedTopic, NSubOpts]
     ),
-    %% modify session state
-    SubReq = #{topic => Topic, token => Token, subopts => NSubOpts},
+    %% The session keeps the topic with the mountpoint, as a CoAP observe
+    %% does. A notification is matched on this topic, and the REST API lists it.
+    SubReq = #{topic => MountedTopic, token => Token, subopts => NSubOpts},
     TempMsg = #coap_message{type = non},
     %% FIXME: The subopts is not used for emqx_coap_session
     Result = emqx_coap_session:process_subscribe(
@@ -312,7 +313,7 @@ handle_call(
     ),
 
     %% modify session state
-    UnSubReq = Topic,
+    UnSubReq = MountedTopic,
     TempMsg = #coap_message{type = non},
     Result = emqx_coap_session:process_subscribe(
         UnSubReq, TempMsg, #{}, Session
@@ -564,6 +565,10 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
             with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
+            %% The session can be resumed and then not be handed over. This
+            %% channel serves no client, so each subscription it has comes
+            %% from that resume.
+            ok = unsubscribe_all(),
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel));
         _ ->
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
@@ -619,6 +624,12 @@ missing_token_or_clientid_reply(Msg, Channel) ->
     ErrMsg = <<"Missing token or clientid in connection mode">>,
     Reply = emqx_coap_message:piggyback({error, bad_request}, ErrMsg, Msg),
     {ok, {outgoing, Reply}, Channel}.
+
+unsubscribe_all() ->
+    lists:foreach(
+        fun({Topic, _SubOpts}) -> ok = emqx_broker:unsubscribe(Topic) end,
+        emqx_broker:subscriptions(self())
+    ).
 
 maybe_unregister_channel(ReqClientId) ->
     try emqx_gateway_cm:unregister_channel(coap, ReqClientId) of
