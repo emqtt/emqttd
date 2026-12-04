@@ -26,6 +26,15 @@ groups() ->
     TCs = [t_crash_report_keeps_no_payload],
     [{tcp, [], TCs}, {socket, [], TCs}, {ws, [], TCs}].
 
+%% `emqx_machine` adds this filter when a node boots.
+init_per_suite(Config) ->
+    Filter = {fun emqx_utils_scrub:crash_report_filter/2, []},
+    ok = logger:add_primary_filter(?MODULE, Filter),
+    Config.
+
+end_per_suite(_Config) ->
+    ok = logger:remove_primary_filter(?MODULE).
+
 init_per_group(Group, Config) ->
     Apps = emqx_cth_suite:start(
         [{emqx, listener_conf(Group)}],
