@@ -784,7 +784,7 @@ node_global_gc_interval.label:
 
 node_secret_file_max_size.desc:
 """The maximum size of a file that a <code>file://</code> secret refers to.<br/>
-EMQX reads the file each time it uses the secret. When the file is larger than this size, or its content is not UTF-8 text, EMQX does not use the content, uses an empty value instead, and logs an error with the path and the reason."""
+EMQX reads the file each time it uses the secret. When the file is larger than this size, or its content is not UTF-8 text, EMQX does not use the content. The component that uses the secret, for example a connector, fails with the error <code>secret_file_rejected</code>, the path and the reason."""
 
 node_secret_file_max_size.label:
 """Secret File Max Size"""

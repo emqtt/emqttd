@@ -40,10 +40,11 @@ load({file, "file://" ++ Path}) ->
 -doc """
 Read a secret from a file and trim trailing whitespace.
 
-An I/O error throws a map with the path and the reason. When the path is not a
-regular file (a symlink is followed), when the file is larger than
-`node.secret_file_max_size` (default 1 MiB), or when its content is not UTF-8 text,
-the function returns an empty binary and logs the reason at error level.
+An I/O error throws `failed_to_read_secret_file` with the path and the reason.
+When the path is not a regular file (a symlink is followed), when the file is larger
+than `node.secret_file_max_size` (default 1 MiB), or when its content is not UTF-8
+text, the function throws `secret_file_rejected` with the path, the reason and the
+limit. The thrown map has no file content.
 """.
 -spec file(file:filename_all()) -> binary() | no_return().
 file(Filename0) ->
@@ -61,7 +62,12 @@ file(Filename0) ->
                 reason => emqx_utils:explain_posix(Reason)
             });
         {error, Rejection} ->
-            reject(Filename, Rejection, MaxSize)
+            throw(#{
+                msg => secret_file_rejected,
+                path => Filename,
+                reason => Rejection,
+                max_size => MaxSize
+            })
     end.
 
 %%--------------------------------------------------------------------
@@ -136,24 +142,8 @@ validate_text(<<_/utf8, Rest/binary>>) ->
 validate_text(_) ->
     {error, invalid_utf8}.
 
-%% The log must not contain any byte of the file content.
-reject(Filename, Reason, MaxSize) ->
-    logger:log(error, #{
-        msg => "secret_file_rejected",
-        path => path_bin(Filename),
-        reason => Reason,
-        max_size => MaxSize
-    }),
-    <<>>.
-
 max_size() ->
     case application:get_env(emqx_utils, secret_file_max_size) of
         {ok, Size} when is_integer(Size), Size >= 0 -> Size;
         _ -> ?DEFAULT_MAX_FILE_SIZE
-    end.
-
-path_bin(Filename) ->
-    case unicode:characters_to_binary(Filename) of
-        Bin when is_binary(Bin) -> Bin;
-        _ -> iolist_to_binary(io_lib:format("~0p", [Filename]))
     end.

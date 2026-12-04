@@ -6,8 +6,6 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([log/2]).
-
 wrap_unwrap_test() ->
     ?assertEqual(
         42,
@@ -67,6 +65,7 @@ wrap_unwrap_missing_file_test() ->
     ).
 
 -define(MAX_FILE_SIZE, 1048576).
+-define(REJECTED(Reason), #{msg := secret_file_rejected, reason := Reason}).
 
 -doc "A file of exactly the size limit is read in full.".
 file_at_size_limit_test() ->
@@ -77,9 +76,9 @@ file_at_size_limit_test() ->
 file_over_size_limit_test_() ->
     Base = binary:copy(<<"a">>, ?MAX_FILE_SIZE),
     [
-        ?_assertEqual(<<>>, load_bytes(<<Base/binary, "a">>)),
-        ?_assertEqual(<<>>, load_bytes(<<Base/binary, "\n">>)),
-        ?_assertEqual(<<>>, load_bytes(<<Base/binary, " ">>))
+        ?_assertThrow(?REJECTED(too_large), load_bytes(<<Base/binary, "a">>)),
+        ?_assertThrow(?REJECTED(too_large), load_bytes(<<Base/binary, "\n">>)),
+        ?_assertThrow(?REJECTED(too_large), load_bytes(<<Base/binary, " ">>))
     ].
 
 -doc """
@@ -92,17 +91,17 @@ file_not_regular_test_() ->
             Dir = temp_filename(),
             ok = file:make_dir(Dir),
             try
-                ?assertEqual(<<>>, load_path(Dir))
+                ?assertThrow(?REJECTED(not_regular_file), load_path(Dir))
             after
                 file:del_dir(Dir)
             end
         end},
-        {"character device", ?_assertEqual(<<>>, load_path("/dev/null"))},
+        {"character device", ?_assertThrow(?REJECTED(not_regular_file), load_path("/dev/null"))},
         {"fifo without a writer",
             {timeout, 5, fun() ->
                 Fifo = make_fifo(),
                 try
-                    ?assertEqual(<<>>, load_path(Fifo))
+                    ?assertThrow(?REJECTED(not_regular_file), load_path(Fifo))
                 after
                     file:delete(Fifo)
                 end
@@ -126,25 +125,31 @@ file_symlink_test_() ->
         end},
         {"to an oversized file", fun() ->
             Big = regular_file(binary:copy(<<"a">>, ?MAX_FILE_SIZE + 1)),
-            with_symlink_to(Big, fun(Link) -> ?assertEqual(<<>>, load_path(Link)) end)
+            with_symlink_to(Big, fun(Link) ->
+                ?assertThrow(?REJECTED(too_large), load_path(Link))
+            end)
         end},
         {"to invalid content", fun() ->
             with_symlink_to(regular_file(<<"abc", 0>>), fun(Link) ->
-                ?assertEqual(<<>>, load_path(Link))
+                ?assertThrow(?REJECTED(control_character), load_path(Link))
             end)
         end},
         {"to a directory", fun() ->
-            with_symlink_to(temp_dir(), fun(Link) -> ?assertEqual(<<>>, load_path(Link)) end)
+            with_symlink_to(temp_dir(), fun(Link) ->
+                ?assertThrow(?REJECTED(not_regular_file), load_path(Link))
+            end)
         end},
         {"to a fifo",
             {timeout, 5, fun() ->
-                with_symlink_to(make_fifo(), fun(Link) -> ?assertEqual(<<>>, load_path(Link)) end)
+                with_symlink_to(make_fifo(), fun(Link) ->
+                    ?assertThrow(?REJECTED(not_regular_file), load_path(Link))
+                end)
             end}},
         {"to a character device", fun() ->
             Link = temp_filename(),
             ok = file:make_symlink("/dev/zero", Link),
             try
-                ?assertEqual(<<>>, load_path(Link))
+                ?assertThrow(?REJECTED(not_regular_file), load_path(Link))
             after
                 file:delete(Link)
             end
@@ -192,7 +197,7 @@ file_invalid_utf8_test_() ->
         %% lone continuation byte
         <<16#80, "abc">>
     ],
-    [?_assertEqual(<<>>, load_bytes(Bytes)) || Bytes <- Cases].
+    [?_assertThrow(?REJECTED(invalid_utf8), load_bytes(Bytes)) || Bytes <- Cases].
 
 -doc "Control characters other than tab, CR and LF are rejected.".
 file_control_character_test_() ->
@@ -205,7 +210,7 @@ file_control_character_test_() ->
         <<"abc"/utf8, 16#85/utf8, "def"/utf8>>,
         <<"\n", 0>>
     ],
-    [?_assertEqual(<<>>, load_bytes(Bytes)) || Bytes <- Cases].
+    [?_assertThrow(?REJECTED(control_character), load_bytes(Bytes)) || Bytes <- Cases].
 
 -doc "Valid multi-byte UTF-8 characters are returned unchanged.".
 file_multibyte_utf8_test() ->
@@ -238,8 +243,8 @@ file_multiline_test_() ->
 file_configured_size_limit_test() ->
     with_max_size(16, fun() ->
         ?assertEqual(<<"0123456789abcdef">>, load_bytes(<<"0123456789abcdef">>)),
-        ?assertEqual(<<>>, load_bytes(<<"0123456789abcdefg">>)),
-        ?assertEqual(<<>>, load_bytes(<<"0123456789abcdef\n">>))
+        ?assertThrow(?REJECTED(too_large), load_bytes(<<"0123456789abcdefg">>)),
+        ?assertThrow(?REJECTED(too_large), load_bytes(<<"0123456789abcdef\n">>))
     end).
 
 -doc "An invalid configured limit falls back to the default.".
@@ -247,47 +252,29 @@ file_invalid_configured_size_limit_test() ->
     Secret = binary:copy(<<"a">>, ?MAX_FILE_SIZE),
     with_max_size(not_a_size, fun() ->
         ?assertEqual(Secret, load_bytes(Secret)),
-        ?assertEqual(<<>>, load_bytes(<<Secret/binary, "a">>))
+        ?assertThrow(?REJECTED(too_large), load_bytes(<<Secret/binary, "a">>))
     end).
 
--doc "A rejection is logged at error level, with the path and the reason but no file content.".
-file_rejected_log_test() ->
-    HandlerId = ?MODULE,
-    ok = logger:add_handler(HandlerId, ?MODULE, #{level => all, config => #{pid => self()}}),
+-doc "A rejection throws the path, the reason and the limit, but no file content.".
+file_rejected_error_test() ->
     Filename = write_temp_file(<<"do-not-leak", 0, "\n">>),
     try
-        ?assertEqual(<<>>, emqx_secret:unwrap(emqx_secret:wrap_load(file_ref(Filename)))),
-        Report = receive_report(),
-        ?assertEqual(
-            #{
-                msg => "secret_file_rejected",
-                path => unicode:characters_to_binary(Filename),
-                reason => control_character,
-                max_size => ?MAX_FILE_SIZE
-            },
-            maps:get(report, Report)
-        ),
-        ?assertEqual(error, maps:get(level, Report)),
-        ?assertEqual(nomatch, binary:match(term_to_binary(Report), <<"do-not-leak">>))
+        emqx_secret:unwrap(emqx_secret:wrap_load(file_ref(Filename))),
+        error(no_throw)
+    catch
+        throw:Error ->
+            ?assertEqual(
+                #{
+                    msg => secret_file_rejected,
+                    path => Filename,
+                    reason => control_character,
+                    max_size => ?MAX_FILE_SIZE
+                },
+                Error
+            ),
+            ?assertEqual(nomatch, binary:match(term_to_binary(Error), <<"do-not-leak">>))
     after
-        ok = logger:remove_handler(HandlerId),
         file:delete(Filename)
-    end.
-
-%% logger handler callback for `file_rejected_log_test'
-log(#{level := Level, msg := {report, #{msg := "secret_file_rejected"} = Report}}, #{
-    config := #{pid := Pid}
-}) ->
-    Pid ! {?MODULE, #{level => Level, report => Report}},
-    ok;
-log(_Event, _Config) ->
-    ok.
-
-receive_report() ->
-    receive
-        {?MODULE, Report} -> Report
-    after 1000 ->
-        error(no_log_event)
     end.
 
 with_max_size(Size, Fun) ->
