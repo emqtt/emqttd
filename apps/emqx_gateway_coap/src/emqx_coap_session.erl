@@ -99,8 +99,18 @@ update_subscription(SubData, #session{observe_manager = OM} = Session) ->
         observe_manager = emqx_coap_observe_res:update_subscription(SubData, OM)
     }.
 
+%% The broker subscriptions of a session belong to the channel process that
+%% made them, and they end with that process. The channel that resumes the
+%% session subscribes again to each topic of the session. A topic in the
+%% session already has the mountpoint.
 -spec resume(emqx_types:clientinfo(), session()) -> session().
-resume(_ClientInfo, Session = #session{}) ->
+resume(#{clientid := ClientId}, Session = #session{observe_manager = OM}) ->
+    maps:foreach(
+        fun(Topic, SubOpts) ->
+            ok = emqx_broker:subscribe(Topic, ClientId, SubOpts)
+        end,
+        emqx_coap_observe_res:subscriptions(OM)
+    ),
     Session.
 
 %%--------------------------------------------------------------------

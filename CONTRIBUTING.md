@@ -274,7 +274,7 @@ follows the OTP version in `.tool-versions`:
 | Branches | OTP |
 |---|---|
 | `dev-58` | 26. Neither feature is available. |
-| `dev-59`, `dev-510`, `dev-60` | 27 |
+| `dev-510`, `dev-60` | 27 |
 | `dev-61` and later | 28 |
 
 When you backport a change to `dev-58`, convert each `-doc` block to a `%%` comment, and convert

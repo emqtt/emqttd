@@ -98,6 +98,7 @@ t_delayed_message(_) ->
             topic = <<"publish">>,
             headers = #{
                 allow_publish := false,
+                delayed_publish_accepted := true,
                 delayed := #{delay := {interval, 1}}
             }
         }},

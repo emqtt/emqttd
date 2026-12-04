@@ -77,6 +77,7 @@
     subscribe/2,
     do_subscribe/2,
     publish/1,
+    publish/2,
     unsubscribe/2,
     do_unsubscribe/2,
     unsubscribe_batch/2,
@@ -610,6 +611,9 @@ do_subscribe(ClientId, TopicTables) ->
     end.
 
 publish(Message) ->
+    publish(Message, #{}).
+
+publish(Message, Opts) ->
     ?EXT_TRACE_CLIENT_PUBLISH(
         ?EXT_TRACE_ATTR(#{
             'client.clientid' => ?EXT_TRACE__HTTP_API_INTERNAL_CLIENTID
@@ -617,7 +621,7 @@ publish(Message) ->
         fun(Msg) ->
             emqx_metrics:inc_msg(Msg),
             ok = ?EXT_TRACE_ADD_ATTRS(emqx_otel_trace:msg_attrs(Msg)),
-            emqx:publish(Msg)
+            emqx_broker:publish(Msg, Opts)
         end,
         [Message]
     ).

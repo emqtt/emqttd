@@ -361,3 +361,110 @@ decode_op(Map) ->
 
 decode_ack(Map) ->
     emqx_cluster_link_mqtt:decode_resp(term_to_binary(Map)).
+
+-define(LIMIT, 1024).
+
+decode_payload_test_() ->
+    Route = #{
+        '$op' => <<"route">>,
+        ?ACTOR => <<"actor">>,
+        ?INCARNATION => 0,
+        ?ROUTES => [{<<"t/#">>, <<"t/#">>}]
+    },
+    Large = binary:copy(<<"x">>, ?LIMIT),
+    Half = binary:copy(<<"x">>, ?LIMIT div 2),
+    [
+        ?_assertEqual({ok, Route}, decode_payload(term_to_binary(Route, [compressed]))),
+        ?_assertEqual({ok, Route}, decode_payload(term_to_binary(Route))),
+        ?_assertMatch(
+            {route_updates, #{actor := <<"actor">>}, [{add, {<<"t/#">>, <<"t/#">>}}]},
+            emqx_cluster_link_mqtt:decode_route_op(term_to_binary(Route, [compressed]))
+        ),
+        ?_assertEqual({ok, Half}, decode_payload(term_to_binary(Half, [compressed]))),
+        ?_assertEqual({error, {payload_too_large, 16#FFFFFFFF}}, decode_payload(declared_huge())),
+        ?_assertMatch({error, {payload_too_large, _}}, decode_payload(term_to_binary(Large))),
+        ?_assertMatch(
+            {error, {payload_too_large, _}},
+            decode_payload(term_to_binary(binary:copy(<<"x">>, 2 * ?LIMIT), [compressed]))
+        ),
+        ?_assertEqual({error, invalid_payload}, decode_payload(<<131, 0, 1, 2>>)),
+        ?_assertEqual({error, invalid_payload}, decode_payload(<<>>)),
+        ?_assertEqual({error, invalid_payload}, decode_payload(<<131, 80, 0, 0, 0, 8, "garbage">>))
+    ].
+
+%% The declared size of a compressed payload is above 32 MB here, where the decoder
+%% checks the inflated size in chunks. The default limit applies.
+decode_payload_inflated_size_test_() ->
+    Declared = 33 * 1024 * 1024,
+    Valid = term_to_binary(binary:copy(<<0>>, Declared), [compressed]),
+    Stream = zlib:compress(binary:copy(<<0>>, 64 * 1024 * 1024)),
+    {timeout, 60, [
+        ?_assertMatch(
+            {ok, <<0, _/binary>>}, emqx_cluster_link_mqtt:decode_payload(Valid, 1 bsl 30)
+        ),
+        ?_assertEqual(
+            {error, declared_size_mismatch},
+            emqx_cluster_link_mqtt:decode_payload(<<131, 80, Declared:32, Stream/binary>>, 1 bsl 30)
+        ),
+        ?_assertEqual(
+            {error, declared_size_mismatch},
+            emqx_cluster_link_mqtt:decode_payload(
+                <<131, 80, Declared:32, (binary:part(Stream, 0, 100))/binary>>, 1 bsl 30
+            )
+        ),
+        ?_assertEqual(
+            {error, malformed_zlib_stream},
+            emqx_cluster_link_mqtt:decode_payload(<<131, 80, Declared:32, "garbage">>, 1 bsl 30)
+        ),
+        ?_assertEqual(
+            {error, malformed_zlib_stream},
+            emqx_cluster_link_mqtt:decode_payload(
+                <<131, 80, Declared:32, (dictionary_stream())/binary>>, 1 bsl 30
+            )
+        )
+    ]}.
+
+%% A zlib stream that needs a preset dictionary to inflate.
+dictionary_stream() ->
+    Z = zlib:open(),
+    try
+        ok = zlib:deflateInit(Z),
+        _ = zlib:deflateSetDictionary(Z, <<"dictionary">>),
+        iolist_to_binary(zlib:deflate(Z, <<"dictionary dictionary">>, finish))
+    after
+        zlib:close(Z)
+    end.
+
+rejected_payloads_test_() ->
+    Rejected = [declared_huge(), <<131, 0, 1, 2>>, <<>>],
+    [
+        [
+            ?_assertMatch({error, _}, emqx_cluster_link_mqtt:decode_forwarded_msg(Payload)),
+            ?_assertEqual(
+                {error, invalid_actor_init_ack}, emqx_cluster_link_mqtt:decode_resp(Payload)
+            ),
+            ?_assertMatch(
+                {error, {invalid_payload, _}}, emqx_cluster_link_mqtt:decode_route_op(Payload)
+            )
+        ]
+     || Payload <- Rejected
+    ].
+
+forwarded_msg_test_() ->
+    Msg = emqx_message:make(<<"client">>, ?QOS_1, <<"t/1">>, <<"payload">>),
+    [
+        ?_assertEqual(
+            Msg, emqx_cluster_link_mqtt:decode_forwarded_msg(term_to_binary(Msg, [compressed]))
+        ),
+        ?_assertEqual(
+            {error, not_a_message},
+            emqx_cluster_link_mqtt:decode_forwarded_msg(term_to_binary({not_a_message}))
+        )
+    ].
+
+decode_payload(Payload) ->
+    emqx_cluster_link_mqtt:decode_payload(Payload, ?LIMIT).
+
+%% A compressed term whose header declares 4 GB, with a stream that inflates to 1 byte.
+declared_huge() ->
+    <<131, 80, 16#FFFFFFFF:32, (zlib:compress(<<"x">>))/binary>>.
