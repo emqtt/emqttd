@@ -174,7 +174,7 @@ defmodule EMQXUmbrella.MixProject do
     end
   end
 
-  def common_dep(:mria), do: {:mria, github: "emqx/mria", tag: "1.1.6", override: true}
+  def common_dep(:mria), do: {:mria, github: "emqx/mria", tag: "1.1.7", override: true}
   def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.18.3", override: true}
   def common_dep(:gproc), do: {:gproc, "1.0.0", override: true}
   def common_dep(:hocon), do: {:hocon, github: "emqx/hocon", tag: "1.0.4", override: true}

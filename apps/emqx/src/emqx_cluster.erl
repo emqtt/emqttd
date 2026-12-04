@@ -15,7 +15,7 @@
     is_single_node_mode/0,
 
     running_core_nodelist/0,
-    pre_join/4
+    pre_join/5
 ]).
 
 %% RPC callback functions
@@ -60,7 +60,7 @@ Special intent `force_kick` bypasses some checks.
 leave(Intent) ->
     classy:kick_node(node(), Intent).
 
-pre_join(_Cluster, _Remote, PeerNode, _Intent) ->
+pre_join(_Cluster, _Remote, PeerNode, _Intent, _Hello) ->
     check_permission(PeerNode).
 
 -spec force_leave(node()) -> ok | ignore | {error, _}.
