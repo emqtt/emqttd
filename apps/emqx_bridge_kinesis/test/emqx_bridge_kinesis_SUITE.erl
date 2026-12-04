@@ -383,12 +383,6 @@ mock_metadata_credentials(Result) ->
 stream_arn(StreamName) ->
     <<"arn:aws:kinesis:us-east-1:000000000000:stream/", StreamName/binary>>.
 
-with_stream_name(TCConfig, StreamName) ->
-    emqx_bridge_v2_testlib:proplist_update(TCConfig, action_config, fun(Old) ->
-        #{<<"parameters">> := Params} = Old,
-        Old#{<<"parameters">> => Params#{<<"stream_name">> => StreamName}}
-    end).
-
 assert_body_contains(Body, Pattern) ->
     Encoded = emqx_utils_json:encode(Body),
     ?assertEqual(match, re:run(Encoded, Pattern, [{capture, none}]), #{body => Body}).
@@ -1319,21 +1313,23 @@ t_metadata_credentials_refresh_failure(_TCConfig) ->
 
 %% Checks that an action can identify the stream by its ARN in `stream_name', both for the
 %% writes and for the health check.
-t_stream_arn(TCConfig0) ->
-    ShardIt = get_shard_iterator(TCConfig0),
-    TCConfig = with_stream_name(TCConfig0, stream_arn(?STREAM_NAME)),
+t_stream_arn(TCConfig) ->
+    ShardIt = get_shard_iterator(TCConfig),
     ok = meck:new(erlcloud_httpc, [passthrough]),
     on_exit(fun() -> meck:unload(erlcloud_httpc) end),
     {201, _} = create_connector_api(TCConfig, #{}),
-    ?assertMatch({201, #{<<"status">> := <<"connected">>}}, create_action_api(TCConfig, #{})),
+    StreamARN = stream_arn(?STREAM_NAME),
+    ?assertMatch(
+        {201, #{<<"status">> := <<"connected">>}},
+        create_action_api(TCConfig, #{~"parameters" => #{~"stream_name" => StreamARN}})
+    ),
     #{topic := Topic} = simple_create_rule_api(TCConfig),
     C = start_client(),
     Payload = <<"payload">>,
     emqtt:publish(C, Topic, Payload, [{qos, 1}]),
-    Record = wait_record(ShardIt, TCConfig0),
+    Record = wait_record(ShardIt, TCConfig),
     Data = proplists:get_value(<<"Data">>, Record),
     ?assertMatch(#{<<"payload">> := Payload}, emqx_utils_json:decode(Data)),
-    StreamARN = stream_arn(?STREAM_NAME),
     Requests = [
         {proplists:get_value("x-amz-target", Headers), emqx_utils_json:decode(Body)}
      || {_Pid, {erlcloud_httpc, request, [_URL, post, Headers, Body | _]}, _Result} <-
@@ -1364,15 +1360,16 @@ t_stream_arn(TCConfig0) ->
     ok.
 
 %% Checks that the action health check reports a stream ARN that does not exist.
-t_stream_arn_unhealthy(TCConfig0) ->
-    TCConfig = with_stream_name(TCConfig0, stream_arn(<<"no_such_stream">>)),
+t_stream_arn_unhealthy(TCConfig) ->
     {201, _} = create_connector_api(TCConfig, #{}),
     ?assertMatch(
         {201, #{
             <<"status">> := <<"disconnected">>,
             <<"status_reason">> := <<"{unhealthy_target,", _/binary>>
         }},
-        create_action_api(TCConfig, #{})
+        create_action_api(TCConfig, #{
+            ~"parameters" => #{~"stream_name" => stream_arn(~"no_such_stream")}
+        })
     ),
     ok.
 
