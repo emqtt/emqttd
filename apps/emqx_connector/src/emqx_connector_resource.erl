@@ -10,6 +10,9 @@
 -include("emqx_connector.hrl").
 -include_lib("emqx/include/emqx_config.hrl").
 
+%% For the existing `binary_to_atom/2` call in this module.
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -export([
     connector_to_resource_type/1,
     resource_id/3,
@@ -24,6 +27,7 @@
     create/5,
     create_dry_run/2,
     create_dry_run/3,
+    check_secret_files/2,
     recreate/5,
     remove/3,
     restart/3,
@@ -228,22 +232,24 @@ create_dry_run(Type, Conf0, Callback) ->
     Conf1 = maps:without([<<"name">>], Conf0),
     RawConf = #{<<"connectors">> => #{TypeBin => #{<<"temp_name">> => Conf1}}},
     try
+        %% In this check a validator can read the file of a `file://` secret.
+        CheckOpts = emqx_schema_secret:validator_opts(),
         CheckedConf1 =
             hocon_tconf:check_plain(
                 emqx_connector_schema,
                 RawConf,
-                #{atom_key => true, required => false}
+                CheckOpts#{atom_key => true, required => false}
             ),
         CheckedConf2 = get_temp_conf(TypeAtom, CheckedConf1),
         CheckedConf = CheckedConf2#{connector_type => TypeBin, connector_name => TmpName},
-        case emqx_connector_ssl:convert_certs(TmpPath, CheckedConf) of
-            {error, Reason} ->
-                {error, Reason};
-            {ok, ConfNew} ->
-                ParseConf = parse_confs(bin(Type), TmpName, ConfNew),
-                emqx_resource:create_dry_run_local(
-                    TmpName, ?MODULE:connector_to_resource_type(Type), ParseConf, Callback
-                )
+        maybe
+            %% Fail before the connector starts when a secret cannot read its file.
+            ok ?= check_secret_files(log_meta(TypeBin, TmpName), CheckedConf2),
+            {ok, ConfNew} ?= emqx_connector_ssl:convert_certs(TmpPath, CheckedConf),
+            ParseConf = parse_confs(bin(Type), TmpName, ConfNew),
+            emqx_resource:create_dry_run_local(
+                TmpName, ?MODULE:connector_to_resource_type(Type), ParseConf, Callback
+            )
         end
     catch
         %% validation errors
@@ -252,6 +258,46 @@ create_dry_run(Type, Conf0, Callback) ->
     after
         _ = file:del_dir_r(emqx_tls_lib:pem_dir(TmpPath))
     end.
+
+log_meta(Type, Name) ->
+    #{config_root => connectors, type => Type, name => Name}.
+
+-doc """
+Check the `file://` secrets in the config of a dry run.
+
+A dry run has a caller that waits for the result. So it fails with an error when a
+secret in `Conf` cannot read its file, instead of running with an empty secret. An
+error log names the files and the alarm is raised, as outside a dry run.
+`node.secret_file_allow_list` decides which files can be read.
+""".
+-spec check_secret_files(map(), map()) -> ok | {error, binary()}.
+check_secret_files(LogMeta, Conf) ->
+    Denied = [
+        Report
+     || Source <- emqx_schema_secret:file_sources(Conf),
+        {error, Report} <- [emqx_schema_secret:check_file_source(Source)]
+    ],
+    lists:foreach(
+        fun(Report) ->
+            ?SLOG(error, maps:merge(LogMeta, Report#{msg => "secret_file_read_denied"}))
+        end,
+        Denied
+    ),
+    case Denied of
+        [] ->
+            ok;
+        _ ->
+            emqx_secret_loader:raise_denied_alarm(),
+            {error, denied_message(Denied)}
+    end.
+
+denied_message(Denied) ->
+    iolist_to_binary(
+        lists:join(<<" ">>, [
+            <<"The 'file://' secret cannot read '", Path/binary, "'. ", Hint/binary>>
+         || #{path := Path, hint := Hint} <- Denied
+        ])
+    ).
 
 get_temp_conf(TypeAtom, CheckedConf) ->
     case CheckedConf of

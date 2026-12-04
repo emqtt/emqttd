@@ -20,7 +20,7 @@
 -module(emqx_secret).
 
 %% API:
--export([wrap/1, wrap_load/1, unwrap/1, term/1]).
+-export([wrap/1, wrap_load/1, wrap_load/2, unwrap/1, term/1]).
 
 -export_type([t/1]).
 
@@ -48,6 +48,16 @@ wrap(Term) ->
 wrap_load(Source) ->
     fun() ->
         apply(?LOADER, load, [Source])
+    end.
+
+%% @doc Like `wrap_load/1', but the secret calls `Loader:load(Source)' when it is unwrapped.
+%% A loader that has rules for the source applies them in that function, for example
+%% rules from the config of the node.
+-spec wrap_load(module(), emqx_secret_loader:source()) -> t(_).
+wrap_load(Loader, Source) ->
+    %% `term/1' takes the last variable of the closure, so `Source' must stay the last one.
+    fun() ->
+        apply(Loader, load, [Source])
     end.
 
 %% @doc Unwrap a secret closure, revealing the secret.

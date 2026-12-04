@@ -6,6 +6,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% Secret loader callback
+-export([load/1]).
+
 wrap_unwrap_test() ->
     ?assertEqual(
         42,
@@ -17,6 +20,17 @@ unwrap_immediate_test() ->
         42,
         emqx_secret:unwrap(42)
     ).
+
+%% With a loader module, the secret calls `load/1' of that module when it is unwrapped.
+wrap_load_with_loader_test() ->
+    Source = {file, <<"file:///no/such/file">>},
+    Secret = emqx_secret:wrap_load(?MODULE, Source),
+    ?assertEqual(Source, emqx_secret:term(Secret)),
+    ?assertEqual({loaded, Source}, emqx_secret:unwrap(Secret)).
+
+%% The loader function of `wrap_load_with_loader_test/0'.
+load(Source) ->
+    {loaded, Source}.
 
 wrap_unwrap_load_test_() ->
     Secret = <<"foobaz">>,

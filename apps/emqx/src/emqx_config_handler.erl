@@ -367,7 +367,12 @@ check_and_save_configs(ConfInfo, NewRawConf, OverrideConf, Opts) ->
     } = ConfInfo,
     Schema = schema(SchemaModule, ConfKeyPath),
     Kind = maps:get(kind, ClusterRPCOpts, ?KIND_INITIATE),
-    CheckOpts = check_opts(ConfInfo#conf_info.namespace, Kind),
+    %% In this check a validator can read the file of a `file://` secret, but only for
+    %% the part of the root that is updated. The check itself is for the whole root.
+    CheckOpts = maps:merge(
+        check_opts(ConfInfo#conf_info.namespace, Kind),
+        emqx_schema_secret:validator_opts(ConfKeyPath)
+    ),
     {AppEnvs, NewConf} = emqx_config:check_config(Schema, NewRawConf, CheckOpts),
     OldConf = get_root(ConfKeyPath, ConfInfo#conf_info.namespace),
     PostUpCtx = #{old_conf => OldConf, new_conf => NewConf, app_envs => AppEnvs},

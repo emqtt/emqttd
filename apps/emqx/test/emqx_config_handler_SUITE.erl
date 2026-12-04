@@ -123,6 +123,8 @@ get_config(TCConfig, KeyPath) when is_list(TCConfig) ->
 remove_config(TCConfig, KeyPath) ->
     emqx:remove_config(KeyPath, update_config_opts(TCConfig)).
 
+pre_config_update([secret_file_test | _], UpdateReq, _RawConf, _) ->
+    {ok, UpdateReq};
 pre_config_update([sysmon], UpdateReq, _RawConf, ExtraContext) ->
     ets:insert(?pre_post_table, {pre, #{extra_context => ExtraContext}}),
     {ok, UpdateReq};
@@ -157,6 +159,8 @@ propagated_pre_config_update(_ConfKeyPath, _UpdateReq, _RawConf, ExtraContext) -
     ets:insert(?pre_post_table, {propagated_pre, #{extra_context => ExtraContext}}),
     ok.
 
+post_config_update([secret_file_test | _], _UpdateReq, _NewConf, _OldConf, _AppEnvs, _) ->
+    ok;
 post_config_update(
     [sysmon], _UpdateReq, _NewConf, _OldConf, _AppEnvs, ExtraContext
 ) ->
@@ -192,6 +196,23 @@ propagated_post_config_update(
     _ConfKeyPath, _UpdateReq, _NewConf, _OldConf, _AppEnvs, ExtraContext
 ) ->
     ets:insert(?pre_post_table, {propagated_post, #{extra_context => ExtraContext}}),
+    ok.
+
+%% The schema of `t_secret_file'. The validator records what it gets for each secret.
+roots() ->
+    [{secret_file_test, hoconsc:mk(hoconsc:ref(?MODULE, secret_file_test), #{})}].
+
+fields(secret_file_test) ->
+    [
+        {a, hoconsc:mk(hoconsc:ref(?MODULE, secret_file_entry), #{})},
+        {b, hoconsc:mk(hoconsc:ref(?MODULE, secret_file_entry), #{})}
+    ];
+fields(secret_file_entry) ->
+    [{secret, emqx_schema_secret:mk(#{validator => fun ?MODULE:validate_test_secret/2})}].
+
+validate_test_secret(Secret, #{stack := [_Secret, Entry | _]} = Opts) ->
+    Result = emqx_schema_secret:unwrap_in_validator(Secret, Opts),
+    ets:insert(?pre_post_table, {{validator_secret, emqx_utils_conv:bin(Entry)}, Result}),
     ok.
 
 wait_for_new_pid() ->
@@ -413,6 +434,54 @@ t_check_failed(TCConfig) when is_list(TCConfig) ->
     New = get_raw_config(TCConfig, KeyPath),
     ?assertEqual(Origin, New),
     ok.
+
+%% In the check of a config update, a validator can read the file of a `file://' secret,
+%% but only for the part of the root that is updated.
+t_secret_file() ->
+    [{matrix, true}].
+t_secret_file(matrix) ->
+    [[?global]];
+t_secret_file(TCConfig) when is_list(TCConfig) ->
+    Dir = ?config(priv_dir, TCConfig),
+    [FileA, FileB] = Files = [filename:join(Dir, Name) || Name <- ["secret-a", "secret-b"]],
+    lists:foreach(fun(File) -> ok = file:write_file(File, <<"secret">>) end, Files),
+    Entry = fun(File) -> #{<<"secret">> => iolist_to_binary(["file://", File])} end,
+    ok = add_handler([secret_file_test], ?MODULE),
+    ok = add_handler([secret_file_test, a], ?MODULE),
+    on_exit(fun() -> emqx_config:erase(secret_file_test) end),
+    Update = fun(KeyPath, Req) ->
+        ets:delete_all_objects(?pre_post_table),
+        Reads = emqx_common_test_helpers:file_reads(fun() ->
+            {ok, _} = emqx_config_handler:update_config(
+                ?MODULE, KeyPath, {{update, Req}, #{persistent => false}}
+            )
+        end),
+        Validated = [V || {{validator_secret, _}, _} = V <- ets:tab2list(?pre_post_table)],
+        {lists:sort(Validated), lists:sort([F || F <- Reads, lists:member(F, Files)])}
+    end,
+    %% An update of the root: each secret is under the updated path.
+    ?assertEqual(
+        {
+            [
+                {{validator_secret, <<"a">>}, {value, <<"secret">>}},
+                {{validator_secret, <<"b">>}, {value, <<"secret">>}}
+            ],
+            [FileA, FileB]
+        },
+        Update([secret_file_test], #{<<"a">> => Entry(FileA), <<"b">> => Entry(FileB)})
+    ),
+    %% An update of one entry: the check is for the root, and the file of the other
+    %% entry is not read.
+    ?assertEqual(
+        {
+            [
+                {{validator_secret, <<"a">>}, {value, <<"secret">>}},
+                {{validator_secret, <<"b">>}, file}
+            ],
+            [FileA]
+        },
+        Update([secret_file_test, a], Entry(FileA))
+    ).
 
 t_stop(_Config) ->
     OldPid = erlang:whereis(emqx_config_handler),
