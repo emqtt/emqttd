@@ -292,15 +292,14 @@ monitor_access(Id, DurationMs) when is_integer(DurationMs), DurationMs > 0 ->
 
 esockd_listener_ref(Id) ->
     maybe
-        {ok, #{type := TypeBin}} ?= parse_listener_id_without_atom(Id),
-        ok ?= check_esockd_listener_type(TypeBin),
-        {ok, #{type := Type, name := Name}} = parse_listener_id(Id),
+        {ok, #{type := Type, name := Name}} ?= parse_listener_id(Id),
+        ok ?= check_esockd_listener_type(Type),
         #{bind := Bind} ?= emqx_config:get([listeners, Type, Name], {error, not_found}),
         {ok, {listener_id(Type, Name), emqx_default_address:listen_on(mqtt, Bind)}}
     end.
 
-check_esockd_listener_type(<<"tcp">>) -> ok;
-check_esockd_listener_type(<<"ssl">>) -> ok;
+check_esockd_listener_type(tcp) -> ok;
+check_esockd_listener_type(ssl) -> ok;
 check_esockd_listener_type(_) -> {error, not_support}.
 
 %% The worker is not linked: it removes the handler also when the caller is
@@ -1268,7 +1267,8 @@ listener_id_part_to_binary(Value) when is_atom(Value) ->
 listener_id_part_to_binary(Value) when is_list(Value) ->
     unicode:characters_to_binary(Value).
 
--spec parse_listener_id(listener_id()) -> {ok, #{type => atom(), name => atom()}} | {error, term()}.
+-spec parse_listener_id(listener_id() | unicode:chardata()) ->
+    {ok, #{type => atom(), name => atom()}} | {error, term()}.
 parse_listener_id(Id) ->
     case parse_listener_id_without_atom(Id) of
         {ok, #{type := Type, name := Name}} ->
