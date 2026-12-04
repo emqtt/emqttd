@@ -15,7 +15,9 @@ here keep what is needed to find the failing clause and drop the data:
 - a binary or a bitstring becomes `<<"...(N bytes)">>`;
 - a printable string becomes `"...(N chars)"`;
 - a list, a tuple or a map nested deeper than 4 levels becomes `'...'`;
-- a list, a tuple or a map keeps at most 16 elements, followed by `'...'`.
+- a list or a tuple keeps at most 16 elements, followed by `"...N"`, where N
+  is the number of elements that are left out;
+- a map keeps at most 16 entries, followed by `'...' => '...'`.
 
 A map key is treated like a value. Keys that become equal are merged.
 """.
@@ -54,14 +56,13 @@ A primary `logger` filter for the crash report that `proc_lib` writes when a
 process ends with an exception. It changes two fields of the report and
 passes on every other log event untouched:
 
-- `messages`, the pending messages of the process, becomes a map from a
-  message kind to the number of pending messages of that kind. The field
-  `message_queue_len` still gives the total;
-- `dictionary`, the process dictionary, is reduced by `term/1`.
+- `messages`, the pending messages of the process;
+- `dictionary`, the process dictionary.
 
-The kind of a message is the message itself when it is an atom, its first
-element when it is a tuple that starts with an atom, and `other` in all other
-cases.
+Both are lists, and both are reduced like any other list: the first 16
+elements stay, each one reduced by `term/1`, and `"...N"` stands for the N
+elements after them. The field `message_queue_len` still gives the number of
+pending messages.
 
 The exception in `error_info` stays as it is: for most processes the reason
 is needed in full to find the cause. A process whose exception can hold
@@ -83,24 +84,12 @@ crash_report_filter(
 crash_report_filter(_Event, _Arg) ->
     ignore.
 
-crasher([{messages, Messages} | Rest]) when is_list(Messages) ->
-    [{messages, count_messages(Messages, #{})} | crasher(Rest)];
-crasher([{dictionary, Dictionary} | Rest]) ->
-    [{dictionary, term(Dictionary)} | crasher(Rest)];
+crasher([{Key, List} | Rest]) when Key =:= messages; Key =:= dictionary ->
+    [{Key, scrub_list(List)} | crasher(Rest)];
 crasher([Item | Rest]) ->
     [Item | crasher(Rest)];
 crasher(End) ->
     End.
-
-count_messages([Message | Rest], Counts) ->
-    Kind = message_kind(Message),
-    count_messages(Rest, maps:update_with(Kind, fun(N) -> N + 1 end, 1, Counts));
-count_messages(_End, Counts) ->
-    Counts.
-
-message_kind(Message) when is_atom(Message) -> Message;
-message_kind(Message) when is_atom(element(1, Message)) -> element(1, Message);
-message_kind(_Message) -> other.
 
 frame({M, F, Args, Location}) when is_atom(M), is_atom(F), is_list(Args), is_list(Location) ->
     {M, F, [term(Arg) || Arg <- Args], location(Location)};
@@ -138,14 +127,22 @@ scrub(T, D) when is_tuple(T) ->
 scrub(T, D) when is_map(T) ->
     scrub_map(maps:next(maps:iterator(T, ordered)), D - 1, ?WIDTH, #{}).
 
+scrub_list(List) ->
+    scrub_list(List, ?DEPTH, ?WIDTH).
+
 scrub_list([], _D, _N) ->
     [];
-scrub_list(_More, _D, 0) ->
-    ['...'];
+scrub_list(More, _D, 0) ->
+    ["..." ++ integer_to_list(count(More, 0))];
 scrub_list([H | T], D, N) ->
     [scrub(H, D) | scrub_list(T, D, N - 1)];
 scrub_list(ImproperTail, D, _N) ->
     scrub(ImproperTail, D).
+
+%% Like `length/1`, for a list that can be improper.
+count([_ | T], N) -> count(T, N + 1);
+count([], N) -> N;
+count(_ImproperTail, N) -> N + 1.
 
 scrub_map(none, _D, _N, Acc) ->
     Acc;

@@ -56,18 +56,24 @@ depth_test() ->
 width_test() ->
     Seq = lists:seq(2000001, 2000020),
     Kept = lists:seq(2000001, 2000016),
-    ?assertEqual(Kept ++ ['...'], emqx_utils_scrub:term(Seq)),
+    %% The last element tells how many elements are left out.
+    ?assertEqual(Kept ++ ["...4"], emqx_utils_scrub:term(Seq)),
     ?assertEqual(
-        list_to_tuple(Kept ++ ['...']),
+        list_to_tuple(Kept ++ ["...4"]),
         emqx_utils_scrub:term(list_to_tuple(Seq))
     ),
+    ?assertEqual(Kept, emqx_utils_scrub:term(Kept)),
     ?assertEqual(
         (maps:from_keys(Kept, true))#{'...' => '...'},
         emqx_utils_scrub:term(maps:from_keys(Seq, true))
     ).
 
 improper_list_test() ->
-    ?assertEqual([a | <<"...(14 bytes)">>], emqx_utils_scrub:term([a | ?SECRET])).
+    ?assertEqual([a | <<"...(14 bytes)">>], emqx_utils_scrub:term([a | ?SECRET])),
+    %% The improper tail counts as one element.
+    Kept = lists:seq(2000001, 2000016),
+    ?assertEqual(Kept ++ ["...1"], emqx_utils_scrub:term(Kept ++ ?SECRET)),
+    ?assertEqual(Kept ++ ["...3"], emqx_utils_scrub:term(Kept ++ [a, b | ?SECRET])).
 
 stacktrace_test() ->
     Stacktrace = [
@@ -112,22 +118,17 @@ real_exception_test() ->
     end.
 
 crash_report_filter_test() ->
-    Event = fun(Crasher) ->
-        Report = #{label => {proc_lib, crash}, report => [Crasher, [{neighbour, [{pid, self()}]}]]},
-        #{level => error, msg => {report, Report}, meta => #{pid => self()}}
-    end,
+    Ref = make_ref(),
     Filtered = emqx_utils_scrub:crash_report_filter(
-        Event([
+        crash_event([
             {pid, self()},
             {error_info, {error, {badmatch, ?SECRET}, []}},
-            {message_queue_len, 7},
+            {message_queue_len, 5},
             {messages, [
-                {deliver, <<"t">>, ?SECRET},
-                {timeout, make_ref(), keepalive},
-                {deliver, <<"t">>, ?SECRET},
+                {deliver, <<"t">>, {message, #{payload => ?SECRET}}},
+                {timeout, Ref, keepalive},
                 stop,
                 {<<"not an atom">>, ?SECRET},
-                {},
                 ?SECRET
             ]},
             {links, []},
@@ -137,12 +138,18 @@ crash_report_filter_test() ->
         []
     ),
     ?assertEqual(
-        Event([
+        crash_event([
             {pid, self()},
             %% The exception is not the business of the filter.
             {error_info, {error, {badmatch, ?SECRET}, []}},
-            {message_queue_len, 7},
-            {messages, #{deliver => 2, timeout => 1, stop => 1, other => 3}},
+            {message_queue_len, 5},
+            {messages, [
+                {deliver, <<"...(1 bytes)">>, {message, #{payload => <<"...(14 bytes)">>}}},
+                {timeout, Ref, keepalive},
+                stop,
+                {<<"...(11 bytes)">>, <<"...(14 bytes)">>},
+                <<"...(14 bytes)">>
+            ]},
             {links, []},
             {dictionary, [
                 {{cache, <<"...(14 bytes)">>}, allow},
@@ -153,25 +160,43 @@ crash_report_filter_test() ->
         ]),
         Filtered
     ),
-    %% A second pass keeps the counts.
-    #{msg := {report, #{report := [Crasher | _]} = Report}} =
-        emqx_utils_scrub:crash_report_filter(Filtered, []),
-    ?assertEqual(
-        #{deliver => 2, timeout => 1, stop => 1, other => 3},
-        proplists:get_value(messages, Crasher)
-    ),
     %% The report callback of `proc_lib` accepts the changed report.
+    #{msg := {report, Report}} = Filtered,
     Print = fun(Config) -> unicode:characters_to_binary(proc_lib:report_cb(Report, Config)) end,
     Unlimited = #{depth => unlimited, chars_limit => unlimited},
     lists:foreach(
         fun(Config) ->
             Printed = Print(Config),
-            ?assertNotEqual(nomatch, binary:match(Printed, <<"messages: #{">>), Printed),
-            ?assertNotEqual(nomatch, binary:match(Printed, <<"message_queue_len: 7">>), Printed)
+            ?assertNotEqual(nomatch, binary:match(Printed, <<"messages: [{deliver,">>), Printed),
+            ?assertNotEqual(nomatch, binary:match(Printed, <<"message_queue_len: 5">>), Printed)
         end,
         [Unlimited#{single_line => true}, Unlimited#{single_line => false}]
     ),
     ?assertMatch(<<_/binary>>, Print(#{depth => 10, chars_limit => 200, single_line => true})).
+
+%% A long mailbox and a long dictionary keep 16 elements each,
+%% and the number of the elements after them.
+crash_report_filter_long_list_test() ->
+    Messages = [{deliver, <<"t">>, {N, ?SECRET}} || N <- lists:seq(1, 1000)],
+    Dictionary = [{{key, N}, ?SECRET} || N <- lists:seq(1, 20)],
+    #{msg := {report, #{report := [Crasher, _]}}} =
+        emqx_utils_scrub:crash_report_filter(
+            crash_event([
+                {message_queue_len, 1000}, {messages, Messages}, {dictionary, Dictionary}
+            ]),
+            []
+        ),
+    ?assertEqual(
+        [{deliver, <<"...(1 bytes)">>, {N, <<"...(14 bytes)">>}} || N <- lists:seq(1, 16)] ++
+            ["...984"],
+        proplists:get_value(messages, Crasher)
+    ),
+    ?assertEqual(
+        [{{key, N}, <<"...(14 bytes)">>} || N <- lists:seq(1, 16)] ++ ["...4"],
+        proplists:get_value(dictionary, Crasher)
+    ),
+    ?assertEqual(1000, proplists:get_value(message_queue_len, Crasher)),
+    assert_no_secret(Crasher).
 
 crash_report_filter_other_event_test() ->
     Filter = fun(Msg) ->
@@ -200,9 +225,13 @@ crash_report_filter_odd_report_test() ->
         Filter([[{messages, not_a_list}, {dictionary, 1} | tail]])
     ),
     ?assertEqual(
-        Event([[{messages, #{a => 1, other => 1}}]]),
+        Event([[{messages, [a, <<"...(1 bytes)">> | c]}]]),
         Filter([[{messages, [a, <<"b">> | c]}]])
     ).
+
+crash_event(Crasher) ->
+    Report = #{label => {proc_lib, crash}, report => [Crasher, [{neighbour, [{pid, self()}]}]]},
+    #{level => error, msg => {report, Report}, meta => #{pid => self()}}.
 
 assert_no_secret(Term) ->
     Printed = iolist_to_binary(io_lib:format("~0p", [Term])),
