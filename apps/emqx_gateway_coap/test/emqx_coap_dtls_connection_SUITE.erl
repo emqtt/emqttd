@@ -817,6 +817,8 @@ t_token_resume_without_handover_drops_subscriptions(_Config) ->
         emqx_coap_channel,
         handle_call,
         fun
+            ({takeover, 'end', _Owner}, _From, _Channel) ->
+                meck:exception(exit, {shutdown, handover_failed});
             ({takeover, 'end'}, _From, _Channel) ->
                 meck:exception(exit, {shutdown, handover_failed});
             (Req, From, Channel) ->
@@ -831,6 +833,7 @@ t_token_resume_without_handover_drops_subscriptions(_Config) ->
         wait_until(fun() -> emqx_broker:subscribers(Topic) =:= [] end)
     after
         meck:unload(emqx_coap_channel),
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
         _ = catch ssl:close(Sock2),
         er_coap_channel:close(Channel1),
         er_coap_dtls_socket:close(Sock1)
