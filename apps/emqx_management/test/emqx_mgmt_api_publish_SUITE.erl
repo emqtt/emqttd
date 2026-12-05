@@ -25,13 +25,7 @@ all() ->
     ].
 
 groups() ->
-    Delayed = [
-        t_delayed_publish,
-        t_transformed_delayed_publish,
-        t_transformed_delayed_publish_hardened,
-        t_delayed_hardened_delivery,
-        t_transformed_mqtt_delayed_publish
-    ],
+    Delayed = [t_delayed_publish, t_transformed_delayed_publish],
     Tcs = emqx_common_test_helpers:all(?MODULE) -- Delayed,
     [
         {persistence_enabled, Tcs},
@@ -509,12 +503,6 @@ t_delayed_publish(Config) when is_list(Config) ->
     Request = #{topic => <<"$delayed/60/test">>, payload => <<"queued">>},
     Clear = Request#{retain => true, payload => <<>>},
     Error = delayed_rejection(),
-    ?assertMatch(
-        {400, #{<<"reason_code">> := ?RC_TOPIC_NAME_INVALID}},
-        emqx_mgmt_api_test_util:simple_request(post, Publish, Request#{
-            topic => <<"$delayed/no/test">>
-        })
-    ),
     ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Clear)),
     ?assertMatch(
         {200, #{<<"id">> := _}},
@@ -533,114 +521,42 @@ t_delayed_publish(Config) when is_list(Config) ->
         emqx_mgmt_api_test_util:simple_request(post, Publish, Request)
     ).
 
--doc "A transformation to a delayed topic does not schedule a message in 6.3.".
+-doc "Report queue admission for HTTP messages transformed to a delayed topic.".
 t_transformed_delayed_publish({init, Config}) ->
     Config;
 t_transformed_delayed_publish({'end', _Config}) ->
-    {ok, _} = emqx_message_transformation:delete(<<"to_delayed">>),
-    ok = emqx_delayed:clear_all();
+    ok;
 t_transformed_delayed_publish(Config) when is_list(Config) ->
     Publish = emqx_mgmt_api_test_util:api_path(["publish"]),
+    Bulk = emqx_mgmt_api_test_util:api_path(["publish", "bulk"]),
     Transform = emqx_mgmt_api_test_util:api_path(["message_transformations"]),
+    Delayed = emqx_mgmt_api_test_util:api_path(["mqtt", "delayed", "messages"]),
     Input = <<"api/delayed/input">>,
+    Target = <<"api/delayed/target">>,
     {201, _} = emqx_mgmt_api_test_util:simple_request(post, Transform, #{
         name => <<"to_delayed">>,
         topics => [Input],
         failure_action => drop,
-        operations => [#{key => <<"topic">>, value => <<"'$delayed/60/api/delayed/target'">>}]
+        operations => [#{key => <<"topic">>, value => <<"'$delayed/60/", Target/binary, "'">>}]
     }),
+    Request = #{topic => Input, payload => <<"queued">>},
     ?assertMatch(
-        {202, #{<<"reason_code">> := ?RC_NO_MATCHING_SUBSCRIBERS}},
-        emqx_mgmt_api_test_util:simple_request(post, Publish, #{
-            topic => Input, payload => <<"payload">>
-        })
+        {200, #{<<"id">> := _}}, emqx_mgmt_api_test_util:simple_request(post, Publish, Request)
     ),
-    ?assertEqual(0, emqx_delayed:delayed_count()).
-
-t_transformed_delayed_publish_hardened({init, Config}) ->
-    emqx_common_test_helpers:set_security_profile("hardened"),
-    Config;
-t_transformed_delayed_publish_hardened({'end', Config}) ->
-    try
-        t_transformed_delayed_publish({'end', Config})
-    after
-        emqx_common_test_helpers:clear_security_profile()
-    end;
-t_transformed_delayed_publish_hardened(Config) when is_list(Config) ->
-    t_transformed_delayed_publish(Config).
-
-t_delayed_hardened_delivery({init, Config}) ->
-    Config;
-t_delayed_hardened_delivery({'end', _Config}) ->
-    emqx_common_test_helpers:clear_security_profile(),
-    ok = emqx_hooks:del('client.authorize', {?MODULE, deny_publish_authorization}),
-    ok = emqx_hooks:del('message.ingress', {?MODULE, reject_ingress}),
-    ok = emqx_delayed:clear_all();
-t_delayed_hardened_delivery(Config) when is_list(Config) ->
-    Target = <<"http/delayed/hardened/target">>,
-    {ok, Client} = emqtt:start_link(#{clientid => <<"hardened-http-subscriber">>}),
-    try
-        {ok, _} = emqtt:connect(Client),
-        {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(Client, Target, 1),
-        emqx_common_test_helpers:set_security_profile("hardened"),
-        ok = emqx_hooks:put(
-            'client.authorize', {?MODULE, deny_publish_authorization, []}, ?HP_HIGHEST
-        ),
-        ok = emqx_hooks:put('message.ingress', {?MODULE, reject_ingress, []}, ?HP_HIGHEST),
-        Publish = emqx_mgmt_api_test_util:api_path(["publish"]),
-        lists:foreach(
-            fun(Topic) ->
-                ?assertMatch(
-                    {200, #{<<"id">> := _}},
-                    emqx_mgmt_api_test_util:simple_request(post, Publish, #{
-                        topic => Topic, payload => <<"payload">>, qos => 1
-                    })
-                ),
-                receive
-                    {publish, #{topic := Target, payload := <<"payload">>}} -> ok
-                after 5000 ->
-                    ct:fail(hardened_http_message_not_delivered)
-                end
-            end,
-            [Target, <<"$delayed/0/", Target/binary>>]
-        )
-    after
-        emqtt:stop(Client)
-    end.
-
-deny_publish_authorization(_Client, _Action, _Topic, _Result) ->
-    {stop, #{result => deny, from => test}}.
-
-reject_ingress(_Context, _Message) ->
-    {stop, {error, ingress_should_not_run}}.
-
-t_transformed_mqtt_delayed_publish({init, Config}) ->
-    Config;
-t_transformed_mqtt_delayed_publish({'end', _Config}) ->
-    emqx_common_test_helpers:clear_security_profile(),
-    {ok, _} = emqx_message_transformation:delete(<<"mqtt_to_delayed">>),
-    ok = emqx_delayed:clear_all();
-t_transformed_mqtt_delayed_publish(Config) when is_list(Config) ->
-    Input = <<"mqtt/delayed/input">>,
-    Transform = emqx_mgmt_api_test_util:api_path(["message_transformations"]),
-    {201, _} = emqx_mgmt_api_test_util:simple_request(post, Transform, #{
-        name => <<"mqtt_to_delayed">>,
-        topics => [Input],
-        failure_action => drop,
-        operations => [#{key => <<"topic">>, value => <<"'$delayed/60/mqtt/delayed/target'">>}]
-    }),
-    emqx_common_test_helpers:set_security_profile("legacy"),
-    {ok, Client} = emqtt:start_link(#{clientid => <<"transformed-delay-client">>}),
-    try
-        {ok, _} = emqtt:connect(Client),
-        {ok, _} = emqtt:publish(Client, Input, <<"payload">>, 1),
-        ?assertEqual(0, emqx_delayed:delayed_count()),
-        emqx_common_test_helpers:set_security_profile("hardened"),
-        {ok, _} = emqtt:publish(Client, Input, <<"payload">>, 1),
-        ?assertEqual(0, emqx_delayed:delayed_count())
-    after
-        emqtt:stop(Client)
-    end.
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"topic">> := Target}]}},
+        emqx_mgmt_api_test_util:simple_request(get, Delayed, [])
+    ),
+    Error = delayed_rejection(),
+    Clear = Request#{retain => true, payload => <<>>},
+    ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Clear)),
+    ?assertEqual(1, emqx_delayed:delayed_count()),
+    ?assertMatch(
+        {406, [#{<<"id">> := _}, Error]},
+        emqx_mgmt_api_test_util:simple_request(post, Bulk, [Request, Request])
+    ),
+    ?assertEqual(2, emqx_delayed:delayed_count()),
+    ?assertEqual({406, Error}, emqx_mgmt_api_test_util:simple_request(post, Publish, Request)).
 
 delayed_rejection() ->
     #{

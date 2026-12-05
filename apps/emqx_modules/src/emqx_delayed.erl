@@ -104,7 +104,6 @@
 -define(MAX_INTERVAL, 42949670).
 -define(FORMAT_FUN, {?MODULE, format_delayed}).
 -define(DELAYED_HEADER, delayed).
--define(DELAYED_HTTP_PUBLISH, '$delayed_http_publish').
 -define(NOW, erlang:system_time(milli_seconds)).
 
 -ifndef(TEST).
@@ -142,7 +141,6 @@ on_message_ingress(
         {ok, Delay, Topic} ->
             Delayed = #{
                 delay => Delay,
-                original_topic => Msg#message.topic,
                 authz_context => emqx_authz_context:make_persist(AuthzContext)
             },
             NMsg = emqx_message:set_header(?DELAYED_HEADER, Delayed, Msg#message{topic = Topic}),
@@ -154,32 +152,20 @@ on_message_ingress(_Ctx, Msg) ->
     {ok, Msg}.
 
 on_message_publish(
-    Msg0 = #message{
-        topic = <<"$delayed/", Data/binary>>,
-        headers = #{?DELAYED_HTTP_PUBLISH := true}
+    Msg = #message{
+        topic = Topic,
+        headers = #{?DELAYED_HEADER := _, allow_publish := false},
+        from = From
     }
 ) ->
-    Msg = emqx_message:remove_header(?DELAYED_HTTP_PUBLISH, Msg0),
-    case parse_delayed_topic(Data) of
-        {ok, Delay, Topic} ->
-            Delayed = #{
-                delay => Delay,
-                original_topic => Msg#message.topic,
-                trusted_http_publish => true
-            },
-            on_message_publish(
-                emqx_message:set_header(?DELAYED_HEADER, Delayed, Msg#message{topic = Topic})
-            );
-        {error, invalid_topic_name} ->
-            {stop,
-                emqx_message:set_headers(
-                    #{allow_publish => false, delayed_invalid_topic => true}, Msg
-                )}
-    end;
-on_message_publish(
-    Msg = #message{headers = #{?DELAYED_HEADER := _, allow_publish := false}}
-) ->
-    reject_delayed_publish(Msg);
+    ?SLOG(info, #{
+        msg => "delayed_publish_rejected",
+        reason =>
+            "A publish hook blocked this message before the broker could queue it for delayed delivery.",
+        topic => Topic,
+        from => From
+    }),
+    {stop, emqx_message:set_header(delayed_publish_rejected, true, Msg)};
 on_message_publish(
     Msg = #message{
         id = Id,
@@ -187,28 +173,21 @@ on_message_publish(
         timestamp = Ts
     }
 ) ->
-    case is_blocked_retained_clear(Msg) of
-        true ->
-            reject_delayed_publish(Msg);
-        false ->
-            Result =
-                case delayed_publish_at(Delay, Ts) of
-                    {ok, PubAt, Delayed} ->
-                        case
-                            store(#delayed_message{key = {PubAt, Id}, delayed = Delayed, msg = Msg})
-                        of
-                            ok ->
-                                delayed_publish_accepted;
-                            {error, Error} ->
-                                ?SLOG(error, #{msg => "store_delayed_message_fail", error => Error}),
-                                delayed_publish_rejected
-                        end;
-                    error ->
-                        ?SLOG(error, #{msg => "invalid_delayed_message_metadata"}),
+    Result =
+        case delayed_publish_at(Delay, Ts) of
+            {ok, PubAt, Delayed} ->
+                case store(#delayed_message{key = {PubAt, Id}, delayed = Delayed, msg = Msg}) of
+                    ok ->
+                        delayed_publish_accepted;
+                    {error, Error} ->
+                        ?SLOG(error, #{msg => "store_delayed_message_fail", error => Error}),
                         delayed_publish_rejected
-                end,
-            {stop, emqx_message:set_headers(#{allow_publish => false, Result => true}, Msg)}
-    end;
+                end;
+            error ->
+                ?SLOG(error, #{msg => "invalid_delayed_message_metadata"}),
+                delayed_publish_rejected
+        end,
+    {stop, emqx_message:set_headers(#{allow_publish => false, Result => true}, Msg)};
 on_message_publish(Msg = #message{headers = #{?DELAYED_HEADER := _Invalid}}) ->
     ?SLOG(error, #{msg => "invalid_delayed_message_metadata"}),
     {stop,
@@ -217,30 +196,6 @@ on_message_publish(Msg = #message{headers = #{?DELAYED_HEADER := _Invalid}}) ->
         )};
 on_message_publish(Msg) ->
     {ok, Msg}.
-
-is_blocked_retained_clear(#message{flags = #{retain := true}, payload = <<>>}) ->
-    emqx:get_config([retainer, enable], false) andalso
-        emqx:get_config([retainer, stop_publish_clear_msg], false);
-is_blocked_retained_clear(_) ->
-    false.
-
-reject_delayed_publish(Msg = #message{topic = Topic, from = From, headers = Headers}) ->
-    OriginalTopic =
-        case maps:get(?DELAYED_HEADER, Headers, undefined) of
-            Delayed when is_map(Delayed) -> maps:get(original_topic, Delayed, Topic);
-            _ -> Topic
-        end,
-    ?SLOG(info, #{
-        msg => "delayed_publish_rejected",
-        reason =>
-            "A publish hook blocked this message before the broker could queue it for delayed delivery.",
-        topic => OriginalTopic,
-        from => From
-    }),
-    {stop,
-        emqx_message:set_headers(
-            #{allow_publish => false, delayed_publish_rejected => true}, Msg
-        )}.
 
 parse_delayed_topic(Data) ->
     case binary:split(Data, <<"/">>) of
@@ -585,12 +540,6 @@ do_publish(Key = {Ts, _Id}, Now, Acc) when Ts =< Now ->
     end,
     do_publish(mnesia:dirty_next(?TAB, Key), Now, [Key | Acc]).
 
-%% HTTP API publishes have already passed API authentication and scope checks;
-%% they have no MQTT client whose authorization or ban status can be rechecked.
-publish_delayed_message(
-    Msg = #message{headers = #{?DELAYED_HEADER := #{trusted_http_publish := true}}}
-) ->
-    emqx:publish(remove_delayed_header(Msg));
 publish_delayed_message(Msg = #message{from = ClientId, topic = Topic, qos = Qos}) ->
     case emqx_security_profile:policy(delayed_publish_reauthorization) of
         false ->
