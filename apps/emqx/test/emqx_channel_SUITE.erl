@@ -590,6 +590,27 @@ t_handle_in_re_auth(_) ->
             ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Properties), Channel2
         ).
 
+-doc """
+When re-authentication renders a mountpoint that the check refuses, the client is
+disconnected, and the channel keeps the mountpoint that it got at connect.
+""".
+t_handle_in_re_auth_refused_mountpoint(_) ->
+    Properties = #{
+        'Authentication-Method' => <<"auth_method">>,
+        'Authentication-Data' => <<"auth_data">>
+    },
+    %% The client ID `${username}` rendered into the mountpoint `${clientid}/` at connect.
+    MountPoint = <<"${username}/">>,
+    ClientInfo = clientinfo(#{
+        clientid => <<"${username}">>, username => <<"+">>, mountpoint => MountPoint
+    }),
+    Channel1 = channel(ClientInfo, #{conn_state => connected}),
+    ConnInfo = emqx_channel:info(conninfo, Channel1),
+    Channel2 = emqx_channel:set_field(conninfo, ConnInfo#{conn_props => Properties}, Channel1),
+    {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}], Channel3} =
+        emqx_channel:handle_in(?AUTH_PACKET(?RC_RE_AUTHENTICATE, Properties), Channel2),
+    ?assertMatch(#{mountpoint := MountPoint}, emqx_channel:info(clientinfo, Channel3)).
+
 t_handle_in_qos0_publish(_) ->
     ok = meck:expect(emqx_broker, publish2, fun(Msg) -> {ok, [], Msg} end),
     Channel = channel(#{conn_state => connected}),

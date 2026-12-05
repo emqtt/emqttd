@@ -768,6 +768,17 @@ fields("node") ->
                     'readOnly' => true
                 }
             )},
+        {"secret_file_max_size",
+            sc(
+                emqx_schema:bytesize(),
+                #{
+                    mapping => "emqx_utils.secret_file_max_size",
+                    default => <<"1MB">>,
+                    desc => ?DESC(node_secret_file_max_size),
+                    importance => ?IMPORTANCE_LOW,
+                    'readOnly' => true
+                }
+            )},
         {"crash_dump_file",
             sc(
                 string(),

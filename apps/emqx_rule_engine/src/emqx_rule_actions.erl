@@ -298,6 +298,9 @@ do_safe_publish(Msg, DirectDispatch) ->
         {ok, _Routes, _PublishedMsg} ->
             emqx_metrics:inc_msg(Msg),
             ok;
+        {error, blocked, #message{headers = #{delayed_publish_accepted := true}}} ->
+            emqx_metrics:inc_msg(Msg),
+            ok;
         {error, _Reason, _PublishedMsg} ->
             error
     end.
