@@ -12,7 +12,8 @@
     [
         mount/2,
         unmount/2,
-        replvar/2
+        replvar/2,
+        check/1
     ]
 ).
 
@@ -81,6 +82,37 @@ t_unmount_share(_) ->
     ?assertEqual(
         #share{group = <<"group">>, topic = <<"topic">>},
         unmount(<<"device/1/">>, MountedTopicFilter)
+    ).
+
+-doc "A mountpoint that is not a valid topic name fails the check.".
+t_check(_) ->
+    lists:foreach(
+        fun(MountPoint) ->
+            ?assertMatch({error, _}, check(MountPoint), MountPoint)
+        end,
+        [
+            <<"+/">>,
+            <<"#/">>,
+            <<"a/+/">>,
+            <<"a/#/b/">>,
+            <<"a/+">>,
+            <<"+">>,
+            <<"#">>,
+            <<"a#b/">>,
+            <<"a/b#">>,
+            <<"#a/">>,
+            <<"a+b/">>,
+            <<"a/b+">>,
+            <<"+a/">>,
+            <<"a", 0, "b/">>,
+            replvar(<<"t/${clientid}/">>, #{clientid => <<255, $a>>})
+        ]
+    ),
+    lists:foreach(
+        fun(MountPoint) ->
+            ?assertEqual(ok, check(MountPoint), MountPoint)
+        end,
+        [undefined, <<>>, <<"a/b/">>, <<"prefix">>, <<"/">>, <<"a b/">>, <<"a@example.com/">>]
     ).
 
 t_replvar(_) ->

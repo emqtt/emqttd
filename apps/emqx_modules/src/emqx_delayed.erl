@@ -158,21 +158,25 @@ on_message_publish(
         timestamp = Ts
     }
 ) ->
-    case delayed_publish_at(Delay, Ts) of
-        {ok, PubAt, Delayed} ->
-            case store(#delayed_message{key = {PubAt, Id}, delayed = Delayed, msg = Msg}) of
-                ok ->
-                    ok;
-                {error, Error} ->
-                    ?SLOG(error, #{msg => "store_delayed_message_fail", error => Error})
-            end;
-        error ->
-            ?SLOG(error, #{msg => "invalid_delayed_message_metadata"})
-    end,
-    {stop, emqx_message:set_header(allow_publish, false, Msg)};
+    Result =
+        case delayed_publish_at(Delay, Ts) of
+            {ok, PubAt, Delayed} ->
+                case store(#delayed_message{key = {PubAt, Id}, delayed = Delayed, msg = Msg}) of
+                    ok ->
+                        delayed_publish_accepted;
+                    {error, Error} ->
+                        ?SLOG(error, #{msg => "store_delayed_message_fail", error => Error}),
+                        delayed_publish_rejected
+                end;
+            error ->
+                ?SLOG(error, #{msg => "invalid_delayed_message_metadata"}),
+                delayed_publish_rejected
+        end,
+    {stop, emqx_message:set_headers(#{allow_publish => false, Result => true}, Msg)};
 on_message_publish(Msg = #message{headers = #{?DELAYED_HEADER := _Invalid}}) ->
     ?SLOG(error, #{msg => "invalid_delayed_message_metadata"}),
-    {stop, emqx_message:set_header(allow_publish, false, Msg)};
+    {stop,
+        emqx_message:set_headers(#{allow_publish => false, delayed_publish_rejected => true}, Msg)};
 on_message_publish(Msg) ->
     {ok, Msg}.
 
