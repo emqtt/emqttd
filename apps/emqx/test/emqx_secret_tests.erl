@@ -219,20 +219,23 @@ file_multibyte_utf8_test() ->
 
 -doc "Embedded line breaks and tabs are kept. Only trailing whitespace is trimmed.".
 file_multiline_test_() ->
+    %% This is a shortened test fixture, not a private key.
+    PemBegin = <<"-----BEGIN ", "PRIVATE KEY-----">>,
     Pem = iolist_to_binary(
         lists:join("\r\n", [
-            "-----BEGIN PRIVATE KEY-----",
+            PemBegin,
             "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
             "-----END PRIVATE KEY-----"
         ])
     ),
-    Json = <<"""
+    JsonTemplate = <<"""
     {
       "type": "service_account",
-      "private_key": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
+      "private_key": "KEY_MARKER\nMIIE\n-----END PRIVATE KEY-----\n",
       "client_email": "näme@example.com"
     }
     """/utf8>>,
+    Json = binary:replace(JsonTemplate, <<"KEY_MARKER">>, PemBegin),
     [
         ?_assertEqual(Pem, load_bytes(<<Pem/binary, "\r\n">>)),
         ?_assertEqual(Json, load_bytes(<<Json/binary, "\n\n \t">>)),
