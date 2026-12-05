@@ -12,6 +12,26 @@
 all() -> emqx_common_test_helpers:all(?MODULE).
 
 -doc "Check the OOM policy against the calling process's own mailbox size.".
+t_sock_error_shutdown_proxy_protocol(_) ->
+    Header = <<"invalid proxy header">>,
+    ?assertEqual(
+        #{
+            shutdown_count => invalid_proxy_info,
+            reason => {invalid_proxy_info, Header}
+        },
+        emqx_connection_util:sock_error_shutdown({invalid_proxy_info, Header})
+    ),
+    ReceiveReason = closed,
+    ?assertEqual(
+        #{
+            shutdown_count => recv_proxy_info_error,
+            reason => {recv_proxy_info_error, ReceiveReason}
+        },
+        emqx_connection_util:sock_error_shutdown(
+            {recv_proxy_info_error, ReceiveReason}
+        )
+    ).
+
 t_check_oom(_) ->
     Policy = #{
         max_mailbox_size => 10,
