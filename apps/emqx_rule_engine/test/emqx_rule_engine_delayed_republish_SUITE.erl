@@ -21,6 +21,7 @@ init_per_suite(Config) ->
         [
             emqx_conf,
             emqx_modules,
+            emqx_message_transformation,
             {emqx_retainer, #{config => "retainer.stop_publish_clear_msg = true"}},
             emqx_rule_engine,
             emqx_management,
@@ -90,32 +91,45 @@ t_republish_blocked(Config) ->
     assert_received_metrics(ReceivedBefore, 1),
     ?assertNotReceive({publish, _}, 300, blocked_message_delivered).
 
--doc "Check that delayed publishing rejects retained clears from MQTT clients and Republish.".
-t_delayed_retained_clear_blocked(Config) ->
+-doc "A topic changed to $delayed by a transformation is not queued.".
+t_transformed_delayed_topic(Config) ->
+    Client = ?config(client, Config),
+    Input = <<"delayed_transform/input">>,
+    Delayed = <<"$delayed/60/delayed_transform/output">>,
+    {201, _} = request(post, ["message_transformations"], #{
+        name => <<"to_delayed">>,
+        topics => [Input],
+        failure_action => drop,
+        operations => [#{key => <<"topic">>, value => <<"'$delayed/60/delayed_transform/output'">>}]
+    }),
+    on_exit(fun() -> emqx_message_transformation:delete(<<"to_delayed">>) end),
+    {ok, _, [1]} = emqtt:subscribe(Client, Delayed, 1),
+    {ok, _} = emqtt:publish(Client, Input, <<"payload">>, 1),
+    ?assertReceive({publish, #{topic := Delayed, payload := <<"payload">>}}, 5000),
+    ?assertEqual(0, emqx_delayed:delayed_count()).
+
+-doc "A delayed retained clear is queued, counted as successful, and applied on replay.".
+t_delayed_retained_clear_replayed(Config) ->
     Client = ?config(client, Config),
     Input = <<"delayed_republish/input">>,
     Output = <<"delayed_republish/retained">>,
-    Delayed = <<"$delayed/60/", Output/binary>>,
+    Delayed = <<"$delayed/10/", Output/binary>>,
     RetainOpts = [{qos, 1}, {retain, true}],
     {ok, _} = emqtt:publish(Client, Output, <<"original">>, RetainOpts),
     on_exit(fun() -> emqx_retainer:delete(Output) end),
+    ?retry(
+        100,
+        20,
+        ?assertMatch({ok, [#message{payload = <<"original">>}]}, emqx_retainer:read_message(Output))
+    ),
     Id = create_rule(upstream, Input, Delayed, #{retain => true}),
     ReceivedBefore = received_metrics(),
-    Reports = emqx_cth_log_capture:capture(info, fun() ->
-        {ok, _} = emqtt:publish(Client, Delayed, <<>>, RetainOpts),
-        {ok, _} = emqtt:publish(Client, Input, <<>>, 1)
-    end),
-    ?assertEqual(0, emqx_delayed:delayed_count()),
-    assert_metrics(Id, 0, 1),
+    {ok, _} = emqtt:publish(Client, Input, <<>>, 1),
+    ?retry(100, 20, ?assertEqual(1, emqx_delayed:delayed_count())),
+    assert_metrics(Id, 1, 0),
     assert_received_metrics(ReceivedBefore, 2),
-    Reason =
-        "A publish hook blocked this message before the broker could queue it for delayed delivery.",
-    ?assertMatch(
-        [#{topic := Delayed, reason := Reason}, #{topic := Delayed, from := Id, reason := Reason}],
-        [Report || #{msg := "delayed_publish_rejected"} = Report <- Reports]
-    ),
-    {ok, _, [1]} = emqtt:subscribe(Client, Output, 1),
-    ?assertReceive({publish, #{topic := Output, payload := <<"original">>, retain := true}}, 1000).
+    ?assertMatch({ok, [#message{payload = <<"original">>}]}, emqx_retainer:read_message(Output)),
+    ?retry(100, 150, ?assertMatch({ok, []}, emqx_retainer:read_message(Output))).
 
 -doc "Check that ordinary republishing without subscribers still succeeds.".
 t_republish_no_subscribers(Config) ->

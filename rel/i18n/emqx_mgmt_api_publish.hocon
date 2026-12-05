@@ -36,10 +36,9 @@ payload_encoding.desc:
 
 publish_api.desc:
 """Possible HTTP status response codes are:<br/>
-<code>200</code>: The broker delivered the message or queued it for delayed delivery;<br/>
+<code>200</code>: The message is delivered to at least one subscriber;<br/>
 <code>202</code>: No matched subscribers;<br/>
 <code>400</code>: Message is invalid. for example bad topic name, or QoS is out of range;<br/>
-<code>406</code>: The broker rejected the delayed publish;<br/>
 <code>503</code>: Failed to deliver the message to subscriber(s)"""
 
 publish_api.label:
@@ -47,10 +46,9 @@ publish_api.label:
 
 publish_bulk_api.desc:
 """Possible HTTP response status code are:<br/>
-200: Each message was delivered or queued for delayed delivery;<br/>
+200: All messages are delivered to at least one subscriber;<br/>
 202: At least one message was not delivered to any subscriber;<br/>
 400: At least one message is invalid. For example bad topic name, or QoS is out of range;<br/>
-406: The broker rejected at least one delayed publish;<br/>
 503: Failed to deliver at least one of the messages;<br/>
 
 In case there is at lest one invalid message in the batch, the HTTP response body
