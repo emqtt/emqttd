@@ -447,6 +447,25 @@ t_client_jwks_redaction(TCConfig) ->
     ),
     ok.
 
+%% A `file://' client secret is saved to `cluster.hocon' as the same `file://' source, so
+%% the secret reads the same file when the node loads the config again.
+t_file_secret_saved_source(TCConfig) ->
+    start_apps(?FUNCTION_NAME, TCConfig),
+    Node = node(),
+    SecretFile = filename:join(?config(priv_dir, TCConfig), "oidc_client_secret"),
+    ok = file:write_file(SecretFile, <<"ZXhhbXBsZS1hcHAtc2VjcmV0\n">>),
+    Source = iolist_to_binary(["file://", SecretFile]),
+    Params = (oidc_provider_params())#{<<"secret">> => Source},
+
+    ?assertMatch({200, _}, create_backend(Node, Params, #{})),
+
+    {ok, Saved} = hocon:load(emqx_config:cluster_hocon_file()),
+    ?assertMatch(
+        #{<<"dashboard">> := #{<<"sso">> := #{<<"oidc">> := #{<<"secret">> := Source}}}},
+        Saved
+    ),
+    ok.
+
 %% Resubmitting the exact `GET' response as a `PUT' body must succeed and keep
 %% the configured JWKS. Before the fix, the redacted `client_jwks: "******"'
 %% failed schema validation (`matched_no_union_member') before the handler's

@@ -79,7 +79,8 @@ wrap(Secret) ->
 -spec source(emqx_secret:t(t())) -> source().
 source(Secret) when is_function(Secret) ->
     source(emqx_secret:term(Secret));
-source({file, Filename}) ->
-    <<"file://", Filename/binary>>;
+source({file, <<"file://", _/binary>> = Source}) ->
+    %% `wrap/1' keeps the whole `file://' source.
+    Source;
 source(Secret) ->
     Secret.
