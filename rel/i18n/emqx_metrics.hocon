@@ -170,6 +170,9 @@ emqx_metrics {
     messages_rejected_quota_exceeded {
         desc: "Number of QoS 1 and QoS 2 messages rejected due to quota being exceeded"
     }
+    messages_consumed {
+        desc: "Number of times a message marked as consumed found no subscriber, counted in place of `messages.dropped.no_subscribers`. A publish hook sets the mark, for example a rule with `consume_message` enabled. As with `messages.dropped.no_subscribers`, a message can be counted once for each route that has no subscriber left, which can happen for a short time after subscribers leave, even when another route delivers the message."
+    }
     messages_forward {
         desc: "Number of messages forwarded to other nodes"
     }

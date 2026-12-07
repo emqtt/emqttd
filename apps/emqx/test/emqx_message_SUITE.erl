@@ -271,6 +271,19 @@ t_mark_persisted(_) ->
     ?assertNot(emqx_message:is_persisted(emqx_message:set_header(message_persisted, false, Msg))).
 
 -doc """
+`mark_consumed/1` sets the same header as `set_header/3` with `consumed`,
+and `is_consumed/1` reads the header from either one.
+""".
+t_mark_consumed(_) ->
+    Msg = emqx_message:make(<<"t">>, <<"payload">>),
+    Marked = emqx_message:mark_consumed(Msg),
+    ?assertEqual(emqx_message:set_header(consumed, true, Msg), Marked),
+    ?assert(emqx_message:is_consumed(Marked)),
+    ?assert(emqx_message:is_consumed(emqx_message:set_header(consumed, true, Msg))),
+    ?assertNot(emqx_message:is_consumed(Msg)),
+    ?assertNot(emqx_message:is_consumed(emqx_message:set_header(consumed, false, Msg))).
+
+-doc """
 `keep_portable_headers/1` keeps the publisher headers and removes every other header,
 including a header that no module in EMQX sets.
 """.
@@ -288,6 +301,8 @@ t_keep_portable_headers(_) ->
     ?assertEqual(lists:sort(maps:keys(Portable)), lists:sort(emqx_message:portable_headers())),
     Msg0 = emqx_message:set_headers(Portable, emqx_message:make(<<"t">>, <<"payload">>)),
     Msg = emqx_message:set_header(
-        t_header_nobody_knows, true, emqx_message:mark_persisted(Msg0)
+        t_header_nobody_knows,
+        true,
+        emqx_message:mark_consumed(emqx_message:mark_persisted(Msg0))
     ),
     ?assertEqual(Msg0, emqx_message:keep_portable_headers(Msg)).

@@ -236,11 +236,27 @@ make_bad_req_reply(packet_too_large) ->
 make_bad_req_reply(Reason) ->
     make_publish_error_response(?RC_IMPLEMENTATION_SPECIFIC_ERROR, to_binary(Reason)).
 
--spec is_ok_deliver({_NodeOrShare, _MatchedTopic, emqx_types:deliver_result()}) -> boolean().
+-spec is_ok_deliver(
+    {_NodeOrShare, _MatchedTopic, emqx_types:deliver_result()} | persisted | consumed
+) -> boolean().
 is_ok_deliver({_NodeOrShare, _MatchedTopic, ok}) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {ok, _}}) -> true;
 is_ok_deliver(persisted) -> true;
+is_ok_deliver(consumed) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
+
+%% A consumed message that found no subscriber counts as delivered, also when
+%% a stale shared route returned `{error, no_subscribers}'. Any other error,
+%% such as `not_running' for a live subscriber, stays a failure.
+is_consumed_no_subscribers(PublishedMsg, PublishResult) ->
+    emqx_message:is_consumed(PublishedMsg) andalso
+        lists:all(
+            fun
+                ({_NodeOrShare, _MatchedTopic, {error, no_subscribers}}) -> true;
+                (Result) -> is_ok_deliver(Result)
+            end,
+            PublishResult
+        ).
 
 %% @hidden Map MQTT publish result reason code to HTTP status code.
 %% MQTT reason code | Description                           | HTTP status code
@@ -273,10 +289,13 @@ publish_result_to_http_reply(_Message, {ok, [], _PublishedMsg}) ->
     {?PARTIALLY_OK, make_publish_error_response(?RC_NO_MATCHING_SUBSCRIBERS)};
 publish_result_to_http_reply(_Message, {error, Reason, _PublishedMsg}) ->
     {?DISPATCH_ERROR, make_publish_error_response(?RC_IMPLEMENTATION_SPECIFIC_ERROR, Reason)};
-publish_result_to_http_reply(Message, {ok, PublishResult, _PublishedMsg}) ->
-    case lists:any(fun is_ok_deliver/1, PublishResult) of
+publish_result_to_http_reply(Message, {ok, PublishResult, PublishedMsg}) ->
+    case
+        lists:any(fun is_ok_deliver/1, PublishResult) orelse
+            is_consumed_no_subscribers(PublishedMsg, PublishResult)
+    of
         true ->
-            %% delivered to at least one subscriber
+            %% delivered to at least one subscriber, or consumed
             OkBody = make_publish_response(Message),
             {?ALL_IS_WELL, OkBody};
         false ->
