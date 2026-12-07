@@ -306,8 +306,10 @@ start_llm_loop_with_sid(
     }),
     {next_state, llm_loop, Data1}.
 
+%% Persistent IDs are `pipe-' followed by base62 text, which has no `-', so
+%% the `pipe-run-' prefix keeps nonpersistent IDs out of that namespace.
 llm_sid(false, #{<<"id">> := StepId}, #data{iid = Iid}) ->
-    {ok, <<"pipe-", (emqx_base62:encode(<<Iid/binary, 0, StepId/binary>>))/binary>>};
+    {ok, <<"pipe-run-", (emqx_base62:encode(<<Iid/binary, 0, StepId/binary>>))/binary>>};
 llm_sid(true, Step, Data) ->
     case step_key(Step, Data) of
         {ok, Key} ->

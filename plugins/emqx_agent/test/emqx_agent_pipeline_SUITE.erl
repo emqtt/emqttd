@@ -69,7 +69,8 @@ maybe_deinit_session_hook(TestCase) when
     TestCase =:= t_llm_loop_custom_key_expression;
     TestCase =:= t_llm_loop_key_expression_can_share_across_pipelines;
     TestCase =:= t_llm_loop_key_expression_can_isolate_by_pipeline_and_step;
-    TestCase =:= t_llm_tool_call_selects_exact_tool_id
+    TestCase =:= t_llm_tool_call_selects_exact_tool_id;
+    TestCase =:= t_nonpersistent_sid_namespace
 ->
     ok = emqx_agent_session:deinit();
 maybe_deinit_session_hook(_TestCase) ->
@@ -82,7 +83,8 @@ maybe_restore_session_hook(TestCase) when
     TestCase =:= t_llm_loop_custom_key_expression;
     TestCase =:= t_llm_loop_key_expression_can_share_across_pipelines;
     TestCase =:= t_llm_loop_key_expression_can_isolate_by_pipeline_and_step;
-    TestCase =:= t_llm_tool_call_selects_exact_tool_id
+    TestCase =:= t_llm_tool_call_selects_exact_tool_id;
+    TestCase =:= t_nonpersistent_sid_namespace
 ->
     ok = emqx_agent_session:init();
 maybe_restore_session_hook(_TestCase) ->
@@ -158,6 +160,22 @@ t_correlation_ids_are_random(Config) ->
         ct:fail("no tool request")
     end,
     ?assertMatch(#{<<"type">> := <<"pipeline_completed">>}, recv_pipe_event(PipelineId)).
+
+-doc "Check that a nonpersistent LLM step uses a session ID outside the persistent namespace.".
+t_nonpersistent_sid_namespace(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    ok = emqx:subscribe(<<"$sess/in/+">>),
+    Step = persistent_llm_step(<<"llm">>, #{<<"persistent">> => false, <<"timeout_ms">> => 500}),
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    receive
+        #deliver{message = #message{topic = <<"$sess/in/", Sid/binary>>}} ->
+            ?assertMatch(<<"pipe-run-", _/binary>>, Sid)
+    after ?SHORT_TIMEOUT ->
+        ct:fail("no session request")
+    end,
+    ok = emqx:unsubscribe(<<"$sess/in/+">>).
 
 -doc "Check that a call_tool step runs the exact tool ID it names.".
 t_call_tool_selects_exact_tool_id(Config) ->
