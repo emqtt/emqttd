@@ -319,7 +319,7 @@ configs(put, #{body := Conf, query_string := #{<<"mode">> := Mode} = QS}, _Req) 
     IgnoreReadonly = maps:get(<<"ignore_readonly">>, QS, false),
     case
         emqx_conf_cli:load_config(?global_ns, Conf, #{
-            mode => Mode, log => none, ignore_readonly => IgnoreReadonly
+            mode => Mode, source => api, log => none, ignore_readonly => IgnoreReadonly
         })
     of
         ok ->
