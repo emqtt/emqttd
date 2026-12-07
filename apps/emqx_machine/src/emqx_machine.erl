@@ -39,6 +39,7 @@ start() ->
             %% default is handle
             os:set_signal(sigterm, handle)
     end,
+    ok = add_crash_report_filter(),
     ok = set_backtrace_depth(),
     ok = start_sysmon(),
     configure_shard_transports(),
@@ -66,6 +67,18 @@ set_backtrace_depth() ->
     {ok, Depth} = application:get_env(emqx_machine, backtrace_depth),
     _ = erlang:system_flag(backtrace_depth, Depth),
     ok.
+
+-define(CRASH_REPORT_FILTER, emqx_crash_report).
+
+%% The crash report of a process holds its pending messages and its process
+%% dictionary, and both can hold client data. This filter reduces them, for
+%% every process of the node and for every log handler.
+add_crash_report_filter() ->
+    Filter = {fun emqx_utils_scrub:crash_report_filter/2, []},
+    case logger:add_primary_filter(?CRASH_REPORT_FILTER, Filter) of
+        ok -> ok;
+        {error, {already_exist, ?CRASH_REPORT_FILTER}} -> ok
+    end.
 
 %% @doc Return true if boot is complete.
 is_ready() ->

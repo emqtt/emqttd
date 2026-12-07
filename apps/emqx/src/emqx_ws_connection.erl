@@ -256,7 +256,12 @@ check_request_origin(_Req, #{check_origin_enable := false}) ->
 %%
 
 websocket_init([ConnInfo, Opts]) ->
-    init_connection(ConnInfo, Opts).
+    try
+        init_connection(ConnInfo, Opts)
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
 
 init_connection(
     ConnInfo = #{peername := Peername, sockname := Sockname},
@@ -368,38 +373,65 @@ get_peer_info(Type, Listener, Req, Opts) ->
             {get_peer(Req, Opts), cowboy_req:cert(Req), Host}
     end.
 
-websocket_handle({binary, Data}, State) ->
+websocket_handle(Frame, State) ->
+    try
+        handle_ws_frame(Frame, State)
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
+
+handle_ws_frame({binary, Data}, State) ->
     on_frame_in(Data, State);
 %% Pings should be replied with pongs, cowboy does it automatically
 %% Pongs can be safely ignored. Clause here simply prevents crash.
-websocket_handle(Frame, State) when Frame =:= ping; Frame =:= pong ->
+handle_ws_frame(Frame, State) when Frame =:= ping; Frame =:= pong ->
     {ok, State};
-websocket_handle({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
+handle_ws_frame({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
     {ok, State};
-websocket_handle({Frame, _}, State) ->
+handle_ws_frame({Frame, _}, State) ->
     %% A client must send MQTT packets in binary data frames. The server must
     %% close the connection when it receives any other data frame [MQTT-6.0.0-1].
     ?TRACE("WS-MQTT", "unexpected_frame", #{frame => Frame}),
     {[{shutdown, unexpected_ws_frame}], State}.
 
-websocket_info({call, From, Req}, State) ->
+websocket_info(Info, State) ->
+    try
+        handle_ws_info(Info, State)
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
+
+handle_ws_info({call, From, Req}, State) ->
     handle_call(From, Req, State);
-websocket_info({gc, Which}, State = #state{listener = {Type, Listener}}) ->
+handle_ws_info({gc, Which}, State = #state{listener = {Type, Listener}}) ->
     Metrics = rotate_gc_metrics(Which, get_active_n(Type, Listener)),
     check_oom(run_gc(Metrics, State));
-websocket_info(
+handle_ws_info(
     Deliver = {deliver, _Topic, _Msg},
     State = #state{listener = {Type, Listener}}
 ) ->
     ActiveN = get_active_n(Type, Listener),
     Delivers = [Deliver | emqx_utils:drain_deliver(ActiveN)],
     commands(with_channel(handle_deliver, [Delivers], {[], State}));
-websocket_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
+handle_ws_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
     handle_timeout(TRef, Msg, State);
-websocket_info({stop, Reason}, State) ->
+handle_ws_info({stop, Reason}, State) ->
     {[{shutdown, Reason}], State};
-websocket_info(Info, State) ->
+handle_ws_info(Info, State) ->
     handle_info(Info, State).
+
+%% An exception in a callback makes cowboy end the process with that exception.
+%% Its reason and its stacktrace arguments can hold the connection state, and
+%% with it client data. Keep their shape only.
+-spec raise_scrubbed(error | exit | throw, term(), list()) -> no_return().
+raise_scrubbed(Class, Reason, Stacktrace) ->
+    erlang:raise(
+        Class,
+        emqx_utils_scrub:term(Reason),
+        emqx_utils_scrub:stacktrace(Stacktrace)
+    ).
 
 websocket_close({_, ReasonCode, _Payload}, State) when is_integer(ReasonCode) ->
     websocket_close(ReasonCode, State);

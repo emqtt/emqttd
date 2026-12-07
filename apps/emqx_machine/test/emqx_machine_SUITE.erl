@@ -62,6 +62,9 @@ app_specs() ->
 init_per_testcase(t_custom_shard_transports, Config) ->
     OldConfig = application:get_env(emqx_machine, custom_shard_transports),
     [{old_config, OldConfig} | Config];
+init_per_testcase(t_crash_report_filter, Config) ->
+    _ = logger:remove_primary_filter(emqx_crash_report),
+    Config;
 init_per_testcase(t_open_ports_check = TestCase, Config) ->
     AppSpecs = [emqx],
     Cluster = [
@@ -81,12 +84,17 @@ init_per_testcase(_TestCase, Config) ->
 end_per_testcase(t_custom_shard_transports, Config) ->
     OldConfig0 = ?config(old_config, Config),
     application:stop(ekka),
+    _ = logger:remove_primary_filter(emqx_crash_report),
     case OldConfig0 of
         {ok, OldConfig} ->
             application:set_env(emqx_machine, custom_shard_transports, OldConfig);
         undefined ->
             application:unset_env(emqx_machine, custom_shard_transports)
     end,
+    ok;
+end_per_testcase(t_crash_report_filter, _Config) ->
+    application:stop(ekka),
+    _ = logger:remove_primary_filter(emqx_crash_report),
     ok;
 end_per_testcase(t_open_ports_check, Config) ->
     Nodes = ?config(nodes, Config),
@@ -219,6 +227,21 @@ t_custom_shard_transports(_Config) ->
     emqx_machine:start(),
     ?assertEqual(distr, mria_config:shard_transport(Shard)),
     ok.
+
+-doc """
+`emqx_machine:start/0` adds the primary logger filter that reduces the pending
+messages and the process dictionary in a crash report. A second call keeps it.
+""".
+t_crash_report_filter(_Config) ->
+    Filters = fun() ->
+        #{filters := All} = logger:get_primary_config(),
+        [Filter || {emqx_crash_report, Filter} <- All]
+    end,
+    ?assertEqual([], Filters()),
+    ok = emqx_machine:start(),
+    ?assertEqual([{fun emqx_utils_scrub:crash_report_filter/2, []}], Filters()),
+    ok = emqx_machine:start(),
+    ?assertEqual([{fun emqx_utils_scrub:crash_report_filter/2, []}], Filters()).
 
 t_node_status(_Config) ->
     JSON = emqx_machine:node_status(),

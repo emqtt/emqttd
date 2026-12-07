@@ -714,11 +714,12 @@ handle_msg(Msg, State) ->
 
 -spec terminate(any(), state()) -> no_return().
 terminate(
-    Reason,
+    Reason0,
     State = #state{
         channel = Channel
     }
 ) ->
+    Reason = scrub_exception(Reason0),
     try
         Channel1 = emqx_channel:set_conn_state(disconnected, Channel),
         emqx_congestion:cancel_alarms(?MODULE, State),
@@ -727,7 +728,8 @@ terminate(
         ?TRACE("SOCKET", "emqx_connection_terminated", #{reason => Reason})
     catch
         E:C:S ->
-            ?tp(warning, unclean_terminate, #{exception => E, context => C, stacktrace => S})
+            Exception = scrub_exception(#{exception => E, context => C, stacktrace => S}),
+            ?tp(warning, unclean_terminate, Exception)
     end,
     ?tp(terminate_log_level(Reason), terminate, #{reason => Reason}),
     maybe_raise_exception(Reason).
@@ -756,6 +758,17 @@ maybe_raise_exception(shutdown) ->
     ok;
 maybe_raise_exception(Reason) ->
     exit(Reason).
+
+%% The reason and the stacktrace arguments of an exception can hold the
+%% connection state, and with it client data. Keep their shape only, so that
+%% the data reaches neither the logs nor the `session.terminated` hook.
+scrub_exception(#{context := Context, stacktrace := Stacktrace} = Reason) ->
+    Reason#{
+        context := emqx_utils_scrub:term(Context),
+        stacktrace := emqx_utils_scrub:stacktrace(Stacktrace)
+    };
+scrub_exception(Reason) ->
+    Reason.
 
 %%--------------------------------------------------------------------
 %% Sys callbacks
