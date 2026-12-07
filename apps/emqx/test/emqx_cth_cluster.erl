@@ -623,6 +623,11 @@ do_join_cluster(Node, JoinTo, Retries) ->
             %% The peer's classy node is not running yet.
             timer:sleep(100),
             do_join_cluster(Node, JoinTo, Retries - 1);
+        {error, {not_a_running_mria_node, _}} when Retries > 0 ->
+            %% The peer answers, but its mria is not activated yet: its run level
+            %% is still below the mnesia level.
+            timer:sleep(100),
+            do_join_cluster(Node, JoinTo, Retries - 1);
         {error, {node_down, _}} when Retries > 0 ->
             timer:sleep(100),
             do_join_cluster(Node, JoinTo, Retries - 1);
