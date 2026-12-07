@@ -753,18 +753,24 @@ t_listeners_enable_not_found(_Config) ->
     ?assertEqual(<<"Listener not found: \"tcp:nosuch\"\n">>, iolist_to_binary(Prints)).
 
 -doc """
-`listeners monitor` prints the counts as JSON, and checks its arguments.
+`listeners monitor` returns at once and prints its result as JSON. When the
+time is up, the node writes the counts to the file. `--abort` stops the
+counting and writes no file.
 """.
 t_listeners_monitor(Config) ->
     Run = fun(Args) ->
-        {ok, Prints} = emqx_common_test_helpers:capture_io_format(fun() ->
+        {Res, Prints} = emqx_common_test_helpers:capture_io_format(fun() ->
             emqx_ctl:run_command(["listeners", "monitor" | Args])
         end),
-        iolist_to_binary(Prints)
+        {Res, emqx_utils_json:decode(iolist_to_binary(Prints))}
+    end,
+    Started = {ok, #{<<"result">> => <<"running">>}},
+    AssertFailed = fun(Reason, Args) ->
+        {{error, _}, Printed} = Run(Args),
+        ?assertEqual(#{<<"result">> => Reason}, Printed, Args)
     end,
     Dir = ?config(priv_dir, Config),
     File = filename:join(Dir, "monitor.json"),
-    FileBin = unicode:characters_to_binary(File),
     Port = emqx_config:get([listeners, tcp, default, bind]),
     HandlerOf = fun() ->
         proplists:get_value(
@@ -772,30 +778,17 @@ t_listeners_monitor(Config) ->
             esockd:get_options({'tcp:default', emqx_default_address:listen_on(mqtt, Port)})
         )
     end,
-    Self = self(),
-    %% capture_io_format/1 gives up after 1s, too short for the monitor run.
-    ok = meck:new(emqx_ctl, [passthrough, no_history, no_link]),
-    ok = meck:expect(emqx_ctl, print, fun(Fmt, Args) ->
-        Self ! {monitor_output, iolist_to_binary(io_lib:format(Fmt, Args))},
-        ok
-    end),
-    _ = spawn_link(fun() ->
-        emqx_ctl:run_command([
-            "listeners", "monitor", "tcp:default", "1s", "--top", "1", "--out", File
-        ])
-    end),
-    ?retry(50, 40, ?assertNotEqual(undefined, HandlerOf())),
+    ?assertEqual(Started, Run(["tcp:default", "1s", "--top", "1", "--out", File])),
+    ?assertNotEqual(undefined, HandlerOf()),
+    %% The file is created at the start, and written when the time is up.
+    ?assertEqual({ok, <<>>}, file:read_file(File)),
+    AssertFailed(<<"already_monitoring">>, ["tcp:default", "1s", "--out", File ++ ".2"]),
+    ?assertNot(filelib:is_file(File ++ ".2")),
     {ok, C} = emqtt:start_link([{clientid, <<"listeners_monitor">>}]),
     {ok, _} = emqtt:connect(C),
-    Output =
-        receive
-            {monitor_output, O} -> O
-        after 5000 -> ct:fail(no_monitor_output)
-        end,
-    ok = meck:unload(emqx_ctl),
     ok = emqtt:disconnect(C),
-    %% Only the path is printed. The result is in the file.
-    ?assertEqual(<<"Wrote ", FileBin/binary, "\n">>, Output),
+    ?retry(100, 30, ?assertNotEqual({ok, <<>>}, file:read_file(File))),
+    ?assertEqual(undefined, HandlerOf()),
     {ok, Json} = file:read_file(File),
     ?assertMatch(
         #{
@@ -807,46 +800,35 @@ t_listeners_monitor(Config) ->
         },
         emqx_utils_json:decode(Json)
     ),
-    %% An existing file is refused before the monitoring starts, and kept.
-    ?assertEqual(
-        <<"File already exists: ", FileBin/binary, "\n">>,
-        Run(["tcp:default", "1s", "--out", File])
-    ),
+    %% An existing file is refused, and kept.
+    AssertFailed(<<"file_eexist">>, ["tcp:default", "1s", "--out", File]),
     ?assertEqual(undefined, HandlerOf()),
     ?assertEqual({ok, Json}, file:read_file(File)),
     %% So is a file that cannot be created.
     NoDir = filename:join([Dir, "nosuch", "new.json"]),
-    ?assertEqual(
-        iolist_to_binary(["Cannot write ", NoDir, ": no such file or directory\n"]),
-        Run(["tcp:default", "1s", "--out", NoDir])
-    ),
+    AssertFailed(<<"file_enoent">>, ["tcp:default", "1s", "--out", NoDir]),
     ?assertEqual(undefined, HandlerOf()),
+    %% Abort: the handler is removed, and the file deleted.
     New = filename:join(Dir, "new.json"),
-    ?assertEqual(
-        <<"Invalid duration: 10ms, expected 1s to 1h, e.g. 30s\n">>,
-        Run(["tcp:default", "10ms", "--out", New])
-    ),
-    InvalidOpts = fun(Opts) ->
-        iolist_to_binary([
-            "Invalid options: ",
-            lists:join(" ", Opts),
-            ", expected --out <Path> [--top <N>], N > 0\n"
-        ])
-    end,
+    ?assertEqual(Started, Run(["tcp:default", "1h", "--out", New])),
+    ?assertNotEqual(undefined, HandlerOf()),
+    ?assertEqual({ok, #{<<"result">> => <<"aborted">>}}, Run(["tcp:default", "--abort"])),
+    ?assertEqual(undefined, HandlerOf()),
+    ?assertNot(filelib:is_file(New)),
+    AssertFailed(<<"not_monitoring">>, ["tcp:default", "--abort"]),
+    AssertFailed(<<"not_found">>, ["tcp:nosuch", "--abort"]),
+    %% Invalid arguments.
+    AssertFailed(<<"invalid_duration">>, ["tcp:default", "10ms", "--out", New]),
     lists:foreach(
-        fun(Opts) ->
-            ?assertEqual(InvalidOpts(Opts), Run(["tcp:default", "1s" | Opts]))
-        end,
+        fun(Opts) -> AssertFailed(<<"invalid_options">>, ["tcp:default", "1s" | Opts]) end,
         [[], ["--top", "5"], ["--out", New, "--top", "0"], ["--out"], ["--out", New, "x"]]
     ),
+    AssertFailed(<<"invalid_arguments">>, ["tcp:default"]),
+    AssertFailed(<<"invalid_arguments">>, []),
+    AssertFailed(<<"invalid_listener_id">>, ["nosuch", "1s", "--out", New]),
     %% No file is left when the listener cannot be monitored.
-    ?assertEqual(
-        <<"Listener not found: \"tcp:nosuch\"\n">>, Run(["tcp:nosuch", "1s", "--out", New])
-    ),
-    ?assertEqual(
-        <<"Not a TCP or SSL listener: \"ws:default\"\n">>,
-        Run(["ws:default", "1s", "--out", New])
-    ),
+    AssertFailed(<<"not_found">>, ["tcp:nosuch", "1s", "--out", New]),
+    AssertFailed(<<"not_support">>, ["ws:default", "1s", "--out", New]),
     ?assertNot(filelib:is_file(New)).
 
 t_authz(_Config) ->
