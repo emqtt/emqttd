@@ -829,7 +829,8 @@ t_disallowed_placeholders_path(_Config) ->
 
 -doc """
 A path placeholder value that gives a `.` or `..` segment in the URL path makes the authorizer
-send no request and deny the action, also when `authorization.no_match` is `allow`.
+send no request and deny the action, also when `authorization.no_match` is `allow`. A slash in
+the value also ends a segment.
 """.
 t_path_dot_segment(_Config) ->
     TestPid = self(),
@@ -863,6 +864,9 @@ t_path_dot_segment(_Config) ->
             Check(<<"${topic}">>, clientid, <<"c">>, <<"..">>),
             Check(<<"${topic}">>, clientid, <<"c">>, <<".">>),
             Check(<<"${topic}">>, clientid, <<"c">>, <<"../x">>),
+            Check(<<"${topic}">>, clientid, <<"c">>, <<"x/../../y">>),
+            Check(<<"${clientid}">>, clientid, <<"x/../../y">>, <<"t">>),
+            Check(<<"${topic}">>, clientid, <<"c">>, <<"t/1">>),
             Check(<<"${username}">>, username, <<"a..b">>, <<"t">>)
         ]
     end,
@@ -872,7 +876,10 @@ t_path_dot_segment(_Config) ->
         {clientid, <<"..">>, <<"t">>, deny, []},
         {clientid, <<"c">>, <<"..">>, deny, []},
         {clientid, <<"c">>, <<".">>, deny, []},
-        {clientid, <<"c">>, <<"../x">>, allow, [<<"/authz/x/..%2Fx/check">>]},
+        {clientid, <<"c">>, <<"../x">>, deny, []},
+        {clientid, <<"c">>, <<"x/../../y">>, deny, []},
+        {clientid, <<"x/../../y">>, <<"t">>, deny, []},
+        {clientid, <<"c">>, <<"t/1">>, allow, [<<"/authz/x/t%2F1/check">>]},
         {username, <<"a..b">>, <<"t">>, allow, [<<"/authz/x/a..b/check">>]}
     ],
     NoMatch = emqx:get_config([authorization, no_match]),

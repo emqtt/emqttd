@@ -295,7 +295,8 @@ t_authenticate_path_placeholders(_Config) ->
 
 -doc """
 A path placeholder value that gives a `.` or `..` segment in the URL path makes the
-authenticator send no request. The HTTP authenticator is alone in the chain, so the login fails.
+authenticator send no request. A slash in the value also ends a segment. The HTTP authenticator
+is alone in the chain, so the login fails.
 """.
 t_authenticate_path_dot_segment(_Config) ->
     TestPid = self(),
@@ -330,7 +331,9 @@ t_authenticate_path_dot_segment(_Config) ->
             {clientid, <<".">>, Refused, []},
             {username, <<"..">>, Refused, []},
             {username, <<".">>, Refused, []},
-            {clientid, <<"../x">>, ok, [<<"/auth/x/..%2Fx/check">>]},
+            {clientid, <<"../x">>, Refused, []},
+            {clientid, <<"x/../../y">>, Refused, []},
+            {clientid, <<"device/01">>, ok, [<<"/auth/x/device%2F01/check">>]},
             {clientid, <<"a..b">>, ok, [<<"/auth/x/a..b/check">>]}
         ],
         [
@@ -339,6 +342,8 @@ t_authenticate_path_dot_segment(_Config) ->
             Authenticate(<<"${username}">>, username, <<"..">>),
             Authenticate(<<"${username}">>, username, <<".">>),
             Authenticate(<<"${clientid}">>, clientid, <<"../x">>),
+            Authenticate(<<"${clientid}">>, clientid, <<"x/../../y">>),
+            Authenticate(<<"${clientid}">>, clientid, <<"device/01">>),
             Authenticate(<<"${clientid}">>, clientid, <<"a..b">>)
         ]
     ).
