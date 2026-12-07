@@ -968,7 +968,8 @@ t_upload_validation(TCConfig) when is_list(TCConfig) ->
     #{cert_pem := Cert, key_pem := Key} = gen_cert(#{key => ec, issuer => CertKeyRoot}),
     #{key_pem := Key2} = gen_cert(#{key => ec, issuer => CertKeyRoot}),
     Password = <<"secretP@ss">>,
-    #{key_pem := EncKey} = gen_cert(#{key => ec, issuer => CertKeyRoot, password => Password}),
+    #{cert_pem := EncCert, key_pem := EncKey} =
+        gen_cert(#{key => ec, issuer => CertKeyRoot, password => Password}),
     BadCert = public_key:pem_encode([{'Certificate', <<"not a certificate">>, not_encrypted}]),
     BadKey = public_key:pem_encode([{'ECPrivateKey', <<"not a key">>, not_encrypted}]),
     Bundle1 = <<"bundle1">>,
@@ -1028,7 +1029,7 @@ t_upload_validation(TCConfig) when is_list(TCConfig) ->
         {204, _},
         upload_files_global(Bundle1, #{
             ?FILE_KIND_CA => <<CA/binary, CA/binary>>,
-            ?FILE_KIND_CHAIN => <<Cert/binary, CA/binary>>,
+            ?FILE_KIND_CHAIN => <<EncCert/binary, CA/binary>>,
             ?FILE_KIND_KEY => EncKey,
             ?FILE_KIND_KEY_PASSWORD => Password
         })
@@ -1036,6 +1037,206 @@ t_upload_validation(TCConfig) when is_list(TCConfig) ->
     ?assertMatch({204, _}, upload_file_global(<<"bundle2">>, ?FILE_KIND_ACC_KEY, Key2)),
     assert_same_bundles(?global_ns, TCConfig),
     ok.
+
+-doc """
+Verifies that the upload API accepts a `chain` file only when it is one certificate chain:
+each certificate followed by its issuer, and an optional root CA certificate at the end.
+""".
+t_upload_chain_validation() ->
+    [{matrix, true}].
+t_upload_chain_validation(matrix) ->
+    [[?local]];
+t_upload_chain_validation(TCConfig) when is_list(TCConfig) ->
+    #{root := Root, inter := Inter, leaf := Leaf, root_cert_key := RootCK} = gen_chain(),
+    #{root := OtherRoot} = gen_chain(),
+    %% The same name as the intermediate CA, and the same issuer, but another key.
+    #{cert_pem := FakeInter} = gen_cert(#{
+        key => ec, issuer => RootCK, subject => #{name => "Intermediate CA"}
+    }),
+    Bundle1 = <<"bundle1">>,
+    lists:foreach(
+        fun(Chain) ->
+            ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_CHAIN, Chain))
+        end,
+        [Leaf, <<Leaf/binary, Inter/binary>>, <<Leaf/binary, Inter/binary, Root/binary>>]
+    ),
+    ?assertMatch({204, _}, delete_bundle_global(Bundle1)),
+    NotSigned = fun(N) ->
+        iolist_to_binary([
+            "Invalid `chain` file: certificate ",
+            integer_to_list(N),
+            " is not signed by certificate ",
+            integer_to_list(N + 1),
+            ". The file must hold one certificate chain, each certificate followed by its issuer"
+        ])
+    end,
+    SelfSigned = fun(N) ->
+        iolist_to_binary([
+            "Invalid `chain` file: certificate ",
+            integer_to_list(N),
+            " is self-signed. Only the last certificate of the chain can be a root CA"
+        ])
+    end,
+    BadChains = [
+        {<<Inter/binary, Leaf/binary>>, NotSigned(1)},
+        {<<Leaf/binary, Root/binary>>, NotSigned(1)},
+        {<<Leaf/binary, FakeInter/binary>>, NotSigned(1)},
+        {<<Leaf/binary, Leaf/binary>>, NotSigned(1)},
+        {<<Leaf/binary, Inter/binary, OtherRoot/binary>>, NotSigned(2)},
+        {<<Leaf/binary, Inter/binary, Root/binary, Root/binary>>, SelfSigned(3)},
+        {<<Leaf/binary, Inter/binary, Root/binary, OtherRoot/binary>>, SelfSigned(3)},
+        {<<Root/binary, Leaf/binary>>, SelfSigned(1)}
+    ],
+    lists:foreach(
+        fun({Chain, Msg}) ->
+            ?assertEqual(
+                {400, #{<<"code">> => <<"BAD_REQUEST">>, <<"message">> => Msg}},
+                upload_file_global(Bundle1, ?FILE_KIND_CHAIN, Chain)
+            ),
+            ?assertMatch(
+                {400, #{<<"message">> := Msg}},
+                upload_file_ns(<<"ns1">>, Bundle1, ?FILE_KIND_CHAIN, Chain)
+            )
+        end,
+        BadChains
+    ),
+    ?assertMatch({404, _}, list_files_global(Bundle1)),
+    ?assertMatch({404, _}, list_files_ns(<<"ns1">>, Bundle1)),
+    %% The CA file can hold any certificates, in any order.
+    ?assertMatch(
+        {204, _},
+        upload_file_global(Bundle1, ?FILE_KIND_CA, <<OtherRoot/binary, Inter/binary, Root/binary>>)
+    ),
+    ok.
+
+-doc """
+Verifies that the upload API accepts a `key` only when it matches the first certificate of
+the `chain`. The key, the chain and the key password can be uploaded in separate requests:
+a file that is not in the request is read from the bundle.
+""".
+t_upload_key_matches_chain() ->
+    [{matrix, true}].
+t_upload_key_matches_chain(matrix) ->
+    [[?local]];
+t_upload_key_matches_chain(TCConfig) when is_list(TCConfig) ->
+    #{
+        inter := Inter,
+        inter_key := InterKey,
+        inter_cert_key := InterCK,
+        leaf := Leaf,
+        leaf_key := LeafKey
+    } = gen_chain(),
+    #{cert_pem := Other, key_pem := OtherKey} = gen_cert(#{key => ec, issuer => InterCK}),
+    Password = <<"secretP@ss">>,
+    #{cert_pem := EncLeaf, key_pem := EncLeafKey} =
+        gen_cert(#{key => ec, issuer => InterCK, password => Password}),
+    Chain = <<Leaf/binary, Inter/binary>>,
+    Mismatch = <<"`key` does not match the first certificate in `chain`">>,
+    BadPassword = <<"`key_password` cannot decrypt `key`">>,
+    Bundle1 = <<"bundle1">>,
+
+    %% In one request.
+    ?assertMatch(
+        {400, #{<<"message">> := Mismatch}},
+        upload_files_global(Bundle1, #{?FILE_KIND_CHAIN => Chain, ?FILE_KIND_KEY => OtherKey})
+    ),
+    %% The key of a later certificate in the chain does not count.
+    ?assertMatch(
+        {400, #{<<"message">> := Mismatch}},
+        upload_files_global(Bundle1, #{?FILE_KIND_CHAIN => Chain, ?FILE_KIND_KEY => InterKey})
+    ),
+    ?assertMatch(
+        {400, #{<<"message">> := Mismatch}},
+        upload_files_ns(<<"ns1">>, Bundle1, #{
+            ?FILE_KIND_CHAIN => Chain, ?FILE_KIND_KEY => OtherKey
+        })
+    ),
+    ?assertMatch({404, _}, list_files_global(Bundle1)),
+    ?assertMatch({404, _}, list_files_ns(<<"ns1">>, Bundle1)),
+    ?assertMatch(
+        {204, _},
+        upload_files_global(Bundle1, #{?FILE_KIND_CHAIN => Chain, ?FILE_KIND_KEY => LeafKey})
+    ),
+    {200, #{
+        <<"chain">> := #{<<"path">> := ChainPath},
+        <<"key">> := #{<<"path">> := KeyPath}
+    }} = list_files_global(Bundle1),
+
+    %% In separate requests, the other file comes from the bundle.
+    ?assertMatch(
+        {400, #{<<"message">> := Mismatch}},
+        upload_file_global(Bundle1, ?FILE_KIND_KEY, OtherKey)
+    ),
+    ?assertMatch(
+        {400, #{<<"message">> := Mismatch}},
+        upload_file_global(Bundle1, ?FILE_KIND_CHAIN, Other)
+    ),
+    ?assertEqual(md5(Chain), read_md5(ChainPath)),
+    ?assertEqual(md5(LeafKey), read_md5(KeyPath)),
+    ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_KEY, LeafKey)),
+    ?assertMatch(
+        {204, _},
+        upload_files_global(Bundle1, #{?FILE_KIND_CHAIN => Other, ?FILE_KIND_KEY => OtherKey})
+    ),
+
+    %% An encrypted key with no password cannot be checked. It is checked when its
+    %% password is uploaded.
+    ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_KEY, EncLeafKey)),
+    ?assertMatch(
+        {400, #{<<"message">> := Mismatch}},
+        upload_file_global(Bundle1, ?FILE_KIND_KEY_PASSWORD, Password)
+    ),
+    ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_CHAIN, EncLeaf)),
+    ?assertMatch(
+        {400, #{<<"message">> := BadPassword}},
+        upload_file_global(Bundle1, ?FILE_KIND_KEY_PASSWORD, <<"wrong">>)
+    ),
+    ?assertNotMatch({200, #{<<"key_password">> := _}}, list_files_global(Bundle1)),
+    ?assertMatch({204, _}, upload_file_global(Bundle1, ?FILE_KIND_KEY_PASSWORD, Password)),
+    %% The stored password is used for a new key.
+    ?assertMatch(
+        {400, #{<<"message">> := BadPassword}},
+        upload_file_global(Bundle1, ?FILE_KIND_KEY, key_pem_encrypted(LeafKey, <<"other">>))
+    ),
+    ?assertMatch(
+        {204, _},
+        upload_files_global(Bundle1, #{?FILE_KIND_CHAIN => Chain, ?FILE_KIND_KEY => LeafKey})
+    ),
+    ok.
+
+%% A leaf certificate, signed by an intermediate CA, signed by a root CA. The PEMs.
+gen_chain() ->
+    #{cert_key := RootCK, cert_pem := Root} =
+        gen_cert(#{key => ec, issuer => root, subject => #{name => "Root CA"}}),
+    #{cert_key := InterCK, cert_pem := Inter, key_pem := InterKey} = gen_cert(#{
+        key => ec,
+        issuer => RootCK,
+        subject => #{name => "Intermediate CA"},
+        extensions => #{basic_constraints => ca, key_usage => certsign}
+    }),
+    #{cert_pem := Leaf, key_pem := LeafKey} =
+        gen_cert(#{key => ec, issuer => InterCK, subject => #{name => "Leaf"}}),
+    #{
+        root => Root,
+        root_cert_key => RootCK,
+        inter => Inter,
+        inter_key => InterKey,
+        inter_cert_key => InterCK,
+        leaf => Leaf,
+        leaf_key => LeafKey
+    }.
+
+key_pem_encrypted(KeyPEM, Password) ->
+    [Entry] = public_key:pem_decode(KeyPEM),
+    pem_encode(Entry, Password).
+
+upload_files_ns(Ns, BundleName, Files) ->
+    URL = emqx_mgmt_api_test_util:api_path(["certs", "ns", Ns, "name", BundleName]),
+    simple_request(#{
+        method => post,
+        url => URL,
+        body => Files
+    }).
 
 assert_upload_rejected(Bundle, Kind, Contents) ->
     {400, #{<<"message">> := Msg}} = upload_file_global(Bundle, Kind, Contents),

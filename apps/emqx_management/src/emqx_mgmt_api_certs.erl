@@ -436,9 +436,11 @@ validate_no_dependencies(Namespace, BundleName) ->
     end.
 
 handle_upload_files(Namespace, BundleName, Files) ->
-    case validate_upload_files(Files) of
-        ok ->
-            do_handle_upload_files(Namespace, BundleName, Files);
+    maybe
+        ok ?= validate_upload_files(Files),
+        ok ?= validate_key_matches_chain(Namespace, BundleName, Files),
+        do_handle_upload_files(Namespace, BundleName, Files)
+    else
         {error, Msg} ->
             ?BAD_REQUEST(Msg)
     end.
@@ -497,8 +499,10 @@ validate_upload_files([{Kind, Contents} | Rest], Password) ->
             {error, iolist_to_binary(["Invalid `", atom_to_binary(Kind), "` file: ", Reason])}
     end.
 
-validate_upload_file(Kind, PEM, _Password) when Kind =:= ?FILE_KIND_CA; Kind =:= ?FILE_KIND_CHAIN ->
+validate_upload_file(?FILE_KIND_CA, PEM, _Password) ->
     explain_pem_error(emqx_tls_lib:validate_certs_pem(PEM));
+validate_upload_file(?FILE_KIND_CHAIN, PEM, _Password) ->
+    explain_pem_error(emqx_tls_lib:validate_cert_chain_pem(PEM));
 validate_upload_file(?FILE_KIND_KEY, PEM, Password) ->
     case emqx_tls_lib:validate_key_pem(PEM, Password) of
         {error, #{reason := encrypted_keyfile_missing_password}} ->
@@ -516,6 +520,20 @@ explain_pem_error(ok) ->
     ok;
 explain_pem_error({error, #{reason := not_a_certificate, type := Type}}) ->
     {error, ["PEM entry is not a certificate: ", atom_to_binary(Type)]};
+explain_pem_error({error, #{reason := cert_not_issued_by_next, position := Pos}}) ->
+    {error, [
+        "certificate ",
+        integer_to_binary(Pos),
+        " is not signed by certificate ",
+        integer_to_binary(Pos + 1),
+        ". The file must hold one certificate chain, each certificate followed by its issuer"
+    ]};
+explain_pem_error({error, #{reason := self_signed_cert_not_last, position := Pos}}) ->
+    {error, [
+        "certificate ",
+        integer_to_binary(Pos),
+        " is self-signed. Only the last certificate of the chain can be a root CA"
+    ]};
 explain_pem_error({error, #{reason := Reason}}) ->
     {error, pem_error_msg(Reason)}.
 
@@ -537,6 +555,56 @@ pem_error_msg(bad_password_or_invalid_keyfile) ->
     <<"wrong key_password, or malformed private key">>;
 pem_error_msg(Reason) ->
     atom_to_binary(Reason).
+
+%% Checks that the key matches the first certificate of the chain, in the bundle as it
+%% is after this upload: a file in the request replaces the stored file of the same
+%% kind. The chain, the key and the key password can come in separate requests, so the
+%% request that completes the set does the check.
+validate_key_matches_chain(Namespace, BundleName, Files) ->
+    Kinds = [?FILE_KIND_CHAIN, ?FILE_KIND_KEY, ?FILE_KIND_KEY_PASSWORD],
+    case maps:with(Kinds, Files) of
+        Uploaded when map_size(Uploaded) =:= 0 ->
+            ok;
+        Uploaded ->
+            Stored = read_stored_files(Namespace, BundleName, Kinds),
+            check_key_matches_chain(maps:merge(Stored, Uploaded))
+    end.
+
+check_key_matches_chain(#{?FILE_KIND_CHAIN := Chain, ?FILE_KIND_KEY := Key} = Bundle) ->
+    Password = maps:get(?FILE_KIND_KEY_PASSWORD, Bundle, undefined),
+    case emqx_tls_lib:validate_key_matches_cert(Key, Password, Chain) of
+        ok ->
+            ok;
+        {error, #{reason := encrypted_keyfile_missing_password}} ->
+            %% Checked when the password is uploaded.
+            ok;
+        {error, #{reason := key_cert_mismatch}} ->
+            {error, <<"`key` does not match the first certificate in `chain`">>};
+        {error, #{reason := bad_password_or_invalid_keyfile}} ->
+            {error, <<"`key_password` cannot decrypt `key`">>};
+        {error, _} = Error ->
+            %% A stored file that was uploaded before the files were checked.
+            {error, Reason} = explain_pem_error(Error),
+            {error, iolist_to_binary(["Cannot check that `key` matches `chain`: ", Reason])}
+    end;
+check_key_matches_chain(_Bundle) ->
+    ok.
+
+read_stored_files(Namespace, BundleName, Kinds) ->
+    case emqx_managed_certs:list_managed_files(Namespace, BundleName) of
+        {ok, Stored} ->
+            maps:filtermap(
+                fun(_Kind, #{path := Path}) ->
+                    case file:read_file(Path) of
+                        {ok, Contents} -> {true, Contents};
+                        {error, _} -> false
+                    end
+                end,
+                maps:with(Kinds, Stored)
+            );
+        {error, _} ->
+            #{}
+    end.
 
 does_acc_key_exist(Namespace, BundleName) ->
     case emqx_managed_certs:list_managed_files(Namespace, BundleName) of

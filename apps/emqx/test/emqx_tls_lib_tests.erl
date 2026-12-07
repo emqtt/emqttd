@@ -1493,3 +1493,140 @@ setup_managed_certs(Opts0) ->
         ok = emqx_managed_certs:add_managed_files_v1(Namespace, BundleName, Files),
         #{namespace => Namespace, bundle_name => BundleName}
     end.
+
+cert_chain_pem_test_() ->
+    #{peer := Peer, inter := Inter, root := Root, key := Key} = test_chain(ed25519),
+    #{peer := OtherPeer, root := OtherRoot} = test_chain(ec),
+    Ok = [[Peer], [Peer, Inter], [Peer, Inter, Root], [Root]],
+    Bad = [
+        {[Inter, Peer], cert_not_issued_by_next, 1},
+        {[Peer, Root], cert_not_issued_by_next, 1},
+        {[Peer, OtherPeer], cert_not_issued_by_next, 1},
+        {[Peer, Inter, OtherRoot], cert_not_issued_by_next, 2},
+        {[Peer, Inter, Root, Root], self_signed_cert_not_last, 3},
+        {[Root, Peer], self_signed_cert_not_last, 1}
+    ],
+    [
+        ?_assertEqual(ok, emqx_tls_lib:validate_cert_chain_pem(certs_pem(Chain)))
+     || Chain <- Ok
+    ] ++
+        [
+            ?_assertEqual(
+                {error, #{reason => Reason, position => Position}},
+                emqx_tls_lib:validate_cert_chain_pem(certs_pem(Chain))
+            )
+         || {Chain, Reason, Position} <- Bad
+        ] ++
+        [
+            %% A CA bundle holds any certificates, in any order.
+            ?_assertEqual(ok, emqx_tls_lib:validate_certs_pem(certs_pem([OtherRoot, Inter, Root]))),
+            ?_assertMatch(
+                {error, #{reason := not_a_certificate}},
+                emqx_tls_lib:validate_cert_chain_pem(<<
+                    (certs_pem([Peer]))/binary, (key_pem(Key))/binary
+                >>)
+            )
+        ].
+
+key_matches_cert_test_() ->
+    Chains = [{Alg, test_chain(Alg)} || Alg <- [rsa, ec, ed25519]],
+    lists:flatmap(
+        fun({Alg, #{peer := Peer, inter := Inter, key := Key}}) ->
+            ChainPEM = certs_pem([Peer, Inter]),
+            {_, #{peer := OtherPeer}} = lists:keyfind(other_alg(Alg), 1, Chains),
+            #{peer := SameAlgPeer} = test_chain(Alg),
+            [
+                {atom_to_list(Alg), [
+                    ?_assertEqual(
+                        ok,
+                        emqx_tls_lib:validate_key_matches_cert(key_pem(Key), undefined, ChainPEM)
+                    ),
+                    %% Only the first certificate counts.
+                    ?_assertEqual(
+                        {error, #{reason => key_cert_mismatch}},
+                        emqx_tls_lib:validate_key_matches_cert(
+                            key_pem(Key), undefined, certs_pem([Inter, Peer])
+                        )
+                    ),
+                    ?_assertEqual(
+                        {error, #{reason => key_cert_mismatch}},
+                        emqx_tls_lib:validate_key_matches_cert(
+                            key_pem(Key), undefined, certs_pem([SameAlgPeer])
+                        )
+                    ),
+                    ?_assertEqual(
+                        {error, #{reason => key_cert_mismatch}},
+                        emqx_tls_lib:validate_key_matches_cert(
+                            key_pem(Key), undefined, certs_pem([OtherPeer])
+                        )
+                    )
+                ]}
+            ]
+        end,
+        Chains
+    ).
+
+key_matches_cert_encrypted_test_() ->
+    #{peer := Peer, key := Key} = test_chain(ec),
+    Password = <<"secretP@ss">>,
+    KeyPEM = key_pem(Key, Password),
+    CertPEM = certs_pem([Peer]),
+    [
+        ?_assertEqual(ok, emqx_tls_lib:validate_key_matches_cert(KeyPEM, Password, CertPEM)),
+        ?_assertEqual(
+            {error, #{reason => encrypted_keyfile_missing_password}},
+            emqx_tls_lib:validate_key_matches_cert(KeyPEM, undefined, CertPEM)
+        ),
+        ?_assertEqual(
+            {error, #{reason => bad_password_or_invalid_keyfile}},
+            emqx_tls_lib:validate_key_matches_cert(KeyPEM, <<"wrong">>, CertPEM)
+        ),
+        ?_assertEqual(
+            {error, #{reason => no_certificate_found}},
+            emqx_tls_lib:validate_key_matches_cert(KeyPEM, Password, <<>>)
+        )
+    ].
+
+other_alg(rsa) -> ec;
+other_alg(ec) -> ed25519;
+other_alg(ed25519) -> rsa.
+
+%% A peer certificate and its key, signed by an intermediate CA, signed by a root CA.
+%% The CAs have keys of other algorithms than the peer.
+test_chain(PeerAlg) ->
+    KeyGen = fun
+        (rsa) -> {rsa, 2048, 65537};
+        (ec) -> {namedCurve, secp256r1};
+        (ed25519) -> {namedCurve, ed25519}
+    end,
+    #{server_config := Conf} = public_key:pkix_test_data(#{
+        server_chain => #{
+            root => [{key, KeyGen(other_alg(PeerAlg))}],
+            intermediates => [[{key, KeyGen(other_alg(other_alg(PeerAlg)))}]],
+            peer => [{key, KeyGen(PeerAlg)}]
+        },
+        client_chain => #{
+            root => [{key, KeyGen(ec)}],
+            intermediates => [],
+            peer => [{key, KeyGen(ec)}]
+        }
+    }),
+    Peer = proplists:get_value(cert, Conf),
+    CAs = proplists:get_value(cacerts, Conf),
+    [Inter] = [C || C <- CAs, public_key:pkix_is_issuer(Peer, C)],
+    [Root] = [C || C <- CAs, C =/= Inter, public_key:pkix_is_issuer(Inter, C)],
+    #{peer => Peer, inter => Inter, root => Root, key => proplists:get_value(key, Conf)}.
+
+certs_pem(DERs) ->
+    public_key:pem_encode([{'Certificate', DER, not_encrypted} || DER <- DERs]).
+
+key_pem({Type, DER}) ->
+    public_key:pem_encode([{Type, DER, not_encrypted}]).
+
+key_pem({Type, DER}, Password) ->
+    Key = public_key:der_decode(Type, DER),
+    Salt = crypto:strong_rand_bytes(8),
+    Entry = public_key:pem_entry_encode(
+        Type, Key, {{"DES-EDE3-CBC", Salt}, binary_to_list(Password)}
+    ),
+    public_key:pem_encode([Entry]).

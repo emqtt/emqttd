@@ -29,7 +29,9 @@
     pem_dir/1,
     is_managed_ssl_file/1,
     validate_certs_pem/1,
-    validate_key_pem/2
+    validate_cert_chain_pem/1,
+    validate_key_pem/2,
+    validate_key_matches_cert/3
 ]).
 
 -export([
@@ -45,6 +47,7 @@
 -include_lib("emqx/include/emqx_config.hrl").
 -include("emqx_managed_certs.hrl").
 -include_lib("snabbkaffe/include/trace.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 -define(IS_TRUE(Val), ((Val =:= true) orelse (Val =:= <<"true">>))).
 -define(IS_FALSE(Val), ((Val =:= false) orelse (Val =:= <<"false">>))).
@@ -488,27 +491,124 @@ is_pem(MaybePem) ->
 
 -doc """
 Checks that `PEM` holds one or more X.509 certificates and nothing else, such
-as the content of a `certfile` or a `cacertfile`. Each certificate must decode.
+as the content of a `cacertfile`. Each certificate must decode.
 """.
 -spec validate_certs_pem(binary()) -> ok | {error, #{reason := atom(), type => atom()}}.
 validate_certs_pem(PEM) ->
+    case decode_certs_pem(PEM) of
+        {ok, _DERs} -> ok;
+        {error, Reason} -> {error, Reason}
+    end.
+
+-doc """
+Checks that `PEM` is one certificate chain, such as the content of a `certfile`.
+The first certificate is the end-entity certificate. Each certificate is
+followed by the certificate of its issuer, which signed it. The chain can end
+with a self-signed root CA certificate. No other certificate is allowed.
+`position` in an error is the 1-based index of the certificate that fails.
+""".
+-spec validate_cert_chain_pem(binary()) ->
+    ok | {error, #{reason := atom(), type => atom(), position => pos_integer()}}.
+validate_cert_chain_pem(PEM) ->
+    maybe
+        {ok, DERs} ?= decode_certs_pem(PEM),
+        validate_chain_links(DERs, 1)
+    end.
+
+-doc """
+Checks that the private key in `KeyPEM` belongs to the first certificate in
+`CertsPEM`: a test message signed with the key verifies with the public key in
+the certificate. An encrypted key is decrypted with `Password`, as in
+`validate_key_pem/2`.
+""".
+-spec validate_key_matches_cert(binary(), undefined | binary(), binary()) ->
+    ok | {error, #{reason := atom(), type => atom()}}.
+validate_key_matches_cert(KeyPEM, Password, CertsPEM) ->
+    maybe
+        {ok, Key} ?= decode_key_pem(KeyPEM, ensure_str(Password)),
+        {ok, [DER | _]} ?= decode_certs_pem(CertsPEM),
+        case is_key_of_cert(Key, DER) of
+            true -> ok;
+            false -> {error, #{reason => key_cert_mismatch}}
+        end
+    end.
+
+decode_certs_pem(PEM) ->
     try public_key:pem_decode(PEM) of
         [] -> {error, #{reason => no_certificate_found}};
-        Entries -> validate_cert_entries(Entries)
+        Entries -> decode_cert_entries(Entries, [])
     catch
         _:_ -> {error, #{reason => failed_to_parse_certfile}}
     end.
 
-validate_cert_entries([]) ->
-    ok;
-validate_cert_entries([{'Certificate', DER, not_encrypted} | Rest]) ->
+decode_cert_entries([], DERs) ->
+    {ok, lists:reverse(DERs)};
+decode_cert_entries([{'Certificate', DER, not_encrypted} | Rest], DERs) ->
     try public_key:pkix_decode_cert(DER, otp) of
-        _ -> validate_cert_entries(Rest)
+        _ -> decode_cert_entries(Rest, [DER | DERs])
     catch
         _:_ -> {error, #{reason => failed_to_decode_certificate}}
     end;
-validate_cert_entries([{Type, _DER, _EncryptionData} | _]) ->
+decode_cert_entries([{Type, _DER, _EncryptionData} | _], _DERs) ->
     {error, #{reason => not_a_certificate, type => Type}}.
+
+validate_chain_links([_Last], _Position) ->
+    ok;
+validate_chain_links([DER, IssuerDER | Rest], Position) ->
+    case public_key:pkix_is_self_signed(DER) of
+        true ->
+            %% A root CA certificate can only end the chain.
+            {error, #{reason => self_signed_cert_not_last, position => Position}};
+        false ->
+            case is_issued_by(DER, IssuerDER) of
+                true -> validate_chain_links([IssuerDER | Rest], Position + 1);
+                false -> {error, #{reason => cert_not_issued_by_next, position => Position}}
+            end
+    end.
+
+%% The issuer name of `DER' is the subject name of `IssuerDER', and the public key
+%% of `IssuerDER' verifies the signature of `DER'.
+is_issued_by(DER, IssuerDER) ->
+    try
+        public_key:pkix_is_issuer(DER, IssuerDER) andalso
+            public_key:pkix_verify(DER, cert_public_key(IssuerDER))
+    catch
+        _:_ -> false
+    end.
+
+is_key_of_cert(Key, DER) ->
+    Message = <<"emqx private key check">>,
+    Digest = sign_digest(Key),
+    try
+        Signature = public_key:sign(Message, Digest, Key),
+        public_key:verify(Message, Digest, Signature, cert_public_key(DER))
+    catch
+        %% For example, a key and a certificate of different algorithms.
+        _:_ -> false
+    end.
+
+%% EdDSA, ML-DSA and SLH-DSA keys sign the message itself, with no digest.
+sign_digest(#'ECPrivateKey'{parameters = {namedCurve, Curve}}) when
+    Curve =:= ?'id-Ed25519'; Curve =:= ?'id-Ed448'
+->
+    none;
+sign_digest(#'ECPrivateKey'{}) ->
+    sha256;
+sign_digest(#'RSAPrivateKey'{}) ->
+    sha256;
+sign_digest({#'RSAPrivateKey'{}, #'RSASSA-PSS-params'{}}) ->
+    sha256;
+sign_digest(#'DSAPrivateKey'{}) ->
+    sha256;
+sign_digest(_) ->
+    none.
+
+%% The public key of a certificate, in the form that `public_key:verify/4' takes.
+cert_public_key(DER) ->
+    #'Certificate'{tbsCertificate = #'TBSCertificate'{subjectPublicKeyInfo = SPKI}} =
+        public_key:pkix_decode_cert(DER, plain),
+    SPKIDER = public_key:der_encode('SubjectPublicKeyInfo', SPKI),
+    public_key:pem_entry_decode({'SubjectPublicKeyInfo', SPKIDER, not_encrypted}).
 
 -doc """
 Checks that `PEM` holds exactly one private key, and that the key decodes. An
@@ -535,16 +635,18 @@ do_validate_certfile(PEM) ->
     end.
 
 do_validate_keyfile(PEM, Password) ->
+    case decode_key_pem(PEM, Password) of
+        {ok, _Key} -> ok;
+        {error, Reason} -> {error, Reason}
+    end.
+
+decode_key_pem(PEM, Password) ->
     try public_key:pem_decode(PEM) of
         [{Type, _DER, _EncryptionData} = Entry] ->
             %% Ensure it's actually a key type, not a certificate
-            case is_key_type(Type) andalso der_decode_file(Entry, Password) of
-                {ok, _} ->
-                    ok;
-                false ->
-                    {error, #{reason => not_a_private_key}};
-                {error, Reason} ->
-                    {error, Reason}
+            case is_key_type(Type) of
+                true -> decode_key_entry(Entry, Password);
+                false -> {error, #{reason => not_a_private_key}}
             end;
         _ ->
             {error, #{reason => failed_to_parse_keyfile}}
@@ -558,15 +660,15 @@ is_key_type('DSAPrivateKey') -> true;
 is_key_type('PrivateKeyInfo') -> true;
 is_key_type(_) -> false.
 
-der_decode_file({Type, DER, not_encrypted}, _Password) ->
+decode_key_entry({Type, DER, not_encrypted}, _Password) ->
     try
         {ok, public_key:der_decode(Type, DER)}
     catch
         _:_ -> {error, #{reason => failed_to_decode, type => Type}}
     end;
-der_decode_file({_EncType, _EncDER, _EncryptionData}, Password) when ?NO_PWD(Password) ->
+decode_key_entry({_EncType, _EncDER, _EncryptionData}, Password) when ?NO_PWD(Password) ->
     {error, #{reason => encrypted_keyfile_missing_password}};
-der_decode_file({_EncType, _EncDER, _EncryptionData} = EncryptedEntry, Password) ->
+decode_key_entry({_EncType, _EncDER, _EncryptionData} = EncryptedEntry, Password) ->
     try
         {ok, public_key:pem_entry_decode(EncryptedEntry, emqx_secret:unwrap(Password))}
     catch
