@@ -99,6 +99,7 @@ t_authenticate(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -158,6 +159,7 @@ t_authenticate_bad_props(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>
@@ -182,6 +184,7 @@ t_authenticate_bad_username(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = <<"badusername">>,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -207,6 +210,7 @@ t_authenticate_bad_password(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -326,6 +330,7 @@ t_update_user_keys(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,

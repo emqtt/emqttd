@@ -2518,15 +2518,17 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
             {error, emqx_reason_codes:connack_error(Reason)}
     end.
 
-complete_enhanced_auth(#{authn_identity := Identity} = AuthResult, Properties, Channel) ->
-    case bind_authn_identity(Identity, Channel) of
-        {ok, BoundChannel} ->
-            Result = maps:without([authn_identity, username], AuthResult),
-            apply_enhanced_auth_result(Result, Properties, BoundChannel);
-        {error, ReasonCode} = Error ->
-            log_auth_failure(emqx_reason_codes:name(ReasonCode)),
-            Error
-    end;
+%% Compare the name sent in CONNECT. The effective clientinfo username may come from a certificate.
+complete_enhanced_auth(
+    #{authn_identity := Username} = AuthResult,
+    Properties,
+    #channel{conninfo = #{username := Username}} = Channel
+) when is_binary(Username), byte_size(Username) > 0 ->
+    Result = maps:without([authn_identity, username], AuthResult),
+    apply_enhanced_auth_result(Result, Properties, Channel);
+complete_enhanced_auth(#{authn_identity := _}, _Properties, _Channel) ->
+    log_auth_failure(not_authorized),
+    {error, ?RC_NOT_AUTHORIZED};
 complete_enhanced_auth(AuthResult, Properties, Channel) ->
     apply_enhanced_auth_result(AuthResult, Properties, Channel).
 
@@ -2535,38 +2537,6 @@ apply_enhanced_auth_result(AuthResult, Properties, #channel{clientinfo = ClientI
         clientinfo = merge_auth_result(ClientInfo, AuthResult),
         auth_cache = #{}
     }}.
-
-bind_authn_identity(Identity, _) when not is_binary(Identity); Identity =:= <<>> ->
-    {error, ?RC_NOT_AUTHORIZED};
-bind_authn_identity(
-    Identity,
-    #channel{conn_state = connecting, conninfo = ConnInfo, clientinfo = ClientInfo} = Channel
-) ->
-    Username = maps:get(username, ClientInfo),
-    case
-        matches_connect_username(maps:get(username, ConnInfo), Identity) andalso
-            matches_connect_username(Username, Identity)
-    of
-        true ->
-            Bound = Channel#channel{
-                conninfo = ConnInfo#{username := Identity},
-                clientinfo = ClientInfo#{username := Identity}
-            },
-            case Username =/= Identity andalso emqx_banned:check(Bound#channel.clientinfo) of
-                true -> {error, ?RC_BANNED};
-                false -> {ok, Bound}
-            end;
-        false ->
-            {error, ?RC_NOT_AUTHORIZED}
-    end;
-bind_authn_identity(Identity, #channel{clientinfo = #{username := Identity}} = Channel) ->
-    {ok, Channel};
-bind_authn_identity(_, _) ->
-    {error, ?RC_NOT_AUTHORIZED}.
-
-matches_connect_username(undefined, _) -> true;
-matches_connect_username(<<>>, _) -> true;
-matches_connect_username(Username, Identity) -> Username =:= Identity.
 
 log_auth_failure(Reason) ->
     ?SLOG_THROTTLE(

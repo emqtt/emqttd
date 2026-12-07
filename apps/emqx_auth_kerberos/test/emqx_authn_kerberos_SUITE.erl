@@ -109,6 +109,7 @@ t_authenticate(_Config) ->
     {ok, C} = emqtt:start_link(
         #{
             clientid => <<"kerberos-test">>,
+            username => <<"krb_authn_cli">>,
             host => ?HOST,
             port => ?PORT,
             proto_ver => v5,
@@ -136,6 +137,7 @@ t_authenticate_bad_method(_Config) ->
     Args = emqx_authn_kerberos_client:auth_args(?CLI_KEYTAB_FILE, ?CLI_PRINCIPAL, Method),
     {ok, C} = emqtt:start_link(
         #{
+            username => <<"krb_authn_cli">>,
             host => ?HOST,
             port => ?PORT,
             proto_ver => v5,
@@ -158,6 +160,7 @@ t_authenticate_bad_token(_Config) ->
     ),
     {ok, C} = emqtt:start_link(
         #{
+            username => <<"krb_authn_cli">>,
             host => ?HOST,
             port => ?PORT,
             proto_ver => v5,
