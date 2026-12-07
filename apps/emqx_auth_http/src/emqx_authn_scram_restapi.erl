@@ -78,7 +78,7 @@ authenticate(
     State
 ) ->
     RetrieveFun = fun(Username) ->
-        retrieve(Username, Credential, State)
+        retrieve(Credential#{username => Username}, State)
     end,
     OnErrFun = fun(Msg, Reason) ->
         ?TRACE_AUTHN_PROVIDER(Msg, #{
@@ -100,7 +100,6 @@ destroy(#{resource_id := ResourceId}) ->
 %%--------------------------------------------------------------------
 
 retrieve(
-    Username,
     Credential,
     #{
         resource_id := ResourceId,
@@ -109,7 +108,7 @@ retrieve(
         cache_key_template := CacheKeyTemplate
     } = State
 ) ->
-    case emqx_authn_http:generate_request(Credential#{username := Username}, State) of
+    case emqx_authn_http:generate_request(Credential, State) of
         {ok, Request} ->
             CacheKey = emqx_auth_template:cache_key(Credential, CacheKeyTemplate),
             Response = emqx_authn_utils:cached_simple_sync_query(

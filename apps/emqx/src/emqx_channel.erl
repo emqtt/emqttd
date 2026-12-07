@@ -2490,22 +2490,15 @@ authentication_pipeline(Credential, Channel) ->
         ]
     ).
 
-do_authenticate(
-    #{auth_method := AuthMethod} = Credential,
-    #channel{clientinfo = ClientInfo} = Channel
-) ->
+do_authenticate(#{auth_method := AuthMethod} = Credential, Channel) ->
     Properties = #{'Authentication-Method' => AuthMethod},
     case emqx_access_control:authenticate(Credential) of
         {ok, AuthResult} ->
-            {ok, Properties, Channel#channel{
-                clientinfo = merge_auth_result(ClientInfo, AuthResult),
-                auth_cache = #{}
-            }};
+            complete_enhanced_auth(AuthResult, Properties, Channel);
         {ok, AuthResult, AuthData} ->
-            {ok, Properties#{'Authentication-Data' => AuthData}, Channel#channel{
-                clientinfo = merge_auth_result(ClientInfo, AuthResult),
-                auth_cache = #{}
-            }};
+            complete_enhanced_auth(
+                AuthResult, Properties#{'Authentication-Data' => AuthData}, Channel
+            );
         {continue, AuthCache} ->
             {continue, Properties, Channel#channel{auth_cache = AuthCache}};
         {continue, AuthData, AuthCache} ->
@@ -2524,6 +2517,56 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
             log_auth_failure(Reason),
             {error, emqx_reason_codes:connack_error(Reason)}
     end.
+
+complete_enhanced_auth(#{authn_identity := Identity} = AuthResult, Properties, Channel) ->
+    case bind_authn_identity(Identity, Channel) of
+        {ok, BoundChannel} ->
+            Result = maps:without([authn_identity, username], AuthResult),
+            apply_enhanced_auth_result(Result, Properties, BoundChannel);
+        {error, ReasonCode} = Error ->
+            log_auth_failure(emqx_reason_codes:name(ReasonCode)),
+            Error
+    end;
+complete_enhanced_auth(AuthResult, Properties, Channel) ->
+    apply_enhanced_auth_result(AuthResult, Properties, Channel).
+
+apply_enhanced_auth_result(AuthResult, Properties, #channel{clientinfo = ClientInfo} = Channel) ->
+    {ok, Properties, Channel#channel{
+        clientinfo = merge_auth_result(ClientInfo, AuthResult),
+        auth_cache = #{}
+    }}.
+
+bind_authn_identity(Identity, _) when not is_binary(Identity); Identity =:= <<>> ->
+    {error, ?RC_NOT_AUTHORIZED};
+bind_authn_identity(
+    Identity,
+    #channel{conn_state = connecting, conninfo = ConnInfo, clientinfo = ClientInfo} = Channel
+) ->
+    Username = maps:get(username, ClientInfo),
+    case
+        matches_connect_username(maps:get(username, ConnInfo), Identity) andalso
+            matches_connect_username(Username, Identity)
+    of
+        true ->
+            Bound = Channel#channel{
+                conninfo = ConnInfo#{username := Identity},
+                clientinfo = ClientInfo#{username := Identity}
+            },
+            case Username =/= Identity andalso emqx_banned:check(Bound#channel.clientinfo) of
+                true -> {error, ?RC_BANNED};
+                false -> {ok, Bound}
+            end;
+        false ->
+            {error, ?RC_NOT_AUTHORIZED}
+    end;
+bind_authn_identity(Identity, #channel{clientinfo = #{username := Identity}} = Channel) ->
+    {ok, Channel};
+bind_authn_identity(_, _) ->
+    {error, ?RC_NOT_AUTHORIZED}.
+
+matches_connect_username(undefined, _) -> true;
+matches_connect_username(<<>>, _) -> true;
+matches_connect_username(Username, Identity) -> Username =:= Identity.
 
 log_auth_failure(Reason) ->
     ?SLOG_THROTTLE(

@@ -26,6 +26,7 @@
     }.
 
 -type authn_result() :: #{
+    authn_identity => binary(),
     is_superuser => boolean(),
     client_attrs => #{binary() => binary()},
     clientid_override => binary(),

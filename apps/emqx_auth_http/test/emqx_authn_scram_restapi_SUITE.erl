@@ -170,16 +170,21 @@ test_oauth2_client_credentials(Method) ->
     end.
 
 t_authenticate(_Config) ->
-    Username = <<"u">>,
-    Password = <<"p">>,
-
-    set_user_handler(Username, Password),
     init_auth(),
-
     ok = emqx_config:put([mqtt, idle_timeout], 500),
-
-    {ok, Pid} = create_connection(Username, Password),
-    emqx_mqtt_test_client:stop(Pid).
+    ok = emqx_authn_test_lib:enable_node_cache(true),
+    try
+        lists:foreach(
+            fun({Username, Password}) ->
+                set_user_handler(Username, Password),
+                {ok, Pid} = create_connection(Username, Password),
+                emqx_mqtt_test_client:stop(Pid)
+            end,
+            [{<<"first">>, <<"p1">>}, {<<"second">>, <<"p2">>}]
+        )
+    after
+        ok = emqx_authn_test_lib:enable_node_cache(false)
+    end.
 
 t_authenticate_bad_props(_Config) ->
     Username = <<"u">>,
@@ -596,11 +601,15 @@ create_connection(Username, Password) ->
     ?CONNACK_PACKET(
         ?RC_SUCCESS,
         _,
-        #{'Authentication-Data' := ServerFinalMessage}
+        #{'Authentication-Data' := ServerFinalMessage, 'Assigned-Client-Identifier' := ClientId}
     ) = receive_packet(),
 
     ok = sasl_auth_scram:check_server_final_message(
         ServerFinalMessage, ClientCache#{algorithm => ?ALGORITHM}
+    ),
+    ?assertMatch(
+        #{clientinfo := #{username := Username}, conninfo := #{username := Username}},
+        emqx_cm:get_chan_info(ClientId)
     ),
     {ok, Pid}.
 

@@ -426,7 +426,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
     Config = config(),
     {ok, State} = emqx_authn_scram_mnesia:create(<<"id">>, Config),
 
-    Username = <<"u">>,
+    Username = <<"u,=">>,
     Password = <<"p">>,
 
     UserInfo0 = UserInfo#{
@@ -436,7 +436,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
 
     {ok, _} = emqx_authn_scram_mnesia:add_user(UserInfo0, State),
 
-    ClientFirstMessage = sasl_auth_scram:client_first_message(Username),
+    ClientFirstMessage = sasl_auth_scram:client_first_message(<<"u=2C=3D">>),
 
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_mnesia:authenticate(
@@ -472,7 +472,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
         ServerFinalMessage, ClientCache#{algorithm => sha512}
     ),
 
-    ?assertMatch(#{is_superuser := ExpectedIsSuperuser}, UserInfo1),
+    ?assertMatch(#{is_superuser := ExpectedIsSuperuser, authn_identity := Username}, UserInfo1),
 
     ok = emqx_authn_scram_mnesia:destroy(State).
 

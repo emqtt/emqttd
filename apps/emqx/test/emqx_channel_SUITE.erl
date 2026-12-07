@@ -222,6 +222,66 @@ t_handle_in_extended_reauthentication(_) ->
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
     end.
 
+t_enhanced_auth_username(_) ->
+    mock_cm_open_session(),
+    Identity = <<"scram-user">>,
+    Props = #{'Authentication-Method' => <<"method">>},
+    {ok, Agent} = emqx_utils_agent:start_link({stop, {ok, #{authn_identity => Identity}}}),
+    ok = emqx_hooks:add(
+        'client.authenticate', {?MODULE, authenticate_continue, [self(), Agent]}, ?HP_HIGHEST
+    ),
+    try
+        Connect = fun(Username, PeerUsername) ->
+            Channel = channel(clientinfo(#{username => PeerUsername}), #{conn_state => idle}),
+            Pkt = (connpkt(Props))#mqtt_packet_connect{
+                proto_ver = ?MQTT_PROTO_V5, username = Username
+            },
+            emqx_channel:handle_in(?CONNECT_PACKET(Pkt), Channel)
+        end,
+        lists:foreach(
+            fun(Username) ->
+                {continue, _, Connected} = Connect(Username, undefined),
+                ?assertMatch(#{username := Identity}, emqx_channel:info(clientinfo, Connected)),
+                ?assertMatch(#{username := Identity}, emqx_channel:info(conninfo, Connected))
+            end,
+            [undefined, <<>>, Identity]
+        ),
+        ?assertMatch(
+            {shutdown, not_authorized, ?CONNACK_PACKET(?RC_NOT_AUTHORIZED), _},
+            Connect(<<"other">>, Identity)
+        ),
+        ?assertMatch(
+            {shutdown, not_authorized, ?CONNACK_PACKET(?RC_NOT_AUTHORIZED), _},
+            Connect(undefined, <<"other">>)
+        ),
+        {continue, _, Channel1} = Connect(Identity, undefined),
+        Reauth = ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Props),
+        ?assertMatch({ok, ?AUTH_PACKET(?RC_SUCCESS), _}, emqx_channel:handle_in(Reauth, Channel1)),
+        ok = emqx_utils_agent:set(Agent, {stop, {continue, #{}}}),
+        {ok, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), Channel2} = emqx_channel:handle_in(
+            Reauth, Channel1
+        ),
+        ok = emqx_utils_agent:set(Agent, {stop, {ok, #{authn_identity => <<"other">>}, <<>>}}),
+        ?assertMatch(
+            {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}], _},
+            emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
+        ),
+        ok = emqx_utils_agent:set(Agent, {stop, {ok, #{authn_identity => Identity}}}),
+        UnnamedClient = (emqx_channel:info(clientinfo, Channel1))#{username := undefined},
+        UnnamedChannel = emqx_channel:set_field(clientinfo, UnnamedClient, Channel1),
+        ?assertMatch(
+            {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}], _},
+            emqx_channel:handle_in(Reauth, UnnamedChannel)
+        ),
+        ok = meck:expect(emqx_banned, check, fun(#{username := Name}) -> Name =:= Identity end),
+        ?assertMatch(
+            {shutdown, banned, ?CONNACK_PACKET(?RC_BANNED), _}, Connect(undefined, undefined)
+        )
+    after
+        ok = meck:expect(emqx_banned, check, fun(_) -> false end),
+        ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
+    end.
+
 t_handle_in_unexpected_packet(_) ->
     Channel = emqx_channel:set_field(conn_state, idle, channel()),
     Packet = ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR),
