@@ -186,6 +186,32 @@ t_publish_selects_exact_tool_id(_Config) ->
         ok
     end.
 
+-doc "Check that a stored config with a repeated tool ID runs the entry the API returns.".
+t_stored_duplicate_tool_runs_listed_entry(_Config) ->
+    Tool = fun(Prefix) ->
+        #{
+            <<"Message_Publish">> => #{
+                <<"type">> => <<"message__publish">>,
+                <<"id">> => <<"dup">>,
+                <<"desc">> => <<"Duplicate">>,
+                <<"topic_prefix">> => Prefix
+            }
+        }
+    end,
+    Name = emqx_agent_plugin_config_fixture:name_vsn(),
+    _ = emqx_agent_plugin_config_fixture:put_plugin_config(Name, #{
+        <<"tools">> => [Tool(<<"first/">>), Tool(<<"second/">>)]
+    }),
+    ok = emqx_agent_config:init_config(),
+    ok = emqx_agent_tool_registry:reconcile(),
+    {ok, #{<<"topic_prefix">> := Listed}} = emqx_agent_config:lookup_tool(
+        <<"message__publish">>, <<"dup">>
+    ),
+    {ok, #{context := #{<<"topic_prefix">> := Running}}} =
+        emqx_agent_tool_registry:lookup(<<"message__publish">>, <<"dup">>),
+    ?assertEqual(<<"first/">>, Listed),
+    ?assertEqual(Listed, Running).
+
 -doc "Check that a request topic with extra levels emits a rejection event and runs no tool.".
 t_rejects_unencoded_request_topic(_Config) ->
     ShortTopic = <<?TOPIC_PREFIX/binary, "x">>,

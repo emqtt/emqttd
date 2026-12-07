@@ -136,6 +136,34 @@ t_accept_pipeline_with_duplicate_existing_tool_refs(_Config) ->
     },
     ?assertEqual(ok, validate_config(Config)).
 
+-doc "Reject a config that repeats a tool, connection, or pipeline ID.".
+t_reject_duplicate_ids(_Config) ->
+    [Connection] = maps:get(<<"connections">>, sample_config()),
+    [Pipeline] = maps:get(<<"pipelines">>, sample_config()),
+    lists:foreach(
+        fun(#{config := Config, expected := Expected}) ->
+            ?assertEqual({error, Expected}, validate_config(Config)),
+            {ok, ConfigWithDefaults} = encode_with_defaults(Config),
+            ?assertEqual(
+                {error, Expected}, emqx_agent_config:update_config(#{}, ConfigWithDefaults)
+            )
+        end,
+        [
+            #{
+                config => sample_config_with_tools([publish_tool(), publish_tool()]),
+                expected => {duplicate_tools, [<<"message__publish@pub">>]}
+            },
+            #{
+                config => (sample_config())#{<<"connections">> => [Connection, Connection]},
+                expected => {duplicate_connections, [<<"pg-main">>]}
+            },
+            #{
+                config => (sample_config())#{<<"pipelines">> => [Pipeline, Pipeline]},
+                expected => {duplicate_pipelines, [<<"pipe-main">>]}
+            }
+        ]
+    ).
+
 decode(Config) ->
     try
         PrivDir = code:priv_dir(emqx_agent),
@@ -225,6 +253,10 @@ unwrap_union(Value) ->
 
 sample_config_with_tool(Tool) ->
     (sample_config())#{<<"tools">> => [Tool]}.
+
+sample_config_with_tools(Tools) ->
+    #{<<"tools">> := SampleTools} = Config = sample_config(),
+    Config#{<<"tools">> => Tools ++ tl(SampleTools)}.
 
 stream_write_tool(Format) ->
     Tool0 = #{
