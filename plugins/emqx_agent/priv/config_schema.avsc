@@ -27,6 +27,7 @@
               {"name": "id", "type": "string", "description": "$tool_id_desc"},
               {"name": "desc", "type": "string", "description": "$tool_desc_desc"},
               {"name": "topic_prefix", "type": "string", "description": "$tool_topic_prefix_desc"},
+              {"name": "response_topic_scope", "type": "string", "default": "", "description": "$tool_response_topic_scope_desc"},
               {"name": "request_payload_schema", "type": "string", "default": "", "description": "$tool_request_payload_schema_desc"},
               {"name": "payload_type", "type": "string", "default": "json", "description": "$tool_response_payload_type_desc"},
               {"name": "autodiscover_images", "type": "boolean", "default": true, "description": "$tool_autodiscover_images_desc"},

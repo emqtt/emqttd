@@ -13,7 +13,8 @@
     cap_request_topic/3,
     parse_cap_request_topic/1,
     cap_response_topic/3,
-    cap_tmp_response_prefix/0,
+    mqtt_response_prefix/0,
+    mqtt_response_topic/2,
     pipe_events_topic/2,
     req_id_from_cap_response_topic/1
 ]).
@@ -38,8 +39,17 @@ cap_response_topic(Type, ToolId, ReqId) ->
 parse_cap_request_topic(Topic) ->
     parse_cap_topic(<<"request">>, Topic).
 
-cap_tmp_response_prefix() ->
-    <<?AGENT_CAP_PREFIX/binary, "tmp/response/">>.
+mqtt_response_prefix() ->
+    <<?AGENT_CAP_PREFIX/binary, "mqtt_response/">>.
+
+-doc "Build the MQTT reply topic from a response topic scope and a request nonce.".
+-spec mqtt_response_topic(binary(), binary()) -> binary().
+mqtt_response_topic(ResponseScope, Nonce) ->
+    Root = mqtt_response_prefix(),
+    case ResponseScope of
+        <<>> -> <<Root/binary, Nonce/binary>>;
+        _ -> <<Root/binary, ResponseScope/binary, "/", Nonce/binary>>
+    end.
 
 pipe_events_topic(PipelineId, Iid) ->
     <<?AGENT_PIPE_PREFIX/binary, PipelineId/binary, "/inst/", Iid/binary, "/events">>.

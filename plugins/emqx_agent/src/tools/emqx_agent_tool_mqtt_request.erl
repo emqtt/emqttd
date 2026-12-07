@@ -20,6 +20,8 @@ Context keys:
   <<"id">>          => binary()  — unique instance identifier
   <<"desc">>        => binary()  — human-readable description
   <<"topic_prefix">> => binary()  — prepended to the agent-supplied topic
+  <<"response_topic_scope">> => binary() — optional levels between $cap/mqtt_response/
+                                            and the request nonce
 
 Input args:
   topic       => binary()   — topic suffix; combined with topic_prefix
@@ -41,8 +43,8 @@ Tool output (in `data`):
 -include_lib("emqx/include/emqx.hrl").
 
 -define(TOOL_TYPE, <<"message__request">>).
--define(RESPONSE_TOPIC_PREFIX, <<"$cap/tmp/response/">>).
 -define(DEFAULT_TIMEOUT_MS, 5000).
+-define(NONCE_BYTES, 16).
 
 -define(DEFAULT_REQUEST_PAYLOAD_SCHEMA, #{
     <<"description">> => <<"Request payload (any JSON value or string)">>
@@ -79,7 +81,7 @@ Tool output (in `data`):
     <<"required">> => [<<"topic">>, <<"payload">>]
 }).
 
--export([init/0, deinit/0, create/1, destroy/1, to_map/1, handle_invoke/2]).
+-export([init/0, deinit/0, validate/1, create/1, destroy/1, to_map/1, handle_invoke/2]).
 
 %%--------------------------------------------------------------------
 %% Public API
@@ -93,13 +95,26 @@ init() ->
 deinit() ->
     emqx_agent_tool_registry:unregister_type(?TOOL_TYPE).
 
+-doc "Check that the response topic scope produces valid reply topics.".
+-spec validate(map()) -> ok | {error, invalid_response_topic_scope}.
+validate(#{<<"response_topic_scope">> := ResponseScope}) ->
+    case is_valid_response_scope(ResponseScope) of
+        true -> ok;
+        false -> {error, invalid_response_topic_scope}
+    end;
+validate(#{}) ->
+    ok.
+
 -spec create(Context :: map()) -> {ok, map()} | {error, term()}.
 create(#{<<"id">> := ToolId, <<"desc">> := Desc, <<"topic_prefix">> := TopicPrefix} = Context) ->
     case request_payload_schema(Context) of
         {ok, RequestPayloadSchema} ->
-            create_with_request_payload_schema(
-                ToolId, Desc, TopicPrefix, RequestPayloadSchema, Context
-            );
+            maybe
+                ok ?= validate(Context),
+                create_with_request_payload_schema(
+                    ToolId, Desc, TopicPrefix, RequestPayloadSchema, Context
+                )
+            end;
         {error, Reason} ->
             {error, {invalid_request_payload_schema, Reason}}
     end.
@@ -142,6 +157,7 @@ to_map(#{
         <<"type">> => ?TOOL_TYPE,
         <<"description">> => Desc,
         <<"topic_prefix">> => TopicPrefix,
+        <<"response_topic_scope">> => maps:get(<<"response_topic_scope">>, Ctx, <<>>),
         <<"request_payload_schema">> => maps:get(
             <<"request_payload_schema">>, Ctx, ?DEFAULT_REQUEST_PAYLOAD_SCHEMA
         ),
@@ -166,19 +182,17 @@ do_request(TopicPrefix, Context, Request) ->
     Qos = maps:get(<<"qos">>, Args, 0),
     TimeoutMs = maps:get(<<"timeout_ms">>, Args, ?DEFAULT_TIMEOUT_MS),
 
-    FullTopic = <<TopicPrefix/binary, TopicSuffix/binary>>,
+    RequestTopic = <<TopicPrefix/binary, TopicSuffix/binary>>,
+    ResponseScope = maps:get(<<"response_topic_scope">>, Context, <<>>),
+    ResponseTopic = emqx_agent_topics:mqtt_response_topic(ResponseScope, new_nonce()),
 
-    %% Unique response topic — scoped to this request.
-    Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    ResponseTopic = <<?RESPONSE_TOPIC_PREFIX/binary, Unique/binary>>,
+    do_round_trip(RequestTopic, MsgPayload, From, Qos, ResponseTopic, TimeoutMs, Context).
 
-    do_round_trip(FullTopic, MsgPayload, From, Qos, ResponseTopic, TimeoutMs, Context).
-
-do_round_trip(FullTopic, MsgPayload, From, Qos, ResponseTopic, TimeoutMs, Context) ->
+do_round_trip(RequestTopic, MsgPayload, From, Qos, ResponseTopic, TimeoutMs, Context) ->
     %% Subscribe before publishing so we cannot miss the response.
     ok = emqx:subscribe(ResponseTopic),
 
-    Msg = emqx_message:make(From, Qos, FullTopic, MsgPayload),
+    Msg = emqx_message:make(From, Qos, RequestTopic, MsgPayload),
     Msg2 = emqx_message:set_header(properties, #{'Response-Topic' => ResponseTopic}, Msg),
     _ = emqx_broker:publish(Msg2),
 
@@ -193,6 +207,30 @@ do_round_trip(FullTopic, MsgPayload, From, Qos, ResponseTopic, TimeoutMs, Contex
     ok = emqx:unsubscribe(ResponseTopic),
 
     Result.
+
+new_nonce() ->
+    binary:encode_hex(crypto:strong_rand_bytes(?NONCE_BYTES), lowercase).
+
+%% An empty scope is valid. Otherwise every level must be nonempty, must not start or
+%% end with whitespace, and the resulting reply topic must be a valid topic name.
+is_valid_response_scope(<<>>) ->
+    true;
+is_valid_response_scope(ResponseScope) when is_binary(ResponseScope) ->
+    Topic = emqx_agent_topics:mqtt_response_topic(ResponseScope, new_nonce()),
+    is_valid_topic_name(Topic) andalso
+        lists:all(fun is_valid_level/1, binary:split(ResponseScope, <<"/">>, [global]));
+is_valid_response_scope(_) ->
+    false.
+
+is_valid_topic_name(Topic) ->
+    try
+        emqx_topic:validate(name, Topic)
+    catch
+        error:_ -> false
+    end.
+
+is_valid_level(Level) ->
+    Level =/= <<>> andalso string:trim(Level) =:= Level.
 
 normalize_payload(Payload) when is_map(Payload) ->
     emqx_utils_json:encode(Payload);

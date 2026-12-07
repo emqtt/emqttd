@@ -7,6 +7,7 @@
   "$tool_id_desc": {"en": "Unique tool identifier."},
   "$tool_desc_desc": {"en": "Human-readable tool description."},
   "$tool_topic_prefix_desc": {"en": "MQTT topic prefix enforced by this tool."},
+  "$tool_response_topic_scope_desc": {"en": "Optional response topic scope: topic levels between $cap/mqtt_response/ and the request nonce, for example foo/bar. Levels must be nonempty, contain no wildcards, and not start or end with whitespace."},
   "$tool_payload_schema_desc": {"en": "JSON schema string for the publish payload."},
   "$tool_request_payload_schema_desc": {"en": "JSON schema string for the request payload."},
   "$tool_response_payload_type_desc": {"en": "Expected response payload type: json decodes and validates JSON; binary keeps the response body as-is."},

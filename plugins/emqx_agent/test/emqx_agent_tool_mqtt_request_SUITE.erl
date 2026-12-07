@@ -17,9 +17,15 @@
 all() -> emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
-    Apps = emqx_cth_suite:start([emqx, emqx_conf, emqx_resource, emqx_agent], #{
-        work_dir => emqx_cth_suite:work_dir(Config)
-    }),
+    %% MQTT clients authorize against the file source; unmatched actions are denied
+    AuthConfig = emqx_utils_maps:deep_merge(
+        emqx_cth_suite:emqx_config_authn(false),
+        #{authorization => #{no_match => deny, cache => #{enable => false}}}
+    ),
+    Apps = emqx_cth_suite:start(
+        [emqx, {emqx_conf, #{config => AuthConfig}}, emqx_auth, emqx_resource, emqx_agent],
+        #{work_dir => emqx_cth_suite:work_dir(Config)}
+    ),
     [{apps, Apps} | Config].
 
 end_per_suite(Config) ->
@@ -142,7 +148,7 @@ t_response_topic_in_properties(_Config) ->
 
     %% Response-Topic must be present and rooted under the expected prefix.
     ?assertNotEqual(undefined, ResponseTopic),
-    ?assert(binary:match(ResponseTopic, <<"$cap/tmp/response/">>) =/= nomatch),
+    ?assertMatch(<<"$cap/mqtt_response/", _:32/binary>>, ResponseTopic),
 
     %% Clean up: respond so the spawned process terminates.
     _ = emqx_broker:publish(emqx_message:make(<<"sim">>, 0, ResponseTopic, <<"ok">>)),
@@ -150,6 +156,105 @@ t_response_topic_in_properties(_Config) ->
 
     ok = emqx:unsubscribe(DeviceTopic),
     ok = emqx:unsubscribe(ReplyTopic).
+
+%% Under deny-by-default authorization, only clients granted the tool's response
+%% topic scope can complete a request. Denied replies leave the request pending.
+t_response_topic_scope_authorization(_Config) ->
+    {ok, _} = emqx_authz:update(replace, [
+        #{
+            <<"type">> => <<"file">>,
+            <<"enable">> => true,
+            <<"rules">> =>
+                <<
+                    "{allow, {user, \"a\"}, publish, [\"$cap/mqtt_response/camera/a/+\"]}."
+                    "\n{allow, {user, \"b\"}, publish, [\"$cap/mqtt_response/camera/b/+\"]}."
+                    "\n{allow, {user, \"any\"}, publish, [\"$cap/mqtt_response/+\"]}."
+                >>
+        }
+    ]),
+    Clients = maps:from_list([{User, connect(User)} || User <- [<<"a">>, <<"b">>, <<"any">>]]),
+    lists:foreach(
+        fun(#{scope := Scope, allowed := Allowed, denied := Denied}) ->
+            ToolId = <<"scope-", Allowed/binary>>,
+            Context = test_context(#{<<"id">> => ToolId, <<"response_topic_scope">> => Scope}),
+            ok = register_tool(Context),
+            {ResponseTopic, ReplyTopic} = start_request(ToolId),
+            %% Denied replies are refused and the request keeps waiting
+            lists:foreach(
+                fun(User) ->
+                    #{User := Client} = Clients,
+                    ?assertMatch(
+                        {ok, #{reason_code := 135}},
+                        emqtt:publish(Client, ResponseTopic, User, 1)
+                    )
+                end,
+                Denied
+            ),
+            receive
+                #deliver{topic = ReplyTopic} -> ct:fail("request completed by a denied reply")
+            after 300 -> ok
+            end,
+            %% The allowed reply completes the request
+            #{Allowed := AllowedClient} = Clients,
+            {ok, _} = emqtt:publish(AllowedClient, ResponseTopic, Allowed, 1),
+            Reply = decode_reply(await_deliver(ReplyTopic)),
+            ?assertMatch(
+                #{<<"result">> := #{<<"payload">> := Allowed}},
+                emqx_agent_tool_helpers:cap_response(Reply)
+            ),
+            ok = emqx:unsubscribe(ReplyTopic)
+        end,
+        [
+            #{scope => <<"camera/a">>, allowed => <<"a">>, denied => [<<"b">>, <<"any">>]},
+            #{scope => <<"camera/b">>, allowed => <<"b">>, denied => [<<"a">>, <<"any">>]},
+            #{scope => <<>>, allowed => <<"any">>, denied => [<<"a">>, <<"b">>]}
+        ]
+    ),
+    lists:foreach(fun emqtt:stop/1, maps:values(Clients)).
+
+%% A caller-supplied argument must not change the configured response topic scope.
+t_response_topic_scope_not_overridable(_Config) ->
+    Context = test_context(#{<<"id">> => <<"fixed">>, <<"response_topic_scope">> => <<"foo/bar">>}),
+    ok = register_tool(Context),
+    {ResponseTopic, ReplyTopic} = start_request(<<"fixed">>, #{
+        <<"response_topic_scope">> => <<"other">>
+    }),
+    ?assertMatch(<<"$cap/mqtt_response/foo/bar/", _:32/binary>>, ResponseTopic),
+    _ = emqx_broker:publish(emqx_message:make(<<"sim">>, 0, ResponseTopic, <<"ok">>)),
+    _ = await_deliver(ReplyTopic),
+    ok = emqx:unsubscribe(ReplyTopic).
+
+%% Reject invalid response topic scopes before storing the tool configuration.
+t_invalid_response_topic_scope(_Config) ->
+    lists:foreach(
+        fun(Scope) ->
+            Context = test_context(#{
+                <<"id">> => <<"invalid">>, <<"response_topic_scope">> => Scope
+            }),
+            ?assertEqual(
+                {error, invalid_response_topic_scope}, register_tool(Context), Scope
+            )
+        end,
+        [
+            <<"/a">>,
+            <<"a/">>,
+            <<"a//b">>,
+            <<"a/+">>,
+            <<"a/#">>,
+            <<"a", 0>>,
+            <<" a">>,
+            <<"a ">>,
+            <<"a /b">>,
+            <<"a/\tb">>,
+            binary:copy(<<"a">>, 65535)
+        ]
+    ),
+    %% Configuration storage replaces invalid UTF-8 before validation, so check the
+    %% validator directly
+    ?assertEqual(
+        {error, invalid_response_topic_scope},
+        emqx_agent_tool_mqtt_request:validate(#{<<"response_topic_scope">> => <<"a", 255>>})
+    ).
 
 %% Each invocation uses a distinct response topic (no cross-talk between concurrent requests).
 t_response_topics_are_unique(_Config) ->
@@ -325,6 +430,30 @@ invoke(ToolId, Args, ReqId, Extra) ->
     ),
     _ = emqx_broker:publish(emqx_message:make(ToolId, 0, Topic, Payload)),
     ok.
+
+%% Invoke a tool and return the request's Response-Topic and the tool reply topic.
+%% The caller stays subscribed to the tool reply topic.
+start_request(ToolId) ->
+    start_request(ToolId, #{}).
+
+start_request(ToolId, ExtraArgs) ->
+    DeviceTopic = <<?TOPIC_PREFIX/binary, ToolId/binary>>,
+    ReqId = <<"req-", ToolId/binary>>,
+    ReplyTopic = reply_topic(ToolId, ReqId),
+    ok = emqx:subscribe(DeviceTopic),
+    ok = emqx:subscribe(ReplyTopic),
+    Args = maps:merge(#{<<"topic">> => ToolId, <<"payload">> => <<"x">>}, ExtraArgs),
+    invoke(ToolId, Args, ReqId),
+    #deliver{message = ReqMsg} = await_deliver(DeviceTopic),
+    ok = emqx:unsubscribe(DeviceTopic),
+    {response_topic(ReqMsg), ReplyTopic}.
+
+connect(Username) ->
+    {ok, Client} = emqtt:start_link([
+        {clientid, Username}, {username, Username}, {proto_ver, v5}
+    ]),
+    {ok, _} = emqtt:connect(Client),
+    Client.
 
 %% Extract the MQTT 5 Response-Topic property from a request message.
 response_topic(Msg) ->

@@ -71,6 +71,30 @@ To add monitoring or tool calls to the policy above, insert these rules before i
 {allow, {username, "alerts-caller"}, subscribe, ["$cap/message__publish/alerts/response/+"]}.
 ```
 
+#### Authorize a `message__request` responder
+
+Set **Response topic scope** (`response_topic_scope`) in the tool configuration
+to choose which responders may answer. For example, `foo/bar` produces
+`$cap/mqtt_response/foo/bar/<nonce>`. Grant the responder subscribe access to
+its request topic and publish access to the matching reply topics:
+
+```erlang
+{allow, {username, "camera-a"}, subscribe, ["devices/room1/camera/a"]}.
+{allow, {username, "camera-a"}, publish, ["$cap/mqtt_response/foo/bar/+"]}.
+```
+
+Place these grants before the deny rule. The scope must consist of nonempty
+topic levels without wildcards, and no level may start or end with whitespace.
+Leave the scope blank for `$cap/mqtt_response/<nonce>` and grant publish access
+to `$cap/mqtt_response/+`. That grant does not match replies of tools that set a
+scope. Tools that share a scope also share a responder publish grant.
+
+Responders must publish to the exact
+MQTT 5 Response Topic supplied with each request. Responders that already do
+this need no code change. Before upgrading, add the grants for the new reply
+topics. Remove the old `$cap/tmp/response/+` grant after all nodes
+have upgraded and outstanding requests have completed.
+
 ## Tools
 
 Tools are restricted actions that may be used directly by a pipeline step or provided to an LLM step of a pipeline.
