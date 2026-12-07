@@ -282,6 +282,14 @@ upload_file_global(BundleName, Kind, Contents) ->
         body => Body
     }).
 
+upload_files_global(BundleName, Files) ->
+    URL = emqx_mgmt_api_test_util:api_path(["certs", "global", "name", BundleName]),
+    simple_request(#{
+        method => post,
+        url => URL,
+        body => Files
+    }).
+
 upload_file_ns(Ns, BundleName, Kind, Contents) ->
     URL = emqx_mgmt_api_test_util:api_path(["certs", "ns", Ns, "name", BundleName]),
     Body = #{Kind => Contents},
@@ -944,6 +952,97 @@ t_smoke_multipart(TCConfig) when is_list(TCConfig) ->
     ?assertMatch({400, _}, upload_files_multipart_global(Bundle2, [])),
     ?assertMatch({400, _}, upload_files_multipart_ns(Ns2, Bundle2, [])),
 
+    ok.
+
+-doc """
+Verifies that the upload API checks the content of the `ca`, `chain`, `key` and `acc_key`
+files, rejects a request with any invalid file before it writes a file, and does not send
+the file content back in the error message.
+""".
+t_upload_validation() ->
+    [{matrix, true}].
+t_upload_validation(matrix) ->
+    [[?local]];
+t_upload_validation(TCConfig) when is_list(TCConfig) ->
+    #{cert_key := CertKeyRoot, cert_pem := CA} = gen_cert(#{key => ec, issuer => root}),
+    #{cert_pem := Cert, key_pem := Key} = gen_cert(#{key => ec, issuer => CertKeyRoot}),
+    #{key_pem := Key2} = gen_cert(#{key => ec, issuer => CertKeyRoot}),
+    Password = <<"secretP@ss">>,
+    #{key_pem := EncKey} = gen_cert(#{key => ec, issuer => CertKeyRoot, password => Password}),
+    BadCert = public_key:pem_encode([{'Certificate', <<"not a certificate">>, not_encrypted}]),
+    BadKey = public_key:pem_encode([{'ECPrivateKey', <<"not a key">>, not_encrypted}]),
+    Bundle1 = <<"bundle1">>,
+
+    BadCerts = [
+        <<"not PEM">>,
+        <<>>,
+        Key,
+        BadCert,
+        <<CA/binary, BadCert/binary>>,
+        <<Cert/binary, Key/binary>>
+    ],
+    lists:foreach(
+        fun(Contents) ->
+            assert_upload_rejected(Bundle1, ?FILE_KIND_CA, Contents),
+            assert_upload_rejected(Bundle1, ?FILE_KIND_CHAIN, Contents)
+        end,
+        BadCerts
+    ),
+    BadKeys = [
+        <<"not PEM">>,
+        <<>>,
+        Cert,
+        BadKey,
+        <<Key/binary, Key2/binary>>,
+        <<Key/binary, Cert/binary>>
+    ],
+    lists:foreach(
+        fun(Contents) ->
+            assert_upload_rejected(Bundle1, ?FILE_KIND_KEY, Contents),
+            assert_upload_rejected(Bundle1, ?FILE_KIND_ACC_KEY, Contents)
+        end,
+        BadKeys
+    ),
+    %% The bundle holds no password for the account key.
+    assert_upload_rejected(Bundle1, ?FILE_KIND_ACC_KEY, EncKey),
+    %% A password in the same request is used to check an encrypted key.
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Invalid `key` file: ", _/binary>>}},
+        upload_files_global(Bundle1, #{
+            ?FILE_KIND_KEY => EncKey, ?FILE_KIND_KEY_PASSWORD => <<"wrong">>
+        })
+    ),
+    %% One invalid file fails the whole request.
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Invalid `key` file: ", _/binary>>}},
+        upload_files_global(Bundle1, #{?FILE_KIND_CA => CA, ?FILE_KIND_KEY => Cert})
+    ),
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Invalid `key` file: ", _/binary>>}},
+        upload_file_ns(<<"ns1">>, Bundle1, ?FILE_KIND_KEY, Cert)
+    ),
+    ?assertMatch({404, _}, list_files_global(Bundle1)),
+    ?assertMatch({404, _}, list_files_ns(<<"ns1">>, Bundle1)),
+
+    ?assertMatch(
+        {204, _},
+        upload_files_global(Bundle1, #{
+            ?FILE_KIND_CA => <<CA/binary, CA/binary>>,
+            ?FILE_KIND_CHAIN => <<Cert/binary, CA/binary>>,
+            ?FILE_KIND_KEY => EncKey,
+            ?FILE_KIND_KEY_PASSWORD => Password
+        })
+    ),
+    ?assertMatch({204, _}, upload_file_global(<<"bundle2">>, ?FILE_KIND_ACC_KEY, Key2)),
+    assert_same_bundles(?global_ns, TCConfig),
+    ok.
+
+assert_upload_rejected(Bundle, Kind, Contents) ->
+    {400, #{<<"message">> := Msg}} = upload_file_global(Bundle, Kind, Contents),
+    KindBin = atom_to_binary(Kind),
+    ?assertMatch({_, _}, binary:match(Msg, <<"`", KindBin/binary, "`">>), Msg),
+    ?assertEqual(nomatch, binary:match(Msg, <<"-----BEGIN">>), Msg),
+    ?assertEqual(nomatch, binary:match(Msg, <<"not PEM">>), Msg),
     ok.
 
 -doc """
