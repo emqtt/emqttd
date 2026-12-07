@@ -133,6 +133,32 @@ t_call_tool_completes(Config) ->
         maps:get(<<"notify_result">>, Ctx, #{})
     ).
 
+-doc "Check that instance and tool request IDs carry 128 random bits.".
+t_correlation_ids_are_random(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    setup_publish_tool(PipelineId),
+    RequestFilter = <<"$cap/message__publish/", PipelineId/binary, "/request/+">>,
+    ok = emqx:subscribe(RequestFilter),
+    Step = #{
+        <<"id">> => <<"notify">>,
+        <<"type">> => <<"call_tool">>,
+        <<"tool">> => <<"message__publish@", PipelineId/binary>>,
+        <<"args">> => #{<<"topic">> => <<"output">>, <<"payload">> => <<"hello">>}
+    },
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    #{<<"iid">> := Iid} = recv_pipe_event(PipelineId),
+    ?assert(is_random_hex(Iid, <<"inst-">>)),
+    receive
+        #deliver{topic = RequestFilter, message = #message{topic = RequestTopic}} ->
+            {ok, _, _, ReqId} = emqx_agent_topics:parse_cap_request_topic(RequestTopic),
+            ?assert(is_random_hex(ReqId, <<"preq-">>), ReqId)
+    after ?SHORT_TIMEOUT ->
+        ct:fail("no tool request")
+    end,
+    ?assertMatch(#{<<"type">> := <<"pipeline_completed">>}, recv_pipe_event(PipelineId)).
+
 -doc "Check that a call_tool step runs the exact tool ID it names.".
 t_call_tool_selects_exact_tool_id(Config) ->
     PipelineId = ?config(pipeline_id, Config),
@@ -923,6 +949,14 @@ setup_publish_tool(ToolId, TopicPrefix) ->
         <<"topic_prefix">> => TopicPrefix,
         <<"payload_schema">> => emqx_utils_json:encode(#{<<"type">> => <<"string">>})
     }).
+
+is_random_hex(Id, Prefix) ->
+    case Id of
+        <<Prefix:(byte_size(Prefix))/binary, Hex:32/binary>> ->
+            lists:all(fun(C) -> lists:member(C, "0123456789abcdef") end, binary_to_list(Hex));
+        _ ->
+            false
+    end.
 
 assert_no_publish(Topic) ->
     receive

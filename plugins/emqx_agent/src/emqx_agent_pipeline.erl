@@ -832,11 +832,14 @@ log_received(Kind, #data{iid = Iid}, Payload) ->
 %% ID generation
 %%--------------------------------------------------------------------
 
-%% IID is a slash-free identifier: must not split MQTT topic levels.
+%% Instance and request IDs appear in cluster-wide topics and frames, so they
+%% are random rather than node-local counters. They contain no `/', so they
+%% stay within one MQTT topic level.
 gen_iid(_PipelineId) ->
-    Seq = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    <<"inst-", Seq/binary>>.
+    <<"inst-", (random_id())/binary>>.
 
 gen_req_id() ->
-    Seq = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    <<"preq-", Seq/binary>>.
+    <<"preq-", (random_id())/binary>>.
+
+random_id() ->
+    binary:encode_hex(crypto:strong_rand_bytes(16), lowercase).
