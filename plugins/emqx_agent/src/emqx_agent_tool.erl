@@ -6,6 +6,7 @@
 
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("emqx/include/emqx.hrl").
+-include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 %% Behaviour definition
 -callback init() -> ok.
@@ -79,22 +80,16 @@ is_tool_module(Module) ->
             false
     end.
 
-on_message_publish(#message{topic = <<"$cap/", Rest/binary>>, payload = Payload} = Msg) ->
-    case binary:split(Rest, <<"/request/">>) of
-        [TypeTool, ReqId] ->
-            dispatch_type_tool(TypeTool, ReqId, Payload);
-        _ ->
-            ok
+on_message_publish(#message{topic = <<"$cap/", _/binary>> = Topic, payload = Payload} = Msg) ->
+    case emqx_agent_topics:parse_cap_request_topic(Topic) of
+        {ok, Type, ToolId, ReqId} ->
+            dispatch(Type, ToolId, ReqId, Payload);
+        error ->
+            ?tp(debug, agent_tool_request_topic_ignored, #{topic => Topic})
     end,
     {ok, Msg};
 on_message_publish(Msg) ->
     {ok, Msg}.
-
-dispatch_type_tool(TypeTool, ReqId, Payload) ->
-    case binary:split(TypeTool, <<"/">>, [global]) of
-        [Type, ToolId] -> dispatch(Type, ToolId, ReqId, Payload);
-        _ -> ok
-    end.
 
 dispatch(Type, ToolId, ReqId, Payload) ->
     DispatchResult =

@@ -81,6 +81,18 @@ Tools are addressed by type and ID: `type@id`. Type identifies the tool implemen
 
 Tool calls are MQTT request/response exchanges. The caller publishes a JSON request to the tool instance request topic (`$cap/<type>/<tool_id>/request/<req_id>`) and waits for a JSON response on the matching response topic (`$cap/<type>/<tool_id>/response/<req_id>`):
 
+Percent-encode the type, tool ID, and request ID separately. Leave letters `A-Z` and `a-z`, digits, and `-._~` unchanged. Encode every other UTF-8 byte as `%` followed by two uppercase hex digits. Use `%20` for a space. For example, tool `echo@a/b` with request ID `1` uses `$cap/echo/a%2Fb/request/1` and `$cap/echo/a%2Fb/response/1`. JSON fields keep their original values.
+
+Use the encoded levels in MQTT clients, subscriptions, and ACLs. The broker ignores a request topic that does not follow this encoding and sends no response.
+
+Before upgrading, find types, tool IDs, and request IDs that contain characters other than letters, digits, and `-._~`. Update exact ACL rules, publishers, and response subscriptions that use them. For example:
+
+- The tool ID `a:b` becomes `a%3Ab`.
+- The tool ID `a%2Fb` becomes `a%252Fb`. The level `a%2Fb` now names the tool ID `a/b`.
+- The request ID `a/b` becomes the single level `a%2Fb`. Publish requests to `.../request/a%2Fb` instead of `.../request/a/b`.
+
+Topics for types and IDs that use only letters, digits, and `-._~` do not change. Response filters that end in `/response/+` still match.
+
 The tool decodes the request payload, validates the `args` field against the tool input schema, executes the action, and publishes the result to the response topic with the same `req_id`.
 
 For example, invoking `message__publish@alerts` with request ID `req-42` uses:

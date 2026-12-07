@@ -290,10 +290,10 @@ t_non_http_topic_is_ignored(_Config) ->
 %%--------------------------------------------------------------------
 
 invoke_topic(ReqId) ->
-    <<"$cap/http/", ?TOOL_ID/binary, "/request/", ReqId/binary>>.
+    emqx_agent_topics:cap_request_topic(<<"http">>, ?TOOL_ID, ReqId).
 
 reply_topic(ReqId) ->
-    <<"$cap/http/", ?TOOL_ID/binary, "/response/", ReqId/binary>>.
+    emqx_agent_topics:cap_response_topic(<<"http">>, ?TOOL_ID, ReqId).
 
 invoke_and_assert(_Config, Args, AssertFn) ->
     invoke_and_assert_response(_Config, Args, fun(Response) ->

@@ -141,10 +141,10 @@ t_session_orders_all_tool_messages_before_attachment_messages(_Config) ->
     ).
 
 invoke_topic(ReqId) ->
-    <<"$cap/image__fetch/", ?TOOL_ID/binary, "/request/", ReqId/binary>>.
+    emqx_agent_topics:cap_request_topic(<<"image__fetch">>, ?TOOL_ID, ReqId).
 
 reply_topic(ReqId) ->
-    <<"$cap/image__fetch/", ?TOOL_ID/binary, "/response/", ReqId/binary>>.
+    emqx_agent_topics:cap_response_topic(<<"image__fetch">>, ?TOOL_ID, ReqId).
 
 invoke_and_assert_response(_Config, Args, AssertFn) ->
     ReqId = base64:encode(crypto:strong_rand_bytes(8)),
