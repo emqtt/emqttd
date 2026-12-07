@@ -2526,8 +2526,8 @@ complete_enhanced_auth(
 ) when is_binary(Username), byte_size(Username) > 0 ->
     Result = maps:without([authn_identity, username], AuthResult),
     apply_enhanced_auth_result(Result, Properties, Channel);
-complete_enhanced_auth(#{authn_identity := _}, _Properties, _Channel) ->
-    log_auth_failure(not_authorized),
+complete_enhanced_auth(#{authn_identity := _}, #{'Authentication-Method' := Method}, _Channel) ->
+    log_auth_failure(enhanced_auth_username_mismatch, #{auth_method => Method}),
     {error, ?RC_NOT_AUTHORIZED};
 complete_enhanced_auth(AuthResult, Properties, Channel) ->
     apply_enhanced_auth_result(AuthResult, Properties, Channel).
@@ -2539,12 +2539,12 @@ apply_enhanced_auth_result(AuthResult, Properties, #channel{clientinfo = ClientI
     }}.
 
 log_auth_failure(Reason) ->
+    log_auth_failure(Reason, #{}).
+
+log_auth_failure(Reason, Details) ->
     ?SLOG_THROTTLE(
         warning,
-        #{
-            msg => authentication_failure,
-            reason => Reason
-        },
+        Details#{msg => authentication_failure, reason => Reason},
         #{tag => "AUTHN"}
     ).
 

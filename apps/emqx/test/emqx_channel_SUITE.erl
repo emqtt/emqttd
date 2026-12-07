@@ -258,9 +258,16 @@ t_enhanced_auth_username(_) ->
             Reauth, Channel1
         ),
         ok = emqx_utils_agent:set(Agent, {stop, {ok, #{authn_identity => Resolved}, <<>>}}),
+        Reports = emqx_cth_log_capture:capture(debug, fun() ->
+            ?assertMatch(
+                {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}],
+                    _},
+                emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
+            )
+        end),
         ?assertMatch(
-            {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}], _},
-            emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
+            [#{reason := enhanced_auth_username_mismatch, auth_method := <<"method">>}],
+            [Report || #{msg := authentication_failure} = Report <- Reports]
         )
     after
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
