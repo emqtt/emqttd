@@ -1370,14 +1370,111 @@ listeners(["enable", ListenerId, Enable0]) ->
                 ListenerId, Reason
             ])
     end;
+listeners(["monitor", ListenerId, Duration | Opts]) ->
+    case listeners_monitor(ListenerId, Duration, Opts) of
+        {ok, File} ->
+            emqx_ctl:print("Wrote ~ts~n", [File]);
+        {error, Reason} ->
+            print_monitor_error(Reason, ListenerId, Duration, Opts)
+    end;
 listeners(_) ->
     emqx_ctl:usage([
         {"listeners", "List listeners"},
         {"listeners stop    <Identifier>", "Stop a listener"},
         {"listeners start   <Identifier>", "Start a listener"},
         {"listeners restart <Identifier>", "Restart a listener"},
-        {"listeners enable <Identifier> <true/false>", "Enable or disable a listener"}
+        {"listeners enable <Identifier> <true/false>", "Enable or disable a listener"},
+        {"listeners monitor <Identifier> <Duration> --out <Path> [--top <N>]",
+            "Count the connections a TCP or SSL listener on this node accepts or refuses,\n"
+            "by client IP, for Duration (1s to 1h, e.g. 30s). Write the top N IPs\n"
+            "(default 20) as JSON to a new file on this node. Restarts the listener's\n"
+            "acceptors, which resets connections held in its tarpit."}
     ]).
+
+listeners_monitor(ListenerId, Duration, Opts) ->
+    maybe
+        {ok, DurationMs} ?= parse_monitor_duration(Duration),
+        {ok, #{top := Top, out := Out}} ?= parse_monitor_opts(Opts, #{top => 20}),
+        File = filename:absname(Out),
+        %% Created first: a file that exists or cannot be written fails
+        %% before the monitoring time, not after it.
+        ok ?= write_monitor_file(File, <<>>, [exclusive]),
+        Info = #{listener => bin(ListenerId), node => node(), duration => bin(Duration)},
+        Result = emqx_listeners:monitor_access(ListenerId, DurationMs),
+        finish_monitor_file(File, Result, Info, Top)
+    end.
+
+finish_monitor_file(File, {ok, #{totals := Totals, peers := Peers}}, Info, Top) ->
+    Json = emqx_utils_json:encode(
+        Info#{
+            totals => Totals,
+            peer_count => length(Peers),
+            top => [monitor_peer_json(Peer) || Peer <- lists:sublist(Peers, Top)]
+        },
+        [pretty, force_utf8]
+    ),
+    maybe
+        ok ?= write_monitor_file(File, [Json, $\n], []),
+        {ok, File}
+    end;
+finish_monitor_file(File, {error, _} = Error, _Info, _Top) ->
+    _ = file:delete(File),
+    Error.
+
+write_monitor_file(File, Data, Modes) ->
+    case file:write_file(File, Data, Modes) of
+        ok -> ok;
+        {error, Reason} -> {error, {file, Reason, File}}
+    end.
+
+print_monitor_error(invalid_duration, _ListenerId, Duration, _Opts) ->
+    emqx_ctl:print("Invalid duration: ~ts, expected 1s to 1h, e.g. 30s~n", [Duration]);
+print_monitor_error(invalid_opts, _ListenerId, _Duration, Opts) ->
+    Expected = "expected --out <Path> [--top <N>], N > 0",
+    emqx_ctl:print("Invalid options: ~ts, ~ts~n", [lists:join(" ", Opts), Expected]);
+print_monitor_error({file, eexist, File}, _ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("File already exists: ~ts~n", [File]);
+print_monitor_error({file, Reason, File}, _ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Cannot write ~ts: ~ts~n", [File, file:format_error(Reason)]);
+print_monitor_error({invalid_listener_id, _}, ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Invalid listener: ~0p~n", [ListenerId]);
+print_monitor_error(not_found, ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Listener not found: ~0p~n", [ListenerId]);
+print_monitor_error(not_support, ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Not a TCP or SSL listener: ~0p~n", [ListenerId]);
+print_monitor_error(not_running, ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Listener not running: ~0p~n", [ListenerId]);
+print_monitor_error(already_monitoring, ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Listener already monitored: ~0p~n", [ListenerId]);
+print_monitor_error(Reason, ListenerId, _Duration, _Opts) ->
+    emqx_ctl:print("Failed to monitor ~ts: ~0p~n", [ListenerId, Reason]).
+
+parse_monitor_duration(Duration) ->
+    case emqx_schema:to_duration_ms(Duration) of
+        {ok, Ms} when Ms >= 1000, Ms =< 3600_000 -> {ok, Ms};
+        _ -> {error, invalid_duration}
+    end.
+
+parse_monitor_opts([], #{out := _} = Acc) ->
+    {ok, Acc};
+parse_monitor_opts(["--out", Out | More], Acc) when Out =/= "" ->
+    parse_monitor_opts(More, Acc#{out => Out});
+parse_monitor_opts(["--top", N | More], Acc) ->
+    case string:to_integer(N) of
+        {Top, ""} when Top > 0 -> parse_monitor_opts(More, Acc#{top => Top});
+        _ -> {error, invalid_opts}
+    end;
+parse_monitor_opts(_, _Acc) ->
+    {error, invalid_opts}.
+
+monitor_peer_json({IP, Counts}) ->
+    Counts#{
+        ip => format_monitor_ip(IP),
+        total => lists:sum(maps:values(Counts))
+    }.
+
+format_monitor_ip(undefined) -> null;
+format_monitor_ip(IP) -> bin(inet:ntoa(IP)).
 
 listeners_audit_args(Args) -> Args.
 
