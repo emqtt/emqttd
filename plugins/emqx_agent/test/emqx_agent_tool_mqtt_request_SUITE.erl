@@ -212,6 +212,29 @@ t_response_topic_scope_authorization(_Config) ->
     ),
     lists:foreach(fun emqtt:stop/1, maps:values(Clients)).
 
+-doc "Check that a reply on a scope ending in request completes the request and runs no tool.".
+t_response_topic_scope_ending_in_request(_Config) ->
+    ToolId = <<"scope-request">>,
+    Context = test_context(#{<<"id">> => ToolId, <<"response_topic_scope">> => <<"x/request">>}),
+    ok = register_tool(Context),
+    {ResponseTopic, ReplyTopic} = start_request(ToolId),
+    <<"$cap/mqtt_response/x/request/", Nonce/binary>> = ResponseTopic,
+    ErrorTopic = <<"$cap/mqtt_response/x/response/", Nonce/binary>>,
+    ok = emqx:subscribe(ErrorTopic),
+
+    %% The reply completes the request and produces no tool error reply.
+    _ = emqx_broker:publish(emqx_message:make(<<"device">>, 0, ResponseTopic, <<"ok">>)),
+    Reply = decode_reply(await_deliver(ReplyTopic)),
+    ?assertMatch(
+        #{<<"result">> := #{<<"payload">> := <<"ok">>}},
+        emqx_agent_tool_helpers:cap_response(Reply)
+    ),
+    receive
+        #deliver{topic = ErrorTopic} -> ct:fail("the reply was dispatched as a tool request")
+    after 500 ->
+        ok
+    end.
+
 %% A caller-supplied argument must not change the configured response topic scope.
 t_response_topic_scope_not_overridable(_Config) ->
     Context = test_context(#{<<"id">> => <<"fixed">>, <<"response_topic_scope">> => <<"foo/bar">>}),

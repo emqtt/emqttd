@@ -80,6 +80,9 @@ is_tool_module(Module) ->
             false
     end.
 
+%% Replies to message__request share the $cap/ root but never carry tool requests.
+on_message_publish(#message{topic = <<"$cap/mqtt_response/", _/binary>>} = Msg) ->
+    {ok, Msg};
 on_message_publish(#message{topic = <<"$cap/", _/binary>> = Topic, payload = Payload} = Msg) ->
     case emqx_agent_topics:parse_cap_request_topic(Topic) of
         {ok, Type, ToolId, ReqId} ->
