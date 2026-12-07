@@ -177,6 +177,38 @@ t_nonpersistent_sid_namespace(Config) ->
     end,
     ok = emqx:unsubscribe(<<"$sess/in/+">>).
 
+-doc "Check that a stored LLM step whose tools share an LLM tool name fails without a session.".
+t_stored_duplicate_llm_tool_names_fail(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    setup_publish_tool(<<"a/b">>),
+    setup_publish_tool(<<"a_b">>),
+    Step = persistent_llm_step(<<"llm">>, #{<<"tools">> => [<<"message__publish@a/b">>]}),
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    %% Add a colliding tool reference to the loaded config, bypassing validation,
+    %% as a config stored before validation existed would be loaded.
+    Parsed = emqx_agent_config:parsed_config(),
+    persistent_term:put(
+        {emqx_agent_config, parsed_config},
+        add_llm_tool_ref(Parsed, <<"message__publish@a_b">>)
+    ),
+    ok = emqx:subscribe(<<"$sess/in/+">>),
+
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    ?assertMatch(#{<<"type">> := <<"pipeline_started">>}, recv_pipe_event(PipelineId)),
+    Failed = recv_pipe_event(PipelineId),
+    ?assertMatch(#{<<"type">> := <<"pipeline_failed">>}, Failed),
+    ?assertNotEqual(
+        nomatch, binary:match(maps:get(<<"reason">>, Failed), <<"duplicate_llm_tool_names">>)
+    ),
+    receive
+        #deliver{message = #message{topic = <<"$sess/in/", _/binary>>}} ->
+            ct:fail("a session request was sent")
+    after 300 ->
+        ok
+    end,
+    ok = emqx:unsubscribe(<<"$sess/in/+">>).
+
 -doc "Check that a call_tool step runs the exact tool ID it names.".
 t_call_tool_selects_exact_tool_id(Config) ->
     PipelineId = ?config(pipeline_id, Config),
@@ -967,6 +999,22 @@ setup_publish_tool(ToolId, TopicPrefix) ->
         <<"topic_prefix">> => TopicPrefix,
         <<"payload_schema">> => emqx_utils_json:encode(#{<<"type">> => <<"string">>})
     }).
+
+add_llm_tool_ref(#{<<"pipelines">> := [Pipeline]} = Stored, Ref) ->
+    AddRef = fun(#{<<"tools">> := Tools} = Step) -> Step#{<<"tools">> := Tools ++ [Ref]} end,
+    UpdateSteps = fun(#{<<"steps">> := [Step]} = P) ->
+        P#{<<"steps">> := [update_union(AddRef, Step)]}
+    end,
+    Stored#{<<"pipelines">> := [update_union(UpdateSteps, Pipeline)]}.
+
+update_union(Fun, Value) ->
+    case emqx_agent_config:unwrap_union(Value) of
+        Value ->
+            Fun(Value);
+        Body ->
+            [Record] = maps:keys(Value),
+            #{Record => Fun(Body)}
+    end.
 
 is_random_hex(Id, Prefix) ->
     case Id of

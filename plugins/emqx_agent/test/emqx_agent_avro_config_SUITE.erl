@@ -164,6 +164,40 @@ t_reject_duplicate_ids(_Config) ->
         ]
     ).
 
+-doc "Reject an LLM step whose tools produce the same LLM tool name.".
+t_reject_duplicate_llm_tool_names(_Config) ->
+    LongId = binary:copy(<<"x">>, 64),
+    lists:foreach(
+        fun(#{tools := Tools, refs := Refs, name := Name}) ->
+            Config = (sample_config_with_tools(Tools))#{
+                <<"pipelines">> => [pipeline_with_llm_tools(Refs)]
+            },
+            Expected =
+                {error, {duplicate_llm_tool_names, <<"pipe-missing-tool">>, <<"inspect">>, [Name]}},
+            ?assertEqual(Expected, validate_config(Config)),
+            {ok, ConfigWithDefaults} = encode_with_defaults(Config),
+            ?assertEqual(Expected, emqx_agent_config:update_config(#{}, ConfigWithDefaults))
+        end,
+        [
+            #{
+                tools => [
+                    tool_with_id(publish_tool(), <<"a/b">>), tool_with_id(publish_tool(), <<"a_b">>)
+                ],
+                refs => [<<"message__publish@a/b">>, <<"message__publish@a_b">>],
+                name => <<"message__publish_a_b">>
+            },
+            #{
+                tools => [
+                    tool_with_id(publish_tool(), LongId), tool_with_id(request_tool(), LongId)
+                ],
+                refs => [
+                    <<"message__publish@", LongId/binary>>, <<"message__request@", LongId/binary>>
+                ],
+                name => LongId
+            }
+        ]
+    ).
+
 decode(Config) ->
     try
         PrivDir = code:priv_dir(emqx_agent),
@@ -253,6 +287,10 @@ unwrap_union(Value) ->
 
 sample_config_with_tool(Tool) ->
     (sample_config())#{<<"tools">> => [Tool]}.
+
+tool_with_id(Tool, Id) ->
+    [{Record, Body}] = maps:to_list(Tool),
+    #{Record => Body#{<<"id">> => Id}}.
 
 sample_config_with_tools(Tools) ->
     #{<<"tools">> := SampleTools} = Config = sample_config(),
@@ -474,6 +512,9 @@ pipeline_with_call_tool(Ref) ->
     }.
 
 pipeline_with_llm_tool(Ref) ->
+    pipeline_with_llm_tools([Ref]).
+
+pipeline_with_llm_tools(Refs) ->
     #{
         <<"pipeline_id">> => <<"pipe-missing-tool">>,
         <<"active">> => true,
@@ -488,7 +529,7 @@ pipeline_with_llm_tool(Ref) ->
                     <<"persistent">> => false,
                     <<"max_tokens">> => 2048,
                     <<"max_total_tokens">> => 50000,
-                    <<"tools">> => [Ref],
+                    <<"tools">> => Refs,
                     <<"instructions">> => <<"Inspect the event">>,
                     <<"input">> => [],
                     <<"set_result_schema">> => schema_string(),

@@ -111,6 +111,7 @@ update_config(_OldConfig, NewConfig) ->
     Config = plain_config(NewConfig),
     maybe
         ok ?= validate_unique_ids(Config),
+        ok ?= validate_llm_tool_names(Config),
         {ok, Parsed} ?= parse_config(Config),
         cache_config(Parsed)
     end.
@@ -435,8 +436,27 @@ normalize_config_for_storage(Config0) ->
 validate_config(Config) ->
     maybe
         ok ?= validate_unique_ids(Config),
+        ok ?= validate_llm_tool_names(Config),
         ok ?= validate_tools(Config),
         validate_config_schemas_and_refs(Config)
+    end.
+
+%% The LLM selects a tool by name, so the tools of one LLM step need distinct names.
+validate_llm_tool_names(Config) ->
+    Errors = [
+        {duplicate_llm_tool_names, PipelineId, StepId, Names}
+     || Pipeline <- entries(Config, ?PIPELINES),
+        #{?PIPELINE_ID := PipelineId, <<"steps">> := Steps} <- [unwrap_union(Pipeline)],
+        Step <- Steps,
+        #{?TOOL_TYPE := <<"llm_loop">>, <<"id">> := StepId, <<"tools">> := Tools} <- [
+            unwrap_union(Step)
+        ],
+        Names <- [emqx_agent_pipeline:duplicate_llm_tool_names(Tools)],
+        Names =/= []
+    ],
+    case Errors of
+        [] -> ok;
+        [Error | _] -> {error, Error}
     end.
 
 %% Every section must have unique entry IDs: the CRUD functions match entries by ID.

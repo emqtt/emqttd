@@ -401,7 +401,7 @@ $pipe/<pipeline_id>/inst/<iid>/events
 Supported step types:
 
 - `call_tool`: invoke a tool such as MQTT publish, HTTP, PostgreSQL, KV, or stream storage and write its result into context.
-- `llm_loop`: send work to a session, expose selected tools as LLM tools, and store the final or structured result when the session replies.
+- `llm_loop`: send work to a session, expose selected tools as LLM tools, and store the final or structured result when the session replies. The LLM tool name is the tool reference with each character other than letters, digits, `_`, and `-` replaced by `_`, cut to its last 64 characters. The tools of one step must have distinct LLM tool names.
 - `break`: stop the pipeline early based on a context value.
 
 ### Pipeline Context
