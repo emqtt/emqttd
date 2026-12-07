@@ -222,6 +222,10 @@ t_handle_in_extended_reauthentication(_) ->
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
     end.
 
+-doc """
+CONNECT and re-authentication check the original MQTT username and preserve the
+certificate-mapped username. A mismatch is logged and refused on both paths.
+""".
 t_enhanced_auth_username(_) ->
     mock_cm_open_session(),
     Identity = <<"scram-user">>,

@@ -186,6 +186,13 @@ t_authenticate(_Config) ->
         ok = emqx_authn_test_lib:enable_node_cache(false)
     end.
 
+-doc "A valid credential with a different CONNECT username produces one authentication failure.".
+t_authenticate_username_mismatch(_Config) ->
+    set_user_handler(<<"scram-user">>, <<"password">>),
+    init_auth(),
+    Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
+    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+
 t_authenticate_bad_props(_Config) ->
     Username = <<"u">>,
     Password = <<"p">>,

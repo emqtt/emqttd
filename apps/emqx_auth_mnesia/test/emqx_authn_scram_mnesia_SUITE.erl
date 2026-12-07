@@ -148,6 +148,12 @@ t_authenticate(_Config) ->
         ServerFinalMessage, ClientCache#{algorithm => Algorithm}
     ).
 
+-doc "A valid credential with a different CONNECT username produces one authentication failure.".
+t_authenticate_username_mismatch(_Config) ->
+    init_auth(<<"scram-user">>, <<"password">>, sha512),
+    Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
+    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+
 t_authenticate_bad_props(_Config) ->
     Algorithm = sha512,
     Username = <<"u">>,

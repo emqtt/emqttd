@@ -91,7 +91,7 @@ end).
     | {ok, authn_result(), authn_data()}
     | {continue, authn_cache()}
     | {continue, authn_data(), authn_cache()}
-    | {error, not_authorized}.
+    | {error, not_authorized | enhanced_auth_username_mismatch}.
 authenticate(Credential) ->
     %% pre-hook quick authentication or
     %% if auth backend returning nothing but just 'ok'
@@ -109,11 +109,9 @@ authenticate(Credential) ->
                     on_authentication_complete_success(Credential, NotSuperUser, ok),
                     {ok, NotSuperUser};
                 {ok, AuthResult} = OkResult ->
-                    on_authentication_complete_success(Credential, AuthResult, ok),
-                    OkResult;
+                    complete_authentication(Credential, AuthResult, OkResult);
                 {ok, AuthResult, _AuthData} = OkResult ->
-                    on_authentication_complete_success(Credential, AuthResult, ok),
-                    OkResult;
+                    complete_authentication(Credential, AuthResult, OkResult);
                 {error, Reason} = Error ->
                     on_authentication_complete_error(Credential, Reason),
                     Error;
@@ -342,6 +340,19 @@ inc_authn_metrics(anonymous) ->
     emqx_metrics:inc('client.auth.anonymous'),
     emqx_metrics:inc('authentication.success.anonymous'),
     emqx_metrics:inc('authentication.success').
+
+%% The CONNECT username is the name on the wire. Credential.username may come from a certificate.
+complete_authentication(
+    #{auth_method := _, connect_username := Username} = Credential,
+    #{authn_identity := Identity},
+    _OkResult
+) when not is_binary(Identity); Identity =:= <<>>; Identity =/= Username ->
+    Reason = enhanced_auth_username_mismatch,
+    on_authentication_complete_error(Credential, Reason),
+    {error, Reason};
+complete_authentication(Credential, AuthResult, OkResult) ->
+    on_authentication_complete_success(Credential, AuthResult, ok),
+    OkResult.
 
 on_authentication_complete_no_hooks(#{enable_authn := false} = Credential, Extra) ->
     on_authentication_complete_success(Credential, Extra, anonymous),

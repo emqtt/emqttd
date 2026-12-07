@@ -2490,7 +2490,10 @@ authentication_pipeline(Credential, Channel) ->
         ]
     ).
 
-do_authenticate(#{auth_method := AuthMethod} = Credential, Channel) ->
+do_authenticate(
+    #{auth_method := AuthMethod} = Credential0, #channel{conninfo = ConnInfo} = Channel
+) ->
+    Credential = Credential0#{connect_username => maps:get(username, ConnInfo, undefined)},
     Properties = #{'Authentication-Method' => AuthMethod},
     case emqx_access_control:authenticate(Credential) of
         {ok, AuthResult} ->
@@ -2506,7 +2509,7 @@ do_authenticate(#{auth_method := AuthMethod} = Credential, Channel) ->
                 auth_cache = AuthCache
             }};
         {error, Reason} ->
-            log_auth_failure(Reason),
+            log_auth_failure(Reason, #{auth_method => AuthMethod}),
             {error, emqx_reason_codes:connack_error(Reason)}
     end;
 do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
@@ -2518,21 +2521,11 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
             {error, emqx_reason_codes:connack_error(Reason)}
     end.
 
-%% Compare the name sent in CONNECT. The effective clientinfo username may come from a certificate.
-complete_enhanced_auth(
-    #{authn_identity := Username} = AuthResult,
-    Properties,
-    #channel{conninfo = #{username := Username}} = Channel
-) when is_binary(Username), byte_size(Username) > 0 ->
-    Result = maps:without([authn_identity, username], AuthResult),
-    apply_enhanced_auth_result(Result, Properties, Channel);
-complete_enhanced_auth(#{authn_identity := _}, #{'Authentication-Method' := Method}, _Channel) ->
-    log_auth_failure(enhanced_auth_username_mismatch, #{auth_method => Method}),
-    {error, ?RC_NOT_AUTHORIZED};
-complete_enhanced_auth(AuthResult, Properties, Channel) ->
-    apply_enhanced_auth_result(AuthResult, Properties, Channel).
-
-apply_enhanced_auth_result(AuthResult, Properties, #channel{clientinfo = ClientInfo} = Channel) ->
+complete_enhanced_auth(#{authn_identity := _} = AuthResult, Properties, Channel) ->
+    complete_enhanced_auth(
+        maps:without([authn_identity, username], AuthResult), Properties, Channel
+    );
+complete_enhanced_auth(AuthResult, Properties, #channel{clientinfo = ClientInfo} = Channel) ->
     {ok, Properties, Channel#channel{
         clientinfo = merge_auth_result(ClientInfo, AuthResult),
         auth_cache = #{}

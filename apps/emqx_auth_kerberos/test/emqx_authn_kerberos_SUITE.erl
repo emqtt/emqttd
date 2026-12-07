@@ -130,6 +130,16 @@ t_authenticate(_Config) ->
     ),
     ok = emqtt:disconnect(C).
 
+-doc "A valid credential with a different CONNECT username produces one authentication failure.".
+t_authenticate_username_mismatch(_Config) ->
+    init_auth(),
+    Args = emqx_authn_kerberos_client:auth_args(?CLI_KEYTAB_FILE, ?CLI_PRINCIPAL),
+    Callbacks = #{
+        init => {fun emqx_authn_kerberos_client:auth_init/1, Args},
+        handle_auth => fun emqx_authn_kerberos_client:auth_handle/3
+    },
+    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+
 t_authenticate_bad_method(_Config) ->
     _ = init_auth(),
     %% The method is GSSAPI-KERBEROS, sending just "GSSAPI" will fail
