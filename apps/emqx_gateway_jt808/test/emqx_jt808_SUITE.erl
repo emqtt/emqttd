@@ -953,6 +953,25 @@ t_case04_mountpoint_from_register_clientinfo(_) ->
         gen_tcp:close(Socket)
     end.
 
+-doc """
+AUTH fails when the mountpoint has a level `+` or `#`.
+The gateway does not open a session and does not subscribe the downlink topic.
+""".
+t_mountpoint_wildcard_level_refused(_) ->
+    ClientId = <<"000123456789">>,
+    {ok, _} = update_jt808_with_mountpoint(<<"jt808/+/${clientid}/">>),
+    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, ?PORT, [binary, {active, false}]),
+    try
+        {ok, AuthCode} = client_regi_procedure(Socket),
+        PhoneBCD = <<16#00, 16#01, 16#23, 16#45, 16#67, 16#89>>,
+        ok = client_auth_expect_result(Socket, AuthCode, PhoneBCD, 1),
+        ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(jt808, ClientId)),
+        ?assertEqual([], [T || T <- emqx:topics(), binary:match(T, <<"jt808/">>) =/= nomatch])
+    after
+        update_jt808_with_mountpoint(<<"jt808/${clientid}/">>),
+        gen_tcp:close(Socket)
+    end.
+
 t_case05(_Config) ->
     {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, ?PORT, [binary, {active, false}]),
     {ok, AuthCode} = client_regi_procedure(Socket),

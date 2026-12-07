@@ -381,10 +381,29 @@ filename_to_release(FN) ->
 %% Note: sets nok flag
 -spec check_compat(fulldump(), fulldump()) -> ok.
 check_compat(Dump1 = #{release := Rel1}, Dump2 = #{release := Rel2}) when Rel2 >= Rel1 ->
-    check_api_immutability(Dump1, Dump2),
-    typecheck_apis(Dump1, Dump2);
+    #{api := APIs1} = Dump1,
+    #{api := APIs2} = Dump2,
+    CallerDump = Dump1#{api := comparison_apis(Rel1, Rel2, APIs1, APIs2)},
+    check_api_immutability(CallerDump, Dump2),
+    typecheck_apis(CallerDump, Dump2);
 check_compat(_, _) ->
     ok.
+
+%% 6.0.5 introduced the cursor API after the 6.1, 6.2 and 6.3 baseline
+%% releases. Those baselines cannot describe it until a later release. Cursor
+%% lookup checks the remote node's supported BPAPI version before calling it.
+%% Continue to compare this API against every baseline that contains it and
+%% against the current tree; check_targets_exported/1 also checks its target.
+comparison_apis([6, 0], [6, Minor], APIs1, APIs2) when
+    Minor =:= 1; Minor =:= 2; Minor =:= 3
+->
+    Key = {emqx_mgmt_cursor, 1},
+    case maps:is_key(Key, APIs2) of
+        true -> APIs1;
+        false -> maps:remove(Key, APIs1)
+    end;
+comparison_apis(_Rel1, _Rel2, APIs1, _APIs2) ->
+    APIs1.
 
 %% It's not allowed to change BPAPI modules. Check that no changes
 %% have been made. (sets nok flag)
@@ -879,5 +898,23 @@ readable_dump_extensions() ->
 
 upgrade_dump(_Extension, Dump) ->
     Dump.
+
+-endif.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+comparison_apis_cursor_test() ->
+    Cursor = {emqx_mgmt_cursor, 1},
+    Other = {other_api, 1},
+    APIs = #{Cursor => cursor, Other => other},
+    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 1], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 1], APIs, #{Cursor => cursor})),
+    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 2], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 2], APIs, #{Cursor => cursor})),
+    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 3], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 3], APIs, #{Cursor => cursor})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [7, 0], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([5, 10], [6, 1], APIs, #{})).
 
 -endif.

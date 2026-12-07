@@ -209,6 +209,14 @@ handle_route_op_msg(
                     from_cluster => ClusterName
                 }),
                 error;
+            {error, {invalid_payload, Reason}} ->
+                ?tp(error, "cluster_link_routerepl_protocol_error", #{
+                    reason => Reason,
+                    payload_bytes => byte_size(Payload),
+                    local_cluster => emqx_cluster_link_config:cluster(),
+                    from_cluster => ClusterName
+                }),
+                error;
             {error, {unknown_operation, Operation}} ->
                 ?tp(warning, "cluster_link_routerepl_protocol_error", #{
                     operation => Operation,

@@ -62,7 +62,7 @@ defmodule EMQXAcme.MixProject do
   def deps() do
     [
       {:emqx_mix, path: "../..", env: emqx_mix_env(), runtime: false},
-      {:acme_client, github: "emqx/acme-erlang-client", tag: "2.0.5"},
+      {:acme_client, github: "emqx/acme-erlang-client", tag: "2.0.6"},
       # acme_client's rebar.config pulls jose from hex; the EMQX umbrella pins
       # jose from a git fork. Override here so the plugin and the umbrella
       # agree, otherwise mix deps.get errors with "different specs".

@@ -24,7 +24,6 @@ jobs:
         ref:
           - master
           - release-58
-          - release-59
           - release-510
           - release-60
           - release-61

@@ -143,6 +143,7 @@ fields(producer) ->
                 binary(),
                 #{
                     required => true,
+                    validator => fun validate_stream_name/1,
                     desc => ?DESC("stream_name")
                 }
             )},
@@ -252,6 +253,24 @@ validate_credentials(Config) ->
             %% Map level validation
             ok
     end.
+
+%% The stream is identified by its name or by its ARN.  A stream name cannot contain `:', so
+%% a value that starts with `arn:' is an ARN, and it must have the shape of a Kinesis stream
+%% ARN.  Other values are names, and they are not checked, so that an existing config keeps
+%% loading.
+%% <https://docs.aws.amazon.com/kinesis/latest/APIReference/API_PutRecords.html>
+validate_stream_name(<<"arn:", _/binary>> = StreamARN) ->
+    Pattern = "^arn:aws[a-z-]*:kinesis:[a-z0-9-]+:[0-9]{12}:stream/[a-zA-Z0-9_.-]{1,128}$",
+    case re:run(StreamARN, Pattern, [{capture, none}]) of
+        match ->
+            ok;
+        nomatch ->
+            {error,
+                <<"must be a stream name or a Kinesis stream ARN, such as ",
+                    "arn:aws:kinesis:us-east-1:123456789012:stream/my_stream">>}
+    end;
+validate_stream_name(_StreamName) ->
+    ok.
 
 get_field(Key, Config) ->
     maps:get(Key, Config, maps:get(atom_to_binary(Key), Config, undefined)).

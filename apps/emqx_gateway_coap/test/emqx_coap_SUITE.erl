@@ -3062,6 +3062,30 @@ t_clients_get_subscription_api(_) ->
     end,
     with_connection(Fun).
 
+-doc """
+A client on a gateway with a mountpoint gets a subscription through the REST
+API. The subscription is listed with the mountpoint, as a CoAP observe is, and
+the REST API removes it by the topic without the mountpoint.
+""".
+t_clients_subscription_api_with_mountpoint(_) ->
+    update_coap_with_mountpoint(<<"mp/">>),
+    try
+        with_connection(fun(_Channel, _Token) ->
+            Path = "/gateways/coap/clients/client1/subscriptions",
+            SubReq = #{topic => <<"tx">>, qos => 0, nl => 0, rap => 0, rh => 0},
+            ?assertMatch({201, #{topic := <<"mp/tx">>}}, request(post, Path, SubReq)),
+            ?assertMatch({200, [#{topic := <<"mp/tx">>}]}, request(get, Path)),
+            [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+            ?assert(emqx_broker:subscribed(Pid, <<"mp/tx">>)),
+            ?assertMatch({204, _}, request(delete, Path ++ "/tx")),
+            ?assertEqual({200, []}, request(get, Path)),
+            ?assertNot(emqx_broker:subscribed(Pid, <<"mp/tx">>)),
+            true
+        end)
+    after
+        update_coap_with_mountpoint(<<>>)
+    end.
+
 t_on_offline_event(_) ->
     Fun = fun(Channel) ->
         emqx_hooks:add('client.connected', {emqx_sys, on_client_connected, []}, 1000),

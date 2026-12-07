@@ -796,15 +796,12 @@ t_active_n(_Config) ->
     ok.
 
 -doc """
-A WebSocket message larger than the listener's `websocket.max_frame_size`
-closes the connection with status code 1009. The default limit applies when
-the option is not set, and an explicit value replaces it.
+An advertised WebSocket frame length larger than the listener's
+`websocket.max_frame_size` closes the connection with status code 1009.
+The default limit applies when the option is not set, and an explicit value replaces it.
 """.
 t_ws_max_frame_size(_Config) ->
-    {ok, Client1} = connect("127.0.0.1", 33033, <<"client_frame_default">>),
-    ok = send_text(Client1, binary:copy(<<"a">>, 2097152 + 1)),
-    ?assertEqual(1009, receive_close_code(Client1)),
-    close(Client1),
+    assert_ws_frame_limit(<<"client_frame_default">>, 2097152 + 1),
     RawCfg = emqx_conf:get_raw([gateway, ocpp], #{}),
     ListenerCfg = emqx_utils_maps:deep_get([<<"listeners">>, <<"ws">>, <<"default">>], RawCfg),
     WsCfg = maps:get(<<"websocket">>, ListenerCfg, #{}),
@@ -812,10 +809,7 @@ t_ws_max_frame_size(_Config) ->
         <<"websocket">> => WsCfg#{<<"max_frame_size">> => 1024}
     }),
     try
-        {ok, Client2} = connect("127.0.0.1", 33033, <<"client_frame_explicit">>),
-        ok = send_text(Client2, binary:copy(<<"a">>, 1025)),
-        ?assertEqual(1009, receive_close_code(Client2)),
-        close(Client2)
+        assert_ws_frame_limit(<<"client_frame_explicit">>, 1025)
     after
         {ok, _} = emqx_gateway_conf:update_listener(ocpp, {ws, default}, ListenerCfg)
     end.
@@ -826,8 +820,25 @@ t_ws_max_frame_size(_Config) ->
 connect(Host, Port, ClientId) ->
     connect(Host, Port, ClientId, []).
 
-send_text({ConnPid, StreamRef}, Text) ->
-    gun:ws_send(ConnPid, StreamRef, {text, Text}).
+assert_ws_frame_limit(ClientId, PayloadSize) when PayloadSize > 125 ->
+    {ok, Client = {ConnPid, _}} = connect("127.0.0.1", 33033, ClientId),
+    try
+        #{socket := Socket, transport := tcp} = gun:info(ConnPid),
+        Length =
+            case PayloadSize of
+                N when N =< 16#ffff -> <<126:7, N:16>>;
+                N -> <<127:7, N:64>>
+            end,
+        MaskKey = crypto:strong_rand_bytes(4),
+        %% Cowboy rejects the advertised length before reading the payload.
+        %% Keep Gun free to receive the close: an outgoing payload write can
+        %% fail and discard the queued close frame before Gun reports it.
+        Header = <<16#81, 1:1, Length/bits, MaskKey/binary>>,
+        ok = gen_tcp:send(Socket, Header),
+        ?assertEqual(1009, receive_close_code(Client))
+    after
+        close(Client)
+    end.
 
 receive_close_code({ConnPid, StreamRef}) ->
     receive

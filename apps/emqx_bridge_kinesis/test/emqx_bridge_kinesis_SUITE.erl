@@ -378,6 +378,11 @@ mock_metadata_credentials(Result) ->
         end
     ).
 
+%% LocalStack keeps the streams of an access key ID that is not a 12-digit number in its
+%% default account and region.
+stream_arn(StreamName) ->
+    <<"arn:aws:kinesis:us-east-1:000000000000:stream/", StreamName/binary>>.
+
 assert_body_contains(Body, Pattern) ->
     Encoded = emqx_utils_json:encode(Body),
     ?assertEqual(match, re:run(Encoded, Pattern, [{capture, none}]), #{body => Body}).
@@ -1304,4 +1309,98 @@ t_metadata_credentials_refresh_failure(_TCConfig) ->
         emqx_bridge_kinesis_connector_client:query(Pid, [{<<"data">>, <<"key">>}], ?STREAM_NAME)
     ),
     gen_server:stop(Pid),
+    ok.
+
+%% Checks that an action can identify the stream by its ARN in `stream_name', both for the
+%% writes and for the health check.
+t_stream_arn(TCConfig) ->
+    ShardIt = get_shard_iterator(TCConfig),
+    ok = meck:new(erlcloud_httpc, [passthrough]),
+    on_exit(fun() -> meck:unload(erlcloud_httpc) end),
+    {201, _} = create_connector_api(TCConfig, #{}),
+    StreamARN = stream_arn(?STREAM_NAME),
+    ?assertMatch(
+        {201, #{<<"status">> := <<"connected">>}},
+        create_action_api(TCConfig, #{~"parameters" => #{~"stream_name" => StreamARN}})
+    ),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    C = start_client(),
+    Payload = <<"payload">>,
+    emqtt:publish(C, Topic, Payload, [{qos, 1}]),
+    Record = wait_record(ShardIt, TCConfig),
+    Data = proplists:get_value(<<"Data">>, Record),
+    ?assertMatch(#{<<"payload">> := Payload}, emqx_utils_json:decode(Data)),
+    Requests = [
+        {proplists:get_value("x-amz-target", Headers), emqx_utils_json:decode(Body)}
+     || {_Pid, {erlcloud_httpc, request, [_URL, post, Headers, Body | _]}, _Result} <-
+            meck:history(erlcloud_httpc),
+        lists:member(proplists:get_value("x-amz-target", Headers), [
+            "Kinesis_20131202.PutRecord",
+            "Kinesis_20131202.PutRecords",
+            "Kinesis_20131202.DescribeStream",
+            "Kinesis_20131202.DescribeStreamSummary"
+        ])
+    ],
+    ?assertMatch(
+        [_ | _], [R || {"Kinesis_20131202.PutRecord" ++ _, _} = R <- Requests], #{reqs => Requests}
+    ),
+    ?assertMatch(
+        [_ | _],
+        [R || {"Kinesis_20131202.DescribeStreamSummary", _} = R <- Requests],
+        #{reqs => Requests}
+    ),
+    lists:foreach(
+        fun({Target, Json}) ->
+            ?assertNotEqual("Kinesis_20131202.DescribeStream", Target),
+            ?assertMatch(#{<<"StreamARN">> := StreamARN}, Json),
+            ?assertNot(maps:is_key(<<"StreamName">>, Json))
+        end,
+        Requests
+    ),
+    ok.
+
+%% Checks that the action health check reports a stream ARN that does not exist.
+t_stream_arn_unhealthy(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    ?assertMatch(
+        {201, #{
+            <<"status">> := <<"disconnected">>,
+            <<"status_reason">> := <<"{unhealthy_target,", _/binary>>
+        }},
+        create_action_api(TCConfig, #{
+            ~"parameters" => #{~"stream_name" => stream_arn(~"no_such_stream")}
+        })
+    ),
+    ok.
+
+%% Checks that a value that starts with `arn:' must have the shape of a Kinesis stream ARN, and
+%% that the stream is still required.
+t_stream_validation(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    lists:foreach(
+        fun({StreamName, Pattern}) ->
+            TCConfig1 = emqx_bridge_v2_testlib:proplist_update(
+                TCConfig, action_config, fun(Old) ->
+                    Params0 = maps:get(<<"parameters">>, Old),
+                    Params =
+                        case StreamName of
+                            undefined -> maps:without([<<"stream_name">>], Params0);
+                            _ -> Params0#{<<"stream_name">> => StreamName}
+                        end,
+                    Old#{<<"parameters">> => Params}
+                end
+            ),
+            {400, Body} = create_action_api(TCConfig1, #{}),
+            assert_body_contains(Body, Pattern)
+        end,
+        [
+            {undefined, <<"stream_name">>},
+            {<<"arn:aws:kinesis:us-east-1:000000000000:stream0">>,
+                <<"must be a stream name or a Kinesis stream ARN">>},
+            {
+                <<"arn:aws:sqs:us-east-1:000000000000:stream/stream0">>,
+                <<"must be a stream name or a Kinesis stream ARN">>
+            }
+        ]
+    ),
     ok.

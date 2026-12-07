@@ -299,7 +299,7 @@ do_handle_in(Frame = ?MSG(?MC_GENERAL_RESPONSE), Channel = #channel{inflight = I
     dispatch_and_reply(Channel#channel{inflight = NewInflight});
 do_handle_in(Frame = ?MSG(?MC_REGISTER), Channel0) ->
     #{<<"header">> := #{<<"msg_sn">> := MsgSn}} = Frame,
-    case
+    {ok, _NFrame, Channel} =
         emqx_utils:pipeline(
             [
                 fun enrich_conninfo/2,
@@ -308,15 +308,12 @@ do_handle_in(Frame = ?MSG(?MC_REGISTER), Channel0) ->
             ],
             Frame,
             Channel0
-        )
-    of
-        {ok, _NFrame, Channel} ->
-            case register_(Frame, Channel) of
-                {ok, NChannel} ->
-                    handle_out({?MS_REGISTER_ACK, 0}, MsgSn, NChannel);
-                {error, ResCode} ->
-                    handle_out({?MS_REGISTER_ACK, ResCode}, MsgSn, Channel)
-            end
+        ),
+    case register_(Frame, Channel) of
+        {ok, NChannel} ->
+            handle_out({?MS_REGISTER_ACK, 0}, MsgSn, NChannel);
+        {error, ResCode} ->
+            handle_out({?MS_REGISTER_ACK, ResCode}, MsgSn, Channel)
     end;
 do_handle_in(Frame = ?MSG(?MC_AUTH), Channel0) ->
     #{<<"header">> := #{<<"msg_sn">> := MsgSn}} = Frame,
@@ -335,9 +332,7 @@ do_handle_in(Frame = ?MSG(?MC_AUTH), Channel0) ->
         {ok, _NFrame, Channel} ->
             case authenticate(Frame, Channel) of
                 true ->
-                    NChannel0 = normalize_authenticated_phone(Frame, Channel),
-                    NChannel = process_connect(Frame, ensure_connected(NChannel0)),
-                    authack({0, MsgSn, NChannel});
+                    accept_authenticated(Frame, MsgSn, Channel);
                 false ->
                     authack({1, MsgSn, Channel})
             end;
@@ -468,7 +463,7 @@ handle_deliver(
             metrics_inc('messages.delivered', Channel, erlang:length(NMessages)),
             discard_downlink_messages(Dropped, Channel),
             {Frames, NChannel1} = msgs2frame(NMessages, Channel),
-            NQueue = lists:foldl(fun(F, Q) -> queue:in(F, Q) end, Queue, Frames),
+            NQueue = lists:foldl(fun queue:in/2, Queue, Frames),
             {Outgoings, NChannel} = dispatch_frame(NChannel1#channel{mqueue = NQueue}),
             {ok, [{outgoing, Outgoings}], NChannel}
     end.
@@ -526,6 +521,26 @@ handle_auth_error(
         <<"body">> => #{<<"seq">> => MsgSn, <<"result">> => 1, <<"id">> => ?MC_AUTH}
     },
     {ok, [{outgoing, Reply}], state_inc_sn(Channel)}.
+
+accept_authenticated(Frame, MsgSn, Channel) ->
+    NChannel0 = normalize_authenticated_phone(Frame, Channel),
+    #channel{clientinfo = #{mountpoint := Mountpoint}} = NChannel0,
+    case emqx_mountpoint:check(Mountpoint) of
+        ok ->
+            NChannel = process_connect(Frame, ensure_connected(NChannel0)),
+            authack({0, MsgSn, NChannel});
+        {error, Reason} ->
+            log(
+                warning,
+                #{
+                    msg => "connection_refused_due_to_invalid_mountpoint",
+                    reason => Reason,
+                    mountpoint => Mountpoint
+                },
+                NChannel0
+            ),
+            authack({1, MsgSn, Channel})
+    end.
 
 authack(
     {Code, MsgSn,

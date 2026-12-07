@@ -66,6 +66,7 @@ groups() ->
         {hardened, [], profile_groups()},
         {test_grp_0_register, [RepeatOpt], [
             t_connect_hook_rejection,
+            t_register_mountpoint_wildcard_level_refused,
             case01_register,
             case01_auth_expire,
             case01_update_not_restart_listener,
@@ -7357,6 +7358,36 @@ t_connect_hook_rejection(Config) ->
         check_hook_register(Socket, 12, {error, bad_request}, <<"Login Failed: Quota exceeded">>)
     end),
     check_hook_register(Socket, 13, {ok, created}, <<>>).
+
+-doc """
+REGISTER fails when the endpoint name renders `+` or `#` into the mountpoint.
+""".
+t_register_mountpoint_wildcard_level_refused(Config) ->
+    Socket = ?config(sock, Config),
+    LoginFailed = <<"Login Failed: not_authorized">>,
+    %% the query value is URI-decoded by the test helper
+    ok = check_epn_register(Socket, "%2B", 12, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "%23", 13, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "a%23b", 14, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "a%2Bb", 15, {error, bad_request}, LoginFailed),
+    ?assertEqual([], lwm2m_channels()),
+    ok = check_epn_register(Socket, "a-b", 16, {ok, created}, <<>>),
+    ?assertMatch([{<<"a-b">>, _}], lwm2m_channels()).
+
+check_epn_register(Socket, Epn, MsgId, Method, Payload) ->
+    test_send_coap_request(
+        Socket,
+        post,
+        sprintf("coap://127.0.0.1:~b/rd?ep=~ts&lt=60&lwm2m=1", [?PORT, Epn]),
+        #coap_content{content_format = <<"text/plain">>, payload = <<"</1>,</2>,</3>">>},
+        [],
+        MsgId
+    ),
+    ?assertMatch(
+        #coap_message{id = MsgId, method = Method, payload = Payload},
+        test_recv_coap_response(Socket)
+    ),
+    ok.
 
 check_hook_register(Socket, MsgId, Method, Payload) ->
     test_send_coap_request(

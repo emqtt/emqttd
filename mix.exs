@@ -116,7 +116,7 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:gpb),
       common_dep(:hackney),
       # set by hackney (dependency)
-      {:ssl_verify_fun, "1.1.7", override: true},
+      {:ssl_verify_fun, "1.1.9", override: true},
       common_dep(:bcrypt),
       common_dep(:uuid),
       {:quickrand,
@@ -132,7 +132,6 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:crc32cer),
       # transitive dependency of pulsar-client-erl, and direct dep in s3tables bridge
       common_dep(:murmerl3),
-      common_dep(:unicode_util_compat),
       # Used by :sbom, we need the fixes with Elixir 1.19 warnings, and the security fix
       # about the ':max_nesting_depth' option
       {:protobuf, github: "elixir-protobuf/protobuf", tag: "v0.17.0", override: true},
@@ -199,7 +198,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:cowboy, github: "emqx/cowboy", tag: "2.13.0-emqx-6", override: true}
 
   def common_dep(:hackney),
-    do: {:hackney, github: "emqx/hackney", tag: "2.0.0", override: true}
+    do: {:hackney, github: "emqx/hackney", tag: "2.0.1", override: true}
 
   def common_dep(:jsone), do: {:jsone, github: "emqx/jsone", tag: "1.7.1", override: true}
   def common_dep(:ecpool), do: {:ecpool, github: "emqx/ecpool", tag: "0.7.0", override: true}
@@ -301,7 +300,7 @@ defmodule EMQXUmbrella.MixProject do
   def common_dep(:erlavro),
     do: {:erlavro, github: "emqx/erlavro", tag: "2.11.2-emqx-1", override: true}
 
-  def common_dep(:erlcloud), do: {:erlcloud, github: "emqx/erlcloud", tag: "3.8.3.3"}
+  def common_dep(:erlcloud), do: {:erlcloud, github: "emqx/erlcloud", tag: "3.8.3.4"}
 
   # transitive dependency of pulsar-client-erl, and direct dep in s3tables bridge
   def common_dep(:murmerl3),
@@ -309,9 +308,6 @@ defmodule EMQXUmbrella.MixProject do
 
   def common_dep(:brod_oauth),
     do: {:brod_oauth, github: "emqx/brod_oauth", tag: "0.1.1.1"}
-
-  def common_dep(:unicode_util_compat),
-    do: {:unicode_util_compat, "0.7.1", override: true}
 
   def common_dep(:egbk), do: {:egbk, github: "emqx/egbk-conv", tag: "0.1.1", override: true}
 

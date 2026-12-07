@@ -203,6 +203,20 @@ log.file_handlers {
     end)
 ).
 
+-doc "`node.secret_file_max_size` maps to the `emqx_utils` application environment.".
+secret_file_max_size_test_() ->
+    Generate = fun(Extra) ->
+        ensure_acl_conf(),
+        BaseConf = to_bin(?BASE_CONF, ["emqx1@127.0.0.1"]),
+        {ok, Conf} = hocon:binary(<<BaseConf/binary, Extra/binary>>, #{format => richmap}),
+        ConfList = hocon_tconf:generate(emqx_conf_schema, Conf),
+        proplists:get_value(secret_file_max_size, proplists:get_value(emqx_utils, ConfList))
+    end,
+    [
+        ?_assertEqual(1048576, Generate(<<>>)),
+        ?_assertEqual(2048, Generate(<<"\nnode.secret_file_max_size = 2KB\n">>))
+    ].
+
 outdated_log_test() ->
     validate_log(?OUTDATED_LOG_CONF).
 

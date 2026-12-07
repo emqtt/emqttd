@@ -338,6 +338,7 @@ handle_call(
         'session.subscribed',
         [ClientInfo, MountedTopic, NSubOpts]
     ),
+    %% Keep the mounted topic for notification matching and REST API listing.
     SubReq = #{topic => MountedTopic, token => Token, subopts => NSubOpts, clientid => ClientId},
     NSession = emqx_coap_session:update_subscription(SubReq, Session),
     Result = #{session => NSession},
@@ -663,6 +664,10 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
             with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
+            %% The session can be resumed and then not be handed over. This
+            %% channel serves no client, so each subscription it has comes
+            %% from that resume.
+            ok = unsubscribe_all(),
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel));
         _ ->
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
@@ -718,6 +723,12 @@ missing_token_or_clientid_reply(Msg, Channel) ->
     ErrMsg = <<"Missing token or clientid in connection mode">>,
     Reply = emqx_coap_message:piggyback({error, bad_request}, ErrMsg, Msg),
     {ok, {outgoing, Reply}, Channel}.
+
+unsubscribe_all() ->
+    lists:foreach(
+        fun({Topic, _SubOpts}) -> ok = emqx_broker:unsubscribe(Topic) end,
+        emqx_broker:subscriptions(self())
+    ).
 
 maybe_unregister_channel(ReqClientId) ->
     try emqx_gateway_cm:unregister_channel(coap, ReqClientId) of
