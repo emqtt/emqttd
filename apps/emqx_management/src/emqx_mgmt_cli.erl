@@ -1420,7 +1420,10 @@ start_monitor(ListenerId, DurationMs, Done, File) ->
             Error
     end.
 
--doc "Write the result of `listeners monitor` to its file, or delete the file.".
+-doc """
+Write the result of `listeners monitor` to its file when the time is up. On
+abort, delete the file, and return the error when that fails: `--abort` prints it.
+""".
 listeners_monitor_done({ok, #{totals := Totals, peers := Peers}}, File, Info, Top) ->
     Json = emqx_utils_json:encode(
         Info#{
@@ -1435,8 +1438,11 @@ listeners_monitor_done({ok, #{totals := Totals, peers := Peers}}, File, Info, To
         {error, {file, Reason, _}} -> log_monitor_file_error(File, Reason)
     end;
 listeners_monitor_done(aborted, File, _Info, _Top) ->
-    _ = file:delete(File),
-    ok.
+    case file:delete(File) of
+        ok -> ok;
+        {error, enoent} -> ok;
+        {error, Reason} -> {error, {file, Reason, File}}
+    end.
 
 log_monitor_file_error(File, Reason) ->
     ?SLOG(error, #{msg => "failed_to_write_listener_monitor_file", file => File, reason => Reason}).

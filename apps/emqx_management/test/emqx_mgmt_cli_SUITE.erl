@@ -817,6 +817,14 @@ t_listeners_monitor(Config) ->
     ?assertNot(filelib:is_file(New)),
     AssertFailed(<<"not_monitoring">>, ["tcp:default", "--abort"]),
     AssertFailed(<<"not_found">>, ["tcp:nosuch", "--abort"]),
+    %% An abort that cannot delete the file reports it. A directory cannot be
+    %% deleted as a file, also by root.
+    ?assertEqual(Started, Run(["tcp:default", "1h", "--out", New])),
+    ok = file:delete(New),
+    ok = file:make_dir(New),
+    AssertFailed(<<"file_eperm">>, ["tcp:default", "--abort"]),
+    ?assertEqual(undefined, HandlerOf()),
+    ok = file:del_dir(New),
     %% Invalid arguments.
     AssertFailed(<<"invalid_duration">>, ["tcp:default", "10ms", "--out", New]),
     lists:foreach(
