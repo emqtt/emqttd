@@ -311,17 +311,16 @@ For a rule action, push the rule id to the republish stack in the process
 dictionary first. The `message.ingress`, `message.publish` and
 `message.dropped` hooks of the message run in this process, so a rule that
 these hooks trigger sees the stack: its `republish` action is skipped when the
-rule is already in the stack, or when the stack is full. The previous stack is
-restored afterwards, also when the ingress or the publish raises.
+rule is already in the stack, or when the stack is full. The rule id is popped
+afterwards, also when the ingress or the publish raises.
 A fallback action does not push to the stack.
 """.
 ingress_and_publish(rule_action, RuleId, Msg, DirectDispatch) ->
-    Prev = erlang:get(?REPUBLISH_STACK_PD_KEY),
-    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, [RuleId | get_republish_stack()]),
+    ok = push_republish_stack(RuleId),
     try
         do_ingress_and_publish(RuleId, Msg, DirectDispatch)
     after
-        restore_republish_stack(Prev)
+        pop_republish_stack()
     end;
 ingress_and_publish(fallback_action, RuleId, Msg, DirectDispatch) ->
     do_ingress_and_publish(RuleId, Msg, DirectDispatch).
@@ -332,12 +331,20 @@ get_republish_stack() ->
         Stack -> Stack
     end.
 
-restore_republish_stack(undefined) ->
-    _ = erlang:erase(?REPUBLISH_STACK_PD_KEY),
-    ok;
-restore_republish_stack(Prev) ->
-    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, Prev),
+push_republish_stack(RuleId) ->
+    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, [RuleId | get_republish_stack()]),
     ok.
+
+%% The last pop erases the key, so that the process dictionary is left as it was.
+pop_republish_stack() ->
+    case get_republish_stack() of
+        [_] ->
+            _ = erlang:erase(?REPUBLISH_STACK_PD_KEY),
+            ok;
+        [_ | Rest] ->
+            _ = erlang:put(?REPUBLISH_STACK_PD_KEY, Rest),
+            ok
+    end.
 
 do_ingress_and_publish(RuleId, Msg, DirectDispatch) ->
     IngressResult =
