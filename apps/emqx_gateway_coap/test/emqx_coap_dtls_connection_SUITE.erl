@@ -617,6 +617,24 @@ t_token_check_call_without_peercert(_Config) ->
         emqx_coap_dtls_client_socket:close(Sock)
     end.
 
+%% A direct transport keeps its socket when it receives a UDP proxy event.
+t_dtls_keeps_its_transport(_Config) ->
+    {ok, Sock, Channel} = dtls_connect(),
+    try
+        Token = connection(Channel, <<"client1">>),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        Socket = element(2, sys:get_state(Pid)),
+        ?assertMatch({esockd_transport, _}, Socket),
+        Pid ! {{esockd_udp_proxy, self(), unused}, <<>>, []},
+        ?assertEqual(Socket, element(2, sys:get_state(Pid))),
+        Pid ! udp_proxy_closed,
+        ?assertMatch({ok, changed, _}, publish(Channel, "coap/dtls_transport", Token))
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        er_coap_channel:close(Channel),
+        emqx_coap_dtls_client_socket:close(Sock)
+    end.
+
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------

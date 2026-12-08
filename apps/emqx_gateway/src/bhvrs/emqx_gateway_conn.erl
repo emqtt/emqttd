@@ -516,6 +516,7 @@ handle_msg({datagram, _SockPid, Data}, State) ->
 handle_msg(
     {{esockd_udp_proxy, ProxyId, _Socket} = NSock, Data, Packets},
     State = #state{
+        socket = {esockd_udp_proxy, _, _},
         chann_mod = ChannMod,
         channel = Channel
     }
@@ -533,6 +534,8 @@ handle_msg(
             NState = State#state{socket = NSock},
             {ok, next_incoming_msgs(Packets), NState}
     end;
+handle_msg({{esockd_udp_proxy, _, _}, _Data, _Packets}, State) ->
+    {ok, State};
 handle_msg({Inet, _Sock, Data}, State) when
     Inet == tcp;
     Inet == ssl
@@ -588,8 +591,10 @@ handle_msg({inet_reply, _Sock, {error, Reason}}, State) ->
 handle_msg({close, Reason}, State) ->
     ?tp(debug, force_socket_close, #{reason => Reason}),
     handle_info({sock_closed, Reason}, close_socket(State));
-handle_msg(udp_proxy_closed, State) ->
+handle_msg(udp_proxy_closed, State = #state{socket = {esockd_udp_proxy, _, _}}) ->
     handle_udp_proxy_closed(State);
+handle_msg(udp_proxy_closed, State) ->
+    {ok, State};
 %% A proxy that is not the current downlink of this connection can close later,
 %% for example the proxy of a source that the channel did not accept, or the
 %% proxy of the address that the client used before. Only the close of the
