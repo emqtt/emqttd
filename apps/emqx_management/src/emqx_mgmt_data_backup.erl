@@ -131,6 +131,7 @@
     namespace => emqx_config:maybe_namespace()
 }.
 -type import_opts() :: #{
+    source => cli,
     mnesia_restore_mode => merge | snapshot,
     print_fun => fun((io:format(), [term()]) -> ok),
     namespace => emqx_config:maybe_namespace()
@@ -393,7 +394,8 @@ import_local(BackupFilePath) ->
     import_local(BackupFilePath, ?DEFAULT_OPTS).
 
 -spec import_local(file:filename_all(), import_opts()) -> import_res().
-import_local(BackupFilePath, Opts) ->
+import_local(BackupFilePath, Opts0) ->
+    Opts = Opts0#{source => cli},
     case import_from_path(BackupFilePath, Opts) of
         {error, not_found} ->
             case import(BackupFilePath, Opts) of
@@ -664,7 +666,7 @@ do_upload(BackupFilePath, BackupFileContent) ->
                         maybe
                             {ok, RawConf} ?= hocon:files([HoconFilename]),
                             RawConf1 = upgrade_raw_conf(emqx_conf:schema_module(), RawConf),
-                            {ok, _} ?= validate_cluster_hocon(RawConf1),
+                            {ok, _} ?= validate_cluster_hocon(without_ssrf(RawConf1)),
                             ok
                         end;
                     false ->
@@ -1398,7 +1400,7 @@ do_import_cluster_hocon(Namespace, BackupDir, Filename, Opts) ->
                 {ok, RawConf0} ?= hocon:files([Filename]),
                 RawConf1 = upgrade_raw_conf(emqx_conf:schema_module(), RawConf0),
                 RawConf2 = drop_global_only_roots(Namespace, RawConf1, Opts),
-                {ok, RawConf} ?= validate_cluster_hocon(RawConf2),
+                {ok, RawConf} ?= check_import_config(Namespace, RawConf2, Opts),
                 maybe_print(
                     "Importing cluster configuration for namespace ~s...~n", [Namespace], Opts
                 ),
@@ -1415,6 +1417,43 @@ do_import_cluster_hocon(Namespace, BackupDir, Filename, Opts) ->
             }),
             {ok, #{}}
     end.
+
+check_import_config(?global_ns, RawConf, #{source := cli}) ->
+    validate_cluster_hocon(RawConf);
+check_import_config(Namespace, RawConf, _Opts) ->
+    Filter =
+        case Namespace of
+            ?global_ns -> fun without_ssrf/1;
+            _ -> fun emqx_config:filter_namespaced_config/1
+        end,
+    Filtered = Filter(RawConf),
+    log_skipped_rule_engine_settings(Namespace, RawConf, Filtered),
+    maybe
+        {ok, Checked} ?= validate_cluster_hocon(Filtered),
+        %% Validation fills defaults. Leave read-only paths out of the config update.
+        {ok, Filter(Checked)}
+    end.
+
+log_skipped_rule_engine_settings(?global_ns, #{<<"rule_engine">> := #{<<"ssrf">> := _}}, _) ->
+    ?SLOG(warning, #{
+        msg => "backup_import_kept_rule_engine_ssrf",
+        namespace => ?global_ns,
+        hint => <<"Use emqx ctl data import to restore the global policy">>
+    });
+log_skipped_rule_engine_settings(Namespace, #{<<"rule_engine">> := Old}, #{<<"rule_engine">> := New}) when
+    is_binary(Namespace), Old =/= New
+->
+    ?SLOG(warning, #{
+        msg => "backup_import_skipped_global_rule_engine_settings",
+        namespace => Namespace,
+        fields => lists:sort(maps:keys(Old) -- maps:keys(New)),
+        hint => <<"A namespace restore imports only rules under rule_engine">>
+    });
+log_skipped_rule_engine_settings(_, _, _) ->
+    ok.
+
+without_ssrf(RawConf) ->
+    emqx_utils_maps:deep_remove([<<"rule_engine">>, <<"ssrf">>], RawConf).
 
 %% A namespaced import applies only the roots in the namespaced-config
 %% allow-list. Most `emqx_config_backup' importers write the global

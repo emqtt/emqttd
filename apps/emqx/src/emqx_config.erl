@@ -95,6 +95,9 @@
 %% Namespaced configs
 -export([
     add_allowed_namespaced_config_root/1,
+    set_namespaced_writable_fields/1,
+    filter_namespaced_config/1,
+    filter_namespaced_config/2,
     get_namespaced/2,
     get_namespaced/3,
     get_raw_namespaced/2,
@@ -111,7 +114,9 @@
     get_namespace_config_errors/1,
     clear_all_invalid_namespaced_configs/0,
     erase_namespaced_configs/1,
-    namespaced_config_allowed_roots/0
+    namespaced_config_allowed_roots/0,
+    check_config_scope/2,
+    fill_defaults_for_namespace/2
 ]).
 
 %% Internal exports for `emqx_mt` application.
@@ -137,6 +142,7 @@
 -define(LISTENER_CONF_PATH(TYPE, LISTENER, PATH), [listeners, TYPE, LISTENER | PATH]).
 -define(INVALID_NS_CONF_PT_KEY(NS), {?MODULE, {corrupt_ns_conf, NS}}).
 -define(ALLOWED_NS_ROOT_KEYS_PT_KEY, {?MODULE, allowed_ns_root_key}).
+-define(NS_WRITABLE_FIELDS, {?MODULE, ns_writable_fields}).
 
 -export_type([
     namespace/0,
@@ -233,7 +239,8 @@ get_all_namespaces_containing(RootKey0) ->
 get_all_raw_namespaced_configs() ->
     MatchHead = erlang:make_tuple(record_info(size, ?CONFIG_TAB), '_'),
     lists:foldl(
-        fun(#?CONFIG_TAB{root_key = {Namespace, RootKey}, raw_value = Config}, Acc) ->
+        fun(#?CONFIG_TAB{root_key = {Namespace, RootKey}, raw_value = Raw}, Acc) ->
+            Config = namespaced_root(RootKey, Raw),
             maps:update_with(
                 Namespace,
                 fun(NSConfigs) -> NSConfigs#{RootKey => Config} end,
@@ -254,7 +261,7 @@ get_all_roots_from_namespace(Namespace) when is_binary(Namespace) ->
     RootConfigs = mnesia:dirty_match_object(?CONFIG_TAB, MatchHead),
     lists:foldl(
         fun(#?CONFIG_TAB{root_key = {_, RootKey}, raw_value = Config}, Acc) ->
-            Acc#{RootKey => Config}
+            Acc#{RootKey => namespaced_root(RootKey, Config)}
         end,
         #{},
         RootConfigs
@@ -299,7 +306,7 @@ get_raw_root_from_all_namespaces(RootKey0) ->
     Recs = mnesia:dirty_match_object(?CONFIG_TAB, MS),
     lists:foldl(
         fun(#?CONFIG_TAB{root_key = {Namespace, _RootKey}, raw_value = RawConfig}, Acc) ->
-            Acc#{Namespace => RawConfig}
+            Acc#{Namespace => namespaced_root(RootKey, RawConfig)}
         end,
         #{},
         Recs
@@ -317,10 +324,10 @@ do_get_raw_namespaced([Root | KeyRest] = KeyPath, Namespace, DefaultAction) ->
     RootBin = bin(Root),
     case mnesia:dirty_read(?CONFIG_TAB, {Namespace, RootBin}) of
         [#?CONFIG_TAB{raw_value = #{} = RawConfig}] when DefaultAction == error ->
-            deep_get_namespaced(RootBin, KeyRest, RawConfig);
+            deep_get_namespaced(RootBin, KeyRest, namespaced_root(RootBin, RawConfig));
         [#?CONFIG_TAB{raw_value = #{} = RawConfig}] ->
             {value, Default} = DefaultAction,
-            emqx_utils_maps:deep_get(KeyRest, RawConfig, Default);
+            emqx_utils_maps:deep_get(KeyRest, namespaced_root(RootBin, RawConfig), Default);
         _ ->
             case DefaultAction of
                 error ->
@@ -329,6 +336,14 @@ do_get_raw_namespaced([Root | KeyRest] = KeyPath, Namespace, DefaultAction) ->
                     Default
             end
     end.
+
+namespaced_root(Root, Config) when is_map(Config) ->
+    case namespaced_writable_fields() of
+        #{Root := Fields} -> maps:with(Fields, Config);
+        _ -> Config
+    end;
+namespaced_root(_, Config) ->
+    Config.
 
 deep_get_namespaced(Root, KeyPath, Config) ->
     try
@@ -515,9 +530,9 @@ put_namespaced(Namespace, Config) when is_binary(Namespace) ->
 
 -spec put_namespaced(binary(), emqx_utils_maps:config_key_path(), term()) -> ok.
 put_namespaced(Namespace, KeyPath, Config) when is_binary(Namespace) ->
-    [_RootName | KeyPathRest] = KeyPath,
+    [RootName | KeyPathRest] = KeyPath,
     Putter = fun(_Path, RootValue, Value) ->
-        emqx_utils_maps:deep_put(KeyPathRest, RootValue, Value)
+        namespaced_root(RootName, emqx_utils_maps:deep_put(KeyPathRest, RootValue, Value))
     end,
     do_put(?NS_CONF(Namespace), Putter, KeyPath, Config).
 
@@ -621,7 +636,7 @@ seed_defaults_for_all_roots_namespaced(SchemaMod, Namespace, _ClusterRPCOpts) wh
         #{},
         RootSchemas
     ),
-    RawConf = fill_defaults(RawConf0),
+    RawConf = fill_defaults_for_namespace(Namespace, RawConf0),
     {_AppEnvs, CheckedConf} = check_config(SchemaMod, RawConf, #{}),
     Opts = #{},
     %% Note: this function can be called from another transaction;
@@ -687,7 +702,7 @@ do_load_namespaced_config(SchemaMod, AllowedNSRoots, Namespace, RootKeyBin) ->
     Key = {Namespace, RootKeyBin},
     [#?CONFIG_TAB{raw_value = RawConf0}] = mnesia:dirty_read(?CONFIG_TAB, Key),
     RootKeyAtom = atom(RootKeyBin),
-    RawConf = #{RootKeyBin => RawConf0},
+    RawConf = #{RootKeyBin => namespaced_root(RootKeyBin, RawConf0)},
     case check_config_namespaced(SchemaMod, RawConf, AllowedNSRoots, atom) of
         {ok, #{} = CheckedRoot} ->
             CheckedConf = maps:get(RootKeyAtom, CheckedRoot, #{}),
@@ -826,13 +841,46 @@ do_check_config(SchemaMod, RawConf, Opts0) ->
         hocon_tconf:map_translate(SchemaMod, RawConf, Opts),
     {AppEnvs, unsafe_atom_checked_hocon_key_map(CheckedConf)}.
 
+check_config_scope(?global_ns, _RawConf) ->
+    ok;
+check_config_scope(Namespace, RawConf) when is_binary(Namespace) ->
+    check_namespaced_fields(RawConf).
+
+check_namespaced_fields(RawConf) ->
+    Paths = [
+        Path
+     || {Root, Allowed} <- maps:to_list(namespaced_writable_fields()),
+        #{Root := Value} <- [RawConf],
+        Path <- non_writable_paths(Root, Value, Allowed)
+    ],
+    case Paths of
+        [] ->
+            ok;
+        [First | _] ->
+            {error, #{
+                path => iolist_to_binary(emqx_hocon:format_path(First)),
+                reason => <<"This path is not writable in a namespace">>
+            }}
+    end.
+
+non_writable_paths(Root, Value, Allowed) when is_map(Value) ->
+    [[Root, Key] || Key <- maps:keys(Value) -- Allowed];
+non_writable_paths(Root, _Value, _Allowed) ->
+    [[Root]].
+
 check_config_namespaced(SchemaMod, RawConf, AllowedNSRoots, KeyType) ->
+    maybe
+        ok ?= check_namespaced_fields(RawConf),
+        do_check_config_namespaced(SchemaMod, RawConf, AllowedNSRoots, KeyType)
+    end.
+
+do_check_config_namespaced(SchemaMod, RawConf, AllowedNSRoots, KeyType) ->
     Opts0 = #{return_plain => true, format => map, required => false},
     Roots0 = [R || {R, _} <- hocon_schema:roots(SchemaMod)],
     Roots = lists:filter(fun(R) -> lists:member(R, AllowedNSRoots) end, Roots0),
     try hocon_tconf:check_plain(SchemaMod, RawConf, Opts0, Roots) of
         CheckedConf when KeyType == atom ->
-            {ok, unsafe_atom_checked_hocon_key_map(CheckedConf)};
+            {ok, unsafe_atom_checked_hocon_key_map(filter_namespaced_config(CheckedConf))};
         _CheckedConf when KeyType == binary ->
             %% We can't give `check_plain` `make_serializable` before because it might
             %% make some validations to be ignored.
@@ -842,11 +890,22 @@ check_config_namespaced(SchemaMod, RawConf, AllowedNSRoots, KeyType) ->
                 Opts0#{make_serializable => true},
                 Roots
             ),
-            {ok, CheckedConf}
+            {ok, filter_namespaced_config(CheckedConf)}
     catch
         throw:{SchemaMod, Errors} ->
             {error, Errors}
     end.
+
+filter_namespaced_config(RawConf) ->
+    maps:map(fun namespaced_root/2, RawConf).
+
+filter_namespaced_config(?global_ns, Config) ->
+    Config;
+filter_namespaced_config(Namespace, Config) when is_binary(Namespace) ->
+    filter_namespaced_config(Config).
+
+fill_defaults_for_namespace(Namespace, RawConf) ->
+    filter_namespaced_config(Namespace, fill_defaults(RawConf)).
 
 fill_defaults(RawConf) ->
     fill_defaults(RawConf, #{}).
@@ -985,12 +1044,25 @@ add_allowed_namespaced_config_root(RootKeyBin) when is_binary(RootKeyBin) ->
     Roots = [RootKeyBin | Roots0 -- [RootKeyBin]],
     persistent_term:put(?ALLOWED_NS_ROOT_KEYS_PT_KEY, Roots).
 
+%% Restrict the listed roots to these immediate fields in raw and translated config.
+-spec set_namespaced_writable_fields(#{atom() => [atom()]}) -> ok.
+set_namespaced_writable_fields(ByRoot) ->
+    Raw = maps:from_list([
+        {atom_to_binary(Root), [atom_to_binary(Field) || Field <- Fields]}
+     || {Root, Fields} <- maps:to_list(ByRoot)
+    ]),
+    persistent_term:put(?NS_WRITABLE_FIELDS, maps:merge(Raw, ByRoot)).
+
+namespaced_writable_fields() ->
+    persistent_term:get(?NS_WRITABLE_FIELDS, #{}).
+
 -ifdef(TEST).
 erase_all() ->
     Names = get_root_names(),
     lists:foreach(fun erase/1, Names),
     persistent_term:erase(?PERSIS_SCHEMA_MODS),
     persistent_term:erase(?ALLOWED_NS_ROOT_KEYS_PT_KEY),
+    persistent_term:erase(?NS_WRITABLE_FIELDS),
     try mnesia:table_info(?CONFIG_TAB, attributes) of
         _ ->
             Namespaces0 =

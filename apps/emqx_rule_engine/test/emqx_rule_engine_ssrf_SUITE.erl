@@ -53,69 +53,156 @@ end_per_testcase(_TestCase, Config) ->
 %% Test cases
 %%--------------------------------------------------------------------
 
--doc """
-Regression for the runtime SSRF cache-refresh bug, driving the same
-code path the reporter's `PUT /api/v5/configs?mode=merge` curl hits.
-`emqx_conf_cli:load_config(?global_ns, Hocon, #{mode => merge})` is the
-exact function the REST handler invokes (see `emqx_mgmt_api_configs:316`),
-so this test covers the parent-path update without needing to spin up
-the dashboard HTTP listener.
-
-Internally that path updates the config tree at the parent
-`[rule_engine]` path and relies on the framework to propagate into the
-`[rule_engine, ssrf]` sub-handler via `propagated_post_config_update/5`.
-If the rule-engine schema doesn't export that callback, the
-`persistent_term` policy cache stays at the boot-time default
-(`enable => false`) and `check_host/1` short-circuits on every URL.
-""".
-t_runtime_parent_path_update_via_rest_api(_Config) ->
-    %% Boot default: SSRF disabled.
-    ?assertMatch(#{enable := false}, ssrf_cache()),
-
-    %% Same shape as the reporter's curl:
-    %%   curl -X PUT '.../api/v5/configs?mode=merge' \
-    %%        --data-binary 'rule_engine.ssrf.enable = true ...'
-    EnableHocon = <<
-        "rule_engine.ssrf.enable = true\n"
-        "rule_engine.ssrf.deny_cidrs = [\"127.0.0.0/8\"]\n"
-    >>,
-    ok = load_configs_merge(EnableHocon),
-
-    %% The config tree itself reflects the change either way.
-    ?assertMatch(
-        #{enable := true},
-        emqx_conf:get([rule_engine, ssrf])
+t_api_policy(_Config) ->
+    Policy = #{<<"enable">> => true},
+    ?assertMatch({400, _}, put_settings(#{<<"ssrf">> => Policy})),
+    lists:foreach(
+        fun(Mode) ->
+            ?assertMatch({400, _, _}, put_configs(Mode, <<"rule_engine.ssrf.enable = true">>))
+        end,
+        [merge, replace]
     ),
+    ok = load_configs_merge(<<"rule_engine.ssrf.enable = true">>),
+    {200, Settings} = emqx_rule_engine_api:'/rule_engine'(get, #{}),
+    ?assertMatch(#{ssrf := #{enable := true}}, Settings),
+    RoundTrip = emqx_utils_maps:binary_key_map(Settings),
+    ?assertMatch({200, _}, put_settings(RoundTrip)),
+    ?assertMatch({200, _}, put_settings(#{})),
+    lists:foreach(
+        fun(Mode) ->
+            ?assertEqual({200}, put_configs(Mode, <<"rule_engine {}">>)),
+            ?assertMatch(#{enable := true}, ssrf_cache())
+        end,
+        [merge, replace]
+    ).
 
-    %% The persistent_term cache must also be refreshed — this is the
-    %% assertion that fails before the fix.
+t_api_policy_in_cluster_request(_Config) ->
+    Policy = #{<<"enable">> => true, <<"deny_hosts">> => [<<"example.test">>]},
+    {ok, _} = emqx_conf:update([rule_engine, ssrf], Policy, #{override_to => cluster}),
+    Installed = emqx:get_raw_config([rule_engine, ssrf]),
+    %% The replay log must include the complete installed policy even for partial API requests.
+    AssertReplay = fun() ->
+        #{latest := Id} = emqx_cluster_rpc:get_commit_lag(),
+        {atomic, #{mfa := {emqx, update_config, [[_Root], Update, _Opts]}}} =
+            emqx_cluster_rpc:query(Id),
+        ?assertEqual(Installed, maps:get(<<"ssrf">>, Update, absent))
+    end,
+    ?assertMatch({200, _}, put_settings(#{<<"ssrf">> => #{<<"enable">> => true}})),
+    AssertReplay(),
+    lists:foreach(
+        fun(Mode) ->
+            ?assertEqual({200}, put_configs(Mode, <<"rule_engine.ignore_sys_message = true">>)),
+            AssertReplay()
+        end,
+        [merge, replace]
+    ),
+    ?assertMatch(
+        {ok, _},
+        emqx_rule_engine_config:import_config(?global_ns, #{<<"rule_engine">> => #{}})
+    ),
+    AssertReplay().
+
+t_cli_replace_policy(Config) ->
+    Dir = ?config(priv_dir, Config),
+    File = filename:join(Dir, "replace-rule-engine.conf"),
+    LoadFile = filename:join(Dir, "load-rule-engine.conf"),
+    ok = file:write_file(LoadFile, <<"rule_engine {}">>),
+    OldFiles = emqx_config:config_files(),
+    OldOverride = emqx_config:cluster_hocon_file(),
+    ok = application:set_env(emqx, config_files, [File]),
+    ok = application:set_env(emqx, cluster_hocon_file, filename:join(Dir, "test-cluster.hocon")),
+    Base = maps:with([<<"node">>, <<"cluster">>], emqx:get_raw_config([])),
+    try
+        lists:foreach(
+            fun(Replace) ->
+                Enable = #{<<"ssrf">> => #{<<"enable">> => true}},
+                ok = file:write_file(File, hocon_pp:do(Base#{<<"rule_engine">> => Enable}, #{})),
+                ok = emqx_conf_cli:conf(["reload", "--replace"]),
+                ?assertMatch(#{enable := true}, ssrf_cache()),
+                ok = file:write_file(File, hocon_pp:do(Base#{<<"rule_engine">> => #{}}, #{})),
+                ok = emqx_conf_cli:conf(Replace),
+                ?assertMatch(#{enable := false}, ssrf_cache())
+            end,
+            [["reload", "--replace"], ["load", "--replace", LoadFile]]
+        )
+    after
+        application:set_env(emqx, config_files, OldFiles),
+        application:set_env(emqx, cluster_hocon_file, OldOverride)
+    end.
+
+t_namespaced_settings(_Config) ->
+    Namespace = <<"policy-test">>,
+    Req = #{auth_meta => #{namespace => Namespace}},
+    ok = emqx_config:add_allowed_namespaced_config_root(<<"rule_engine">>),
+    {200, _} = emqx_rule_engine_api:'/rule_engine'(put, Req#{body => #{}}),
+    {200, Settings} = emqx_rule_engine_api:'/rule_engine'(get, Req),
+    ?assertEqual(#{}, Settings),
+    ok = load_configs_merge(<<"rule_engine.ssrf.enable = true">>),
+    {200, Updated} = emqx_rule_engine_api:'/rule_engine'(put, Req#{body => #{}}),
+    ?assertEqual(#{}, Updated),
     ?assertMatch(#{enable := true}, ssrf_cache()),
-
-    %% And the helper used by the connector layer must now actively deny
-    %% loopback (default `deny_cidrs` covers `127.0.0.0/8`).
-    ?assertMatch(
-        {error, {denied, _, _, _}},
-        emqx_utils_ssrf:check_host(<<"127.0.0.1">>)
+    BulkConfig = #{<<"rule_engine">> => #{}},
+    Allowed = [<<"rule_engine">>],
+    SchemaMod = emqx_conf:schema_module(),
+    {ok, #{<<"rule_engine">> := Scoped}} =
+        emqx_config:check_config_namespaced(SchemaMod, BulkConfig, Allowed, binary),
+    ?assertEqual(#{<<"rules">> => #{}}, Scoped),
+    WithPolicy = #{<<"rule_engine">> => #{<<"ssrf">> => #{<<"enable">> => true}}},
+    ScopeError =
+        {error, #{
+            path => <<"rule_engine.ssrf">>, reason => <<"This path is not writable in a namespace">>
+        }},
+    ?assertEqual(
+        ScopeError, emqx_config:check_config_namespaced(SchemaMod, WithPolicy, Allowed, binary)
     ),
+    ?assertEqual(
+        ScopeError, emqx_conf:update([rule_engine, ssrf, enable], true, #{namespace => Namespace})
+    ),
+    ?assertMatch(
+        {error, [{<<"rule_engine.ssrf">>, _}]},
+        emqx_conf_cli:load_config(
+            Namespace, <<"rule_engine.ssrf.enable = false">>, #{source => api, mode => merge}
+        )
+    ),
+    lists:foreach(
+        fun({Key, Value}) ->
+            ?assertMatch(
+                {400, _}, emqx_rule_engine_api:'/rule_engine'(put, Req#{body => #{Key => Value}})
+            )
+        end,
+        [
+            {<<"ignore_sys_message">>, false},
+            {<<"jq_function_default_timeout">>, <<"2s">>},
+            {<<"limit_selects_in_namespace">>, false}
+        ]
+    ),
+    lists:foreach(
+        fun(Mode) ->
+            ?assertMatch(
+                {error, [{<<"rule_engine.ignore_sys_message">>, _}]},
+                emqx_conf_cli:load_config(
+                    Namespace, <<"rule_engine.ignore_sys_message = false">>, #{mode => Mode}
+                )
+            ),
+            ?assertMatch(#{enable := true}, ssrf_cache()),
+            ?assertMatch(
+                {error, _},
+                emqx_conf_cli:load_config(Namespace, <<"rule_engine.ssrf {}">>, #{mode => Mode})
+            )
+        end,
+        [merge, replace]
+    ),
+    ?assertMatch(
+        {400, _},
+        emqx_rule_engine_api:'/rule_engine'(put, Req#{body => #{<<"ssrf">> => #{}}})
+    ).
 
-    %% Symmetric path: disabling SSRF via the same endpoint must also
-    %% propagate, otherwise the cache stays in deny-loopback mode and
-    %% the operator can no longer create a legitimate loopback
-    %% connector.
-    ok = load_configs_merge(<<"rule_engine.ssrf.enable = false\n">>),
-    ?assertMatch(#{enable := false}, ssrf_cache()),
-    ?assertEqual(ok, emqx_utils_ssrf:check_host(<<"127.0.0.1">>)),
-    ok.
+put_settings(Body) ->
+    emqx_rule_engine_api:'/rule_engine'(put, #{body => Body}).
 
--doc """
-Control case: updating the SSRF sub-path directly already works on the
-buggy code (the non-propagated `post_config_update/5` callback fires).
-This case keeps the two update paths covered side by side so a future
-regression cannot silently break either one.
+put_configs(Mode, Body) ->
+    emqx_mgmt_api_configs:configs(put, #{body => Body, query_string => #{<<"mode">> => Mode}}, #{}).
 
-There is no public REST endpoint for the `[rule_engine, ssrf]` sub-path
-so this case talks to `emqx_conf:update/3` directly.
-""".
 t_runtime_direct_sub_path_update_refreshes_cache(_Config) ->
     ?assertMatch(#{enable := false}, ssrf_cache()),
 
@@ -154,9 +241,7 @@ t_invalid_cidr_is_rejected(_Config) ->
         [<<"10.0.0.0/24">>, <<"::1/128">>, <<"fe80::/10">>]
     ),
 
-    %% End-to-end via the same code path operators hit through REST: a
-    %% malformed CIDR in the body is rejected and the cache is left
-    %% untouched.
+    %% Check validation when the CLI loads the policy.
     Hocon = <<
         "rule_engine.ssrf.enable = true\n"
         "rule_engine.ssrf.deny_cidrs = [\"10.0.0/24\"]\n"
@@ -172,12 +257,6 @@ t_invalid_cidr_is_rejected(_Config) ->
 ssrf_cache() ->
     persistent_term:get(?CACHE_KEY, #{enable => false}).
 
-%% Mirror exactly what `PUT /api/v5/configs?mode=merge` does internally
-%% (see `emqx_mgmt_api_configs:configs/3` → `emqx_conf_cli:load_config/3`).
-%% Bypasses the HTTP listener so this suite doesn't need to start
-%% `emqx_management` / `emqx_dashboard` — those drag in a swagger spec
-%% rebuild that's vulnerable to lingering connector_info cache state
-%% from earlier suites in the same CT run.
 load_configs_merge(Hocon) ->
     emqx_conf_cli:load_config(?global_ns, Hocon, #{
         mode => merge, log => none, ignore_readonly => false
