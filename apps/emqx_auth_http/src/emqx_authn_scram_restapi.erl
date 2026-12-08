@@ -69,14 +69,7 @@ update(Config0, #{resource_id := ResourceId} = _State) ->
         {ok, State}
     end.
 
-authenticate(
-    #{
-        auth_method := AuthMethod,
-        auth_data := AuthData,
-        auth_cache := AuthCache
-    } = Credential,
-    State
-) ->
+authenticate(Credential, State) ->
     RetrieveFun = fun(Username) ->
         retrieve(Credential#{username => Username}, State)
     end,
@@ -85,11 +78,9 @@ authenticate(
             reason => Reason
         })
     end,
-    emqx_utils_scram:authenticate(
-        AuthMethod, AuthData, AuthCache, State, RetrieveFun, OnErrFun, ?AUTHN_DATA_FIELDS
-    );
-authenticate(_Credential, _State) ->
-    ignore.
+    emqx_authn_utils:authenticate_scram(
+        Credential, State, RetrieveFun, OnErrFun, ?AUTHN_DATA_FIELDS
+    ).
 
 destroy(#{resource_id := ResourceId}) ->
     _ = emqx_resource:remove_local(ResourceId),

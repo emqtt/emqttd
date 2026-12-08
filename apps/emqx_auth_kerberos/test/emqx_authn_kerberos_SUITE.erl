@@ -138,7 +138,7 @@ t_authenticate_username_mismatch(_Config) ->
         init => {fun emqx_authn_kerberos_client:auth_init/1, Args},
         handle_auth => fun emqx_authn_kerberos_client:auth_handle/3
     },
-    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+    emqx_authn_test_lib:assert_authn_username_mismatch(<<"gssapi:kerberos">>, Callbacks).
 
 t_authenticate_bad_method(_Config) ->
     _ = init_auth(),

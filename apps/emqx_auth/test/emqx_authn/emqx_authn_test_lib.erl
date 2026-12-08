@@ -121,11 +121,14 @@ scram_client_callbacks(Username, Password) ->
     end,
     #{init => {Init, []}, handle_auth => Handle}.
 
-assert_authn_username_mismatch(Callbacks) ->
+assert_authn_username_mismatch(AuthenticatorId, Callbacks) ->
     Hook = 'client.check_authn_complete',
     ClientId = <<"username-mismatch-test">>,
     ok = emqx_hooks:add(Hook, {?MODULE, record_authn_result, [ClientId, self()]}, ?HP_HIGHEST),
     on_exit(fun() -> emqx_hooks:del(Hook, {?MODULE, record_authn_result}) end),
+    MetricsId = emqx_authn_chains:metrics_id(?GLOBAL, AuthenticatorId),
+    Counters = fun() -> emqx_metrics_worker:get_counters(authn_metrics, MetricsId) end,
+    #{success := ProviderSuccess, failed := ProviderFailed} = Counters(),
     Success = emqx_metrics:val('authentication.success'),
     Failure = emqx_metrics:val('authentication.failure'),
     {ok, Client} = emqtt:start_link(#{
@@ -140,7 +143,9 @@ assert_authn_username_mismatch(Callbacks) ->
         ?assertReceive({authn_complete, enhanced_auth_username_mismatch}),
         ?assertNotReceive({authn_complete, _}, 0),
         ?assertEqual(Success, emqx_metrics:val('authentication.success')),
-        ?assertEqual(Failure + 1, emqx_metrics:val('authentication.failure'))
+        ?assertEqual(Failure + 1, emqx_metrics:val('authentication.failure')),
+        ExpectedFailures = ProviderFailed + 1,
+        ?assertMatch(#{success := ProviderSuccess, failed := ExpectedFailures}, Counters())
     after
         catch emqtt:stop(Client)
     end.

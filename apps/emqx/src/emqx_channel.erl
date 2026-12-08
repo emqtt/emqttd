@@ -2491,17 +2491,23 @@ authentication_pipeline(Credential, Channel) ->
     ).
 
 do_authenticate(
-    #{auth_method := AuthMethod} = Credential0, #channel{conninfo = ConnInfo} = Channel
+    #{auth_method := AuthMethod} = Credential0,
+    #channel{conninfo = ConnInfo, clientinfo = ClientInfo} = Channel
 ) ->
+    %% The session username may have been mapped from the client certificate.
     Credential = Credential0#{connect_username => maps:get(username, ConnInfo, undefined)},
     Properties = #{'Authentication-Method' => AuthMethod},
     case emqx_access_control:authenticate(Credential) of
         {ok, AuthResult} ->
-            complete_enhanced_auth(AuthResult, Properties, Channel);
+            {ok, Properties, Channel#channel{
+                clientinfo = merge_auth_result(ClientInfo, AuthResult),
+                auth_cache = #{}
+            }};
         {ok, AuthResult, AuthData} ->
-            complete_enhanced_auth(
-                AuthResult, Properties#{'Authentication-Data' => AuthData}, Channel
-            );
+            {ok, Properties#{'Authentication-Data' => AuthData}, Channel#channel{
+                clientinfo = merge_auth_result(ClientInfo, AuthResult),
+                auth_cache = #{}
+            }};
         {continue, AuthCache} ->
             {continue, Properties, Channel#channel{auth_cache = AuthCache}};
         {continue, AuthData, AuthCache} ->
@@ -2520,16 +2526,6 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
             log_auth_failure(Reason),
             {error, emqx_reason_codes:connack_error(Reason)}
     end.
-
-complete_enhanced_auth(#{authn_identity := _} = AuthResult, Properties, Channel) ->
-    complete_enhanced_auth(
-        maps:without([authn_identity, username], AuthResult), Properties, Channel
-    );
-complete_enhanced_auth(AuthResult, Properties, #channel{clientinfo = ClientInfo} = Channel) ->
-    {ok, Properties, Channel#channel{
-        clientinfo = merge_auth_result(ClientInfo, AuthResult),
-        auth_cache = #{}
-    }}.
 
 log_auth_failure(Reason) ->
     log_auth_failure(Reason, #{}).

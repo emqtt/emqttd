@@ -60,16 +60,16 @@ authenticate(
         auth_method := ?AUTHN_METHOD,
         auth_data := AuthData,
         auth_cache := AuthCache
-    },
+    } = Credential,
     #{principal := Principal}
 ) when AuthData =/= undefined ->
     case AuthCache of
         #{sasl_conn := SaslConn} ->
-            auth_continue(SaslConn, AuthData);
+            auth_continue(SaslConn, AuthData, Credential);
         _ ->
             case auth_new(Principal) of
                 {ok, SaslConn} ->
-                    auth_begin(SaslConn, AuthData);
+                    auth_begin(SaslConn, AuthData, Credential);
                 Error ->
                     Error
             end
@@ -101,13 +101,13 @@ auth_new(Principal) ->
             {error, not_authorized}
     end.
 
-auth_begin(SaslConn, ClientToken) ->
+auth_begin(SaslConn, ClientToken, Credential) ->
     case sasl_auth:server_start(SaslConn, ClientToken) of
         {ok, {sasl_continue, ServerToken}} ->
             {continue, ServerToken, #{sasl_conn => SaslConn}};
         {ok, {sasl_ok, ServerToken, Username}} ->
             sasl_auth:server_done(SaslConn),
-            {ok, #{authn_identity => Username}, ServerToken};
+            emqx_authn_utils:check_connect_username(Credential, Username, {ok, #{}, ServerToken});
         Reason ->
             ?TRACE_AUTHN_PROVIDER("sasl_kerberos_start_failed", #{
                 reason => Reason,
@@ -117,13 +117,13 @@ auth_begin(SaslConn, ClientToken) ->
             {error, not_authorized}
     end.
 
-auth_continue(SaslConn, ClientToken) ->
+auth_continue(SaslConn, ClientToken, Credential) ->
     case sasl_auth:server_step(SaslConn, ClientToken) of
         {ok, {sasl_continue, ServerToken}} ->
             {continue, ServerToken, #{sasl_conn => SaslConn}};
         {ok, {sasl_ok, ServerToken, Username}} ->
             sasl_auth:server_done(SaslConn),
-            {ok, #{authn_identity => Username}, ServerToken};
+            emqx_authn_utils:check_connect_username(Credential, Username, {ok, #{}, ServerToken});
         Reason ->
             ?TRACE_AUTHN_PROVIDER("sasl_kerberos_step_failed", #{
                 reason => Reason,

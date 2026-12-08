@@ -230,7 +230,7 @@ t_enhanced_auth_username(_) ->
     mock_cm_open_session(),
     Identity = <<"scram-user">>,
     Props = #{'Authentication-Method' => <<"method">>},
-    {ok, Agent} = emqx_utils_agent:start_link({stop, {ok, #{authn_identity => Identity}}}),
+    {ok, Agent} = emqx_utils_agent:start_link({stop, {error, enhanced_auth_username_mismatch}}),
     ok = emqx_hooks:add(
         'client.authenticate', {?MODULE, authenticate_continue, [self(), Agent]}, ?HP_HIGHEST
     ),
@@ -247,21 +247,28 @@ t_enhanced_auth_username(_) ->
                 ?assertMatch(
                     {shutdown, not_authorized, ?CONNACK_PACKET(?RC_NOT_AUTHORIZED), _},
                     Connect(Username, Identity)
+                ),
+                ?assertReceive(
+                    {authenticate, #{connect_username := Username, username := Identity}}
                 )
             end,
             [undefined, <<>>, <<"other">>]
         ),
+        ok = emqx_utils_agent:set(Agent, {stop, {ok, #{}}}),
         Resolved = <<"certificate-user">>,
         {continue, _, Channel1} = Connect(Identity, Resolved),
+        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
         ?assertMatch(#{username := Identity}, emqx_channel:info(conninfo, Channel1)),
         ?assertMatch(#{username := Resolved}, emqx_channel:info(clientinfo, Channel1)),
         Reauth = ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Props),
         ?assertMatch({ok, ?AUTH_PACKET(?RC_SUCCESS), _}, emqx_channel:handle_in(Reauth, Channel1)),
+        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
         ok = emqx_utils_agent:set(Agent, {stop, {continue, #{}}}),
         {ok, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), Channel2} = emqx_channel:handle_in(
             Reauth, Channel1
         ),
-        ok = emqx_utils_agent:set(Agent, {stop, {ok, #{authn_identity => Resolved}, <<>>}}),
+        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
+        ok = emqx_utils_agent:set(Agent, {stop, {error, enhanced_auth_username_mismatch}}),
         Reports = emqx_cth_log_capture:capture(debug, fun() ->
             ?assertMatch(
                 {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}],
@@ -269,6 +276,7 @@ t_enhanced_auth_username(_) ->
                 emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
             )
         end),
+        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
         ?assertMatch(
             [#{reason := enhanced_auth_username_mismatch, auth_method := <<"method">>}],
             [Report || #{msg := authentication_failure} = Report <- Reports]
