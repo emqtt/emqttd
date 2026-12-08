@@ -33,6 +33,7 @@ esockd_only_cases() ->
         t_monitor_access,
         t_monitor_access_overlapping_starts,
         t_monitor_access_listener_update,
+        t_monitor_access_listener_restart,
         t_monitor_access_abort_after_time_up
     ].
 
@@ -393,9 +394,9 @@ overlapping_starts(Test, ListenerId) ->
         meck:unload(esockd)
     end.
 
-%% A listener update removes the handler. The counting keeps its claim and
-%% sets the handler again, and it does not remove a handler that is not its
-%% own.
+%% A listener update removes the handler. The counting keeps its claim, sets
+%% the handler again when the update asks, and does not remove a handler that
+%% is not its own.
 t_monitor_access_listener_update(Config) ->
     Name = ?FUNCTION_NAME,
     with_monitor_listener(Config, Name, fun(ListenerId, ListenerRef) ->
@@ -413,7 +414,7 @@ t_monitor_access_listener_update(Config) ->
         ok = esockd:set_options(ListenerRef, [{access_event_handler, undefined}])
     end).
 
-%% The counting sets its handler again at its next second, which waits here
+%% The update asks the counting to set its handler again, which waits here
 %% until the checks are done.
 update_listener(Config, Name, ListenerId, ListenerRef) ->
     Type = ?config(proto, Config),
@@ -423,6 +424,31 @@ update_listener(Config, Name, ListenerId, ListenerRef) ->
         Worker = receive_paused(),
         ?assertEqual(undefined, handler_of(ListenerRef)),
         ?assertEqual({error, already_monitoring}, start_monitor(self(), ListenerId)),
+        resume(Worker)
+    after
+        meck:unload(esockd)
+    end.
+
+%% A listener restart starts the listener without the handler, and then asks
+%% the counting to set it again.
+t_monitor_access_listener_restart(Config) ->
+    with_monitor_listener(Config, ?FUNCTION_NAME, fun(ListenerId, ListenerRef) ->
+        Test = self(),
+        ok = start_monitor(Test, ListenerId),
+        Own = handler_of(ListenerRef),
+        ok = pause_set_options(fun(Opts) -> Opts =:= [{access_event_handler, Own}] end),
+        ok = restart_listener(ListenerId, ListenerRef),
+        ?assertEqual(Own, handler_of(ListenerRef)),
+        ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
+        ?assertReceive({monitor_done, aborted}, 0),
+        ?assertEqual(undefined, handler_of(ListenerRef))
+    end).
+
+restart_listener(ListenerId, ListenerRef) ->
+    try
+        ok = emqx_listeners:restart_listener(ListenerId),
+        Worker = receive_paused(),
+        ?assertEqual(undefined, handler_of(ListenerRef)),
         resume(Worker)
     after
         meck:unload(esockd)

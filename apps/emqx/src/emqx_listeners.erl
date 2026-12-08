@@ -27,7 +27,7 @@
     shutdown_count/2,
     start_monitor_access/3,
     abort_monitor_access/1,
-    monitor_access_worker_wait/3,
+    monitor_access_loop/3,
     count_access_event/3,
     tcp_opts/1,
     ip_port/1,
@@ -288,9 +288,10 @@ is up, the process calls `Done` with `{ok, Summary}`. When
 `abort_monitor_access/1` stops it first, the process calls `Done` with
 `aborted`, and the abort returns what `Done` returns.
 
-One counting runs on a listener at a time. A listener update removes the
-esockd event handler, and the counting sets it again within a second. When
-the counting ends, it removes the handler only when the handler is its own.
+One counting runs on a listener at a time. A listener update or restart
+removes the esockd event handler, and then asks the counting to set it again.
+When the counting ends, it removes the handler only when the handler is its
+own.
 
 The outcomes are the esockd stats names: `accepted`, `closed_rate_limited`,
 `closed_rate_limited_tarpit`, and so on. Behind a proxy, the address is the
@@ -368,7 +369,7 @@ monitor_access_init(Caller, ESockdRef, DurationMs, Done) ->
             Tab = ets:new(?MODULE, [public, set, {write_concurrency, true}]),
             ok = esockd:set_options(ESockdRef, [{access_event_handler, count_handler(Tab)}]),
             Caller ! {self(), ok},
-            monitor_access_count(ESockdRef, Tab, DurationMs, Done);
+            monitor_access_enter_loop(ESockdRef, Tab, DurationMs, Done);
         {error, _} = Error ->
             Caller ! {self(), Error}
     end.
@@ -402,19 +403,23 @@ access_event_handler(ESockdRef) ->
 count_handler(Tab) ->
     {fun ?MODULE:count_access_event/3, [Tab]}.
 
-monitor_access_count(ESockdRef, Tab, DurationMs, Done) ->
+monitor_access_enter_loop(ESockdRef, Tab, DurationMs, Done) ->
     Deadline = erlang:monotonic_time(millisecond) + DurationMs,
     Outcome =
         try
-            ?MODULE:monitor_access_worker_wait(ESockdRef, Tab, Deadline)
+            ?MODULE:monitor_access_loop(ESockdRef, Tab, Deadline)
         after
             remove_access_event_handler(ESockdRef, Tab)
         end,
     monitor_access_finish(Outcome, Tab, Done).
 
+%% The time is up: report the counts. No process waits for the result.
 monitor_access_finish(done, Tab, Done) ->
     _ = monitor_access_done(Done, {ok, summarize_access(Tab)}),
     ok;
+%% Aborted: `Done' gets `aborted', so that it can clean up, for example delete
+%% the file that the CLI created for the report. `abort_monitor_access/1' waits
+%% for the result of `Done' and returns it.
 monitor_access_finish({aborted, From, Ref}, _Tab, Done) ->
     From ! {Ref, monitor_access_done(Done, aborted)},
     ok.
@@ -437,7 +442,7 @@ log_monitor_access_done_error(Class, Reason, Stacktrace) ->
         stacktrace => Stacktrace
     }).
 
-%% A listener update sets the options without the handler.
+%% A listener update or restart sets the options without the handler.
 restore_access_event_handler(ESockdRef, Tab) ->
     case access_event_handler(ESockdRef) of
         {ok, undefined} -> set_access_event_handler(ESockdRef, count_handler(Tab));
@@ -480,15 +485,18 @@ monitor_access_abort(Pid) ->
 
 -doc """
 Wait until `Deadline` (monotonic, ms), at most one second per call, so that a
-new version of this module is picked up. Set the handler again when a listener
-update removed it. Return `{aborted, From, Ref}` early when
+new version of this module is picked up. Set the handler again when
+`restore_monitor_access/1` asks. Return `{aborted, From, Ref}` early when
 `abort_monitor_access/1` asks.
 """.
--spec monitor_access_worker_wait(esockd:listener_ref(), ets:tid(), integer()) ->
+-spec monitor_access_loop(esockd:listener_ref(), ets:tid(), integer()) ->
     done | {aborted, pid(), reference()}.
-monitor_access_worker_wait(ESockdRef, Tab, Deadline) ->
+monitor_access_loop(ESockdRef, Tab, Deadline) ->
     Remaining = Deadline - erlang:monotonic_time(millisecond),
     receive
+        {?MODULE, restore_access_event_handler} ->
+            ok = restore_access_event_handler(ESockdRef, Tab),
+            ?MODULE:monitor_access_loop(ESockdRef, Tab, Deadline);
         {?MODULE, abort_monitor_access, From, Ref} ->
             {aborted, From, Ref}
     after max(0, min(Remaining, 1000)) ->
@@ -498,8 +506,20 @@ monitor_access_worker_wait(ESockdRef, Tab, Deadline) ->
 monitor_access_tick(_ESockdRef, _Tab, _Deadline, Remaining) when Remaining =< 1000 ->
     done;
 monitor_access_tick(ESockdRef, Tab, Deadline, _Remaining) ->
-    ok = restore_access_event_handler(ESockdRef, Tab),
-    ?MODULE:monitor_access_worker_wait(ESockdRef, Tab, Deadline).
+    ?MODULE:monitor_access_loop(ESockdRef, Tab, Deadline).
+
+%% A listener update or restart sets the esockd options without the handler of
+%% the counting on the listener, if one runs. Ask it to set the handler again.
+%% The counting process sets and removes its handler, so a restore cannot come
+%% after the removal.
+restore_monitor_access(ESockdRef) ->
+    case monitor_access_worker(ESockdRef) of
+        {ok, Pid} ->
+            Pid ! {?MODULE, restore_access_event_handler},
+            ok;
+        {error, not_monitoring} ->
+            ok
+    end.
 
 -doc "The esockd access event handler of `start_monitor_access/3`.".
 count_access_event(Event, Meta, Tab) ->
@@ -586,6 +606,7 @@ start_listener(Type, Name, #{bind := Bind0, enable := true} = Conf0) ->
             ok;
         {ok, _} ->
             ?tp(listener_started, #{type => Type, bind => Bind, conf => Conf}),
+            ok = restore_monitor_access({ListenerId, Bind}),
             console_print(
                 "Listener ~ts on ~ts started.~n",
                 [ListenerId, format_bind(Bind)]
@@ -831,10 +852,7 @@ do_update_listener(
                 gen_tcp -> ConnMod = emqx_connection;
                 socket -> ConnMod = emqx_socket_connection
             end,
-            esockd:reset_options(
-                {Id, ListenOn},
-                esockd_opts(Id, Type, Name, ConnMod, NewConf)
-            );
+            reset_esockd_options({Id, ListenOn}, esockd_opts(Id, Type, Name, ConnMod, NewConf));
         _Different ->
             %% TODO
             %% Again, we're not strictly required to drop live connections in this case.
@@ -846,9 +864,8 @@ do_update_listener(Type, Name, _OldConf, NewConf = #{bind := Bind}) when
     Id = listener_id(Type, Name),
     case {find_listen_on(Id), emqx_default_address:listen_on(mqtt, Bind)} of
         {{ok, ListenOn}, ListenOn} ->
-            esockd:reset_options(
-                {Id, ListenOn},
-                esockd_opts(Id, Type, Name, emqx_connection, NewConf)
+            reset_esockd_options(
+                {Id, ListenOn}, esockd_opts(Id, Type, Name, emqx_connection, NewConf)
             );
         _Different ->
             %% TODO
@@ -904,6 +921,12 @@ do_update_listener(quic = Type, Name, OldConf, NewConf) ->
     end;
 do_update_listener(_Type, _Name, _OldConf, _NewConf) ->
     {error, not_supported}.
+
+reset_esockd_options(ESockdRef, Opts) ->
+    case esockd:reset_options(ESockdRef, Opts) of
+        ok -> restore_monitor_access(ESockdRef);
+        Error -> Error
+    end.
 
 %% Resuming a ws/wss listener after a transport-options change rebinds the same
 %% port (`ranch:suspend_listener' closes the old listen socket, `resume' reopens
