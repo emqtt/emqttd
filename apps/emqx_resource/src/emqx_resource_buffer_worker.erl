@@ -3171,7 +3171,7 @@ trigger_fallback_action(Id, #{kind := republish, args := #{?COMPUTED := Args}}, 
                     #{} ->
                         %% Rule metadata might be missing if the originating rule SQL is
                         %% strict.  We inject the action id in its stead, since
-                        %% `emqx_rule_actions:republish` expects it.
+                        %% `emqx_rule_actions:fallback_republish` expects it.
                         maps:update_with(
                             metadata,
                             fun(M) -> M#{rule_id => Id} end,
@@ -3179,7 +3179,7 @@ trigger_fallback_action(Id, #{kind := republish, args := #{?COMPUTED := Args}}, 
                             Req
                         )
                 end,
-            _ = emqx_rule_actions:republish(Req, Env, Args),
+            _ = emqx_rule_actions:fallback_republish(Req, Env, Args),
             ok
         end),
         ok
