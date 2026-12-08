@@ -40,6 +40,18 @@ extension(ExtnID, #'OTPTBSCertificate'{extensions = Exts}) ->
         #'Extension'{extnValue = Value} -> Value
     end.
 
+decode_key(Pem) ->
+    [Entry] = public_key:pem_decode(Pem),
+    public_key:pem_entry_decode(Entry).
+
+signature_algorithm(#'OTPCertificate'{
+    signatureAlgorithm = #'SignatureAlgorithm'{algorithm = Algorithm}
+}) ->
+    Algorithm.
+
+rsa_modulus_bits(N) ->
+    bit_size(binary:encode_unsigned(N)).
+
 %%------------------------------------------------------------------------------
 %% Test cases
 %%------------------------------------------------------------------------------
@@ -147,6 +159,61 @@ t_rsa_and_ec_key_types(_TCConfig) ->
             ?assertMatch({ok, _}, public_key:pkix_path_validation(CaDer, [LeafDer], []))
         end,
         [rsa, ec]
+    ).
+
+-doc """
+Without a `key_type` a CA gets a 3072-bit RSA key, and it signs with SHA-256 RSA:
+its own certificate and the leaf of `self_signed_bundle/1`.
+""".
+t_ca_default_key_rsa_3072(_TCConfig) ->
+    #{key_pem := CaKeyPem} = emqx_utils_certs:generate_ca(#{cn => "test-ca"}),
+    ?assertMatch(#'RSAPrivateKey'{}, decode_key(CaKeyPem)),
+    #'RSAPrivateKey'{modulus = KeyModulus} = decode_key(CaKeyPem),
+    ?assertEqual(3072, rsa_modulus_bits(KeyModulus)),
+    #{cert := CertPem, ca := CaPem} = emqx_utils_certs:self_signed_bundle(#{
+        cn => "localhost", sans => sans()
+    }),
+    {_, CaOtp} = decode_cert(CaPem),
+    {_, LeafOtp} = decode_cert(CertPem),
+    #'OTPTBSCertificate'{
+        subjectPublicKeyInfo = #'OTPSubjectPublicKeyInfo'{subjectPublicKey = CaPublicKey}
+    } = tbs(CaOtp),
+    ?assertMatch(#'RSAPublicKey'{}, CaPublicKey),
+    #'RSAPublicKey'{modulus = CertModulus} = CaPublicKey,
+    ?assertEqual(3072, rsa_modulus_bits(CertModulus)),
+    ?assertEqual(?'sha256WithRSAEncryption', signature_algorithm(CaOtp)),
+    ?assertEqual(?'sha256WithRSAEncryption', signature_algorithm(LeafOtp)).
+
+-doc "Each pair of CA and leaf key types gives a leaf that validates against its CA.".
+t_ca_and_leaf_key_types(_TCConfig) ->
+    lists:foreach(
+        fun({CaKeyType, LeafKeyType}) ->
+            Ca =
+                #{cert_pem := CaPem} = emqx_utils_certs:generate_ca(#{
+                    cn => "test-ca", key_type => CaKeyType
+                }),
+            #{cert_pem := CertPem, key_pem := KeyPem} = emqx_utils_certs:generate_cert(Ca, #{
+                cn => "localhost", sans => sans(), key_type => LeafKeyType
+            }),
+            {LeafDer, _} = decode_cert(CertPem),
+            {CaDer, _} = decode_cert(CaPem),
+            ?assertMatch(
+                {ok, _},
+                public_key:pkix_path_validation(CaDer, [LeafDer], []),
+                #{ca => CaKeyType, leaf => LeafKeyType}
+            ),
+            case LeafKeyType of
+                rsa ->
+                    #'RSAPrivateKey'{modulus = N} = decode_key(KeyPem),
+                    ?assertEqual(3072, rsa_modulus_bits(N));
+                ec ->
+                    ?assertMatch(
+                        #'ECPrivateKey'{parameters = {namedCurve, ?'secp256r1'}},
+                        decode_key(KeyPem)
+                    )
+            end
+        end,
+        [{Ca, Leaf} || Ca <- [rsa, ec], Leaf <- [rsa, ec]]
     ).
 
 -doc """

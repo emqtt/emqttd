@@ -450,9 +450,11 @@ up after its timeout and reports the failure instead of blocking the listener
 that asked for a certificate.
 """.
 t_caller_gives_up_on_a_wedged_generator(_TCConfig) ->
+    %% Generate the bundle with the default timeout: an RSA CA key can take
+    %% longer than the short timeout below.
+    #{?FILE_KIND_KEY := #{path := KeyPath}} = ensure(),
     ok = application:set_env(emqx, default_cert_generate_timeout, 200),
     on_exit(fun() -> application:unset_env(emqx, default_cert_generate_timeout) end),
-    #{?FILE_KIND_KEY := #{path := KeyPath}} = ensure(),
     ok = file:delete(KeyPath),
     Parent = self(),
     %% Holds the lock and never finishes.
