@@ -755,7 +755,7 @@ t_listeners_enable_not_found(_Config) ->
 -doc """
 `listeners monitor` returns at once and prints its result as JSON. When the
 time is up, the node writes the counts to the file. `--abort` stops the
-counting and writes no file.
+counting early and writes the counts so far.
 """.
 t_listeners_monitor(Config) ->
     Run = fun(Args) ->
@@ -794,6 +794,7 @@ t_listeners_monitor(Config) ->
         #{
             <<"listener">> := <<"tcp:default">>,
             <<"duration">> := <<"1s">>,
+            <<"aborted">> := false,
             <<"totals">> := #{<<"accepted">> := 1},
             <<"peer_count">> := 1,
             <<"top">> := [#{<<"ip">> := <<"127.0.0.1">>, <<"total">> := 1, <<"accepted">> := 1}]
@@ -808,21 +809,32 @@ t_listeners_monitor(Config) ->
     NoDir = filename:join([Dir, "nosuch", "new.json"]),
     AssertFailed(<<"file_enoent">>, ["tcp:default", "1s", "--out", NoDir]),
     ?assertEqual(undefined, HandlerOf()),
-    %% Abort: the handler is removed, and the file deleted.
+    %% Abort: the handler is removed, and the counts so far are written.
     New = filename:join(Dir, "new.json"),
     ?assertEqual(Started, Run(["tcp:default", "1h", "--out", New])),
     ?assertNotEqual(undefined, HandlerOf()),
     ?assertEqual({ok, #{<<"result">> => <<"aborted">>}}, Run(["tcp:default", "--abort"])),
     ?assertEqual(undefined, HandlerOf()),
-    ?assertNot(filelib:is_file(New)),
+    {ok, AbortedJson} = file:read_file(New),
+    ?assertMatch(
+        #{
+            <<"duration">> := <<"1h">>,
+            <<"aborted">> := true,
+            <<"totals">> := #{},
+            <<"peer_count">> := 0,
+            <<"top">> := []
+        },
+        emqx_utils_json:decode(AbortedJson)
+    ),
+    ok = file:delete(New),
     AssertFailed(<<"not_monitoring">>, ["tcp:default", "--abort"]),
     AssertFailed(<<"not_found">>, ["tcp:nosuch", "--abort"]),
-    %% An abort that cannot delete the file reports it. A directory cannot be
-    %% deleted as a file, also by root.
+    %% An abort that cannot write the file reports it. A directory cannot be
+    %% written as a file, also by root.
     ?assertEqual(Started, Run(["tcp:default", "1h", "--out", New])),
     ok = file:delete(New),
     ok = file:make_dir(New),
-    AssertFailed(<<"file_eperm">>, ["tcp:default", "--abort"]),
+    AssertFailed(<<"file_eisdir">>, ["tcp:default", "--abort"]),
     ?assertEqual(undefined, HandlerOf()),
     ok = file:del_dir(New),
     %% Invalid arguments.

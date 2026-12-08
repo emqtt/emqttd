@@ -86,17 +86,16 @@
 
 -type listener_id() :: atom() | binary().
 -type listener_type() :: tcp | ssl | ws | wss | quic | dtls.
--type monitor_access_result() ::
-    {ok, #{
-        totals := #{atom() => pos_integer()},
-        peers := [{inet:ip_address() | undefined, #{atom() => pos_integer()}}]
-    }}
-    | aborted.
-%% `{F, Args}': called as `apply(F, [monitor_access_result() | Args])'. For
-%% `aborted', return `ok' or `{error, Reason}': the abort returns it.
+-type monitor_access_summary() :: #{
+    totals := #{atom() => pos_integer()},
+    peers := [{inet:ip_address() | undefined, #{atom() => pos_integer()}}],
+    aborted := boolean()
+}.
+%% `{F, Args}': called as `apply(F, [monitor_access_summary() | Args])'.
+%% Return `ok' or `{error, Reason}': an abort returns it.
 -type monitor_access_done() :: {fun(), [term()]}.
 
--export_type([monitor_access_result/0, monitor_access_done/0]).
+-export_type([monitor_access_summary/0, monitor_access_done/0]).
 
 %% MQTT SockOpts
 -define(MQTT_SOCKOPTS, [
@@ -284,9 +283,8 @@ Start counting the sockets a TCP or SSL listener accepts or refuses on this
 node, by client address and outcome, for `DurationMs`. Return at once.
 
 The counting runs in a process that is not linked to the caller. When the time
-is up, the process calls `Done` with `{ok, Summary}`. When
-`abort_monitor_access/1` stops it first, the process calls `Done` with
-`aborted`, and the abort returns what `Done` returns.
+is up, or when `abort_monitor_access/1` stops it first, the process calls
+`Done` with the counts so far. The abort returns what `Done` returns.
 
 One counting runs on a listener at a time. A listener update or restart
 removes the esockd event handler, and then asks the counting to set it again.
@@ -312,7 +310,7 @@ start_monitor_access(Id, DurationMs, {F, Args} = Done) when
 
 -doc """
 Stop the counting that `start_monitor_access/3` started on the listener.
-Return what its `Done` callback returns for `aborted`. Return
+Return what its `Done` callback returns for the counts so far. Return
 `{error, not_monitoring}` when no counting runs, also when its time was up
 before the abort.
 """.
@@ -413,15 +411,17 @@ monitor_access_enter_loop(ESockdRef, Tab, DurationMs, Done) ->
         end,
     monitor_access_finish(Outcome, Tab, Done).
 
-%% The time is up: report the counts. No process waits for the result.
-monitor_access_finish(done, Tab, Done) ->
-    _ = monitor_access_done(Done, {ok, summarize_access(Tab)}),
+%% `Done' gets the counts also on abort. Only `abort_monitor_access/1' waits
+%% for its result.
+monitor_access_finish(Outcome, Tab, Done) ->
+    Summary = summarize_access(Tab),
+    Result = monitor_access_done(Done, Summary#{aborted => Outcome =/= done}),
+    reply_abort(Outcome, Result).
+
+reply_abort(done, _Result) ->
     ok;
-%% Aborted: `Done' gets `aborted', so that it can clean up, for example delete
-%% the file that the CLI created for the report. `abort_monitor_access/1' waits
-%% for the result of `Done' and returns it.
-monitor_access_finish({aborted, From, Ref}, _Tab, Done) ->
-    From ! {Ref, monitor_access_done(Done, aborted)},
+reply_abort({aborted, From, Ref}, Result) ->
+    From ! {Ref, Result},
     ok.
 
 monitor_access_done({F, Args}, Result) ->

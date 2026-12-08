@@ -336,12 +336,15 @@ t_monitor_access(Config) ->
         Result = receive_monitor_done(),
         lists:foreach(fun gen_tcp:close/1, Socks),
         Counts = #{accepted => 1, closed_rate_limited => 2},
-        ?assertEqual({ok, #{totals => Counts, peers => [{{127, 0, 0, 1}, Counts}]}}, Result),
+        ?assertEqual(
+            #{totals => Counts, peers => [{{127, 0, 0, 1}, Counts}], aborted => false}, Result
+        ),
         ?assertEqual(undefined, HandlerOf()),
-        %% Abort: the callback gets `aborted', and the handler is removed.
+        %% Abort: the callback gets the counts so far, and the handler is
+        %% removed.
         ?assertEqual(ok, Start(ListenerId, 60000)),
         ?assertEqual(ok, Abort(ListenerId)),
-        ?assertReceive({monitor_done, aborted}, 0),
+        ?assertReceive({monitor_done, #{totals := #{}, peers := [], aborted := true}}, 0),
         ?assertEqual(undefined, HandlerOf()),
         ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
         %% A handler left by a killed counting process does not block a new one.
@@ -355,7 +358,7 @@ t_monitor_access(Config) ->
         ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
         ?assertEqual(ok, Start(ListenerId, 60000)),
         ?assertEqual(ok, Abort(ListenerId)),
-        ?assertReceive({monitor_done, aborted}, 0),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
         %% A handler set by someone else is not ours to replace or abort.
         Other = {fun(_Event, _Meta) -> ok end, []},
         ok = esockd:set_options(ListenerRef, [{access_event_handler, Other}]),
@@ -377,7 +380,7 @@ t_monitor_access_overlapping_starts(Config) ->
         {_, [Tab]} = handler_of(ListenerRef),
         ?assertEqual(Worker, ets:info(Tab, owner)),
         ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
-        ?assertReceive({monitor_done, aborted}, 0),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
         ?assertNotReceive({monitor_done, _})
     end).
 
@@ -409,7 +412,7 @@ t_monitor_access_listener_update(Config) ->
         Other = {fun(_Event, _Meta) -> ok end, []},
         ok = esockd:set_options(ListenerRef, [{access_event_handler, Other}]),
         ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
-        ?assertReceive({monitor_done, aborted}, 0),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
         ?assertEqual(Other, handler_of(ListenerRef)),
         ok = esockd:set_options(ListenerRef, [{access_event_handler, undefined}])
     end).
@@ -440,7 +443,7 @@ t_monitor_access_listener_restart(Config) ->
         ok = restart_listener(ListenerId, ListenerRef),
         ?assertEqual(Own, handler_of(ListenerRef)),
         ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
-        ?assertReceive({monitor_done, aborted}, 0),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
         ?assertEqual(undefined, handler_of(ListenerRef))
     end).
 
@@ -461,7 +464,7 @@ t_monitor_access_abort_after_time_up(Config) ->
         ok = pause_set_options(fun(Opts) -> Opts =:= [{access_event_handler, undefined}] end),
         ok = abort_while_removing(Test, ListenerId),
         ?assertReceive({abort, {error, not_monitoring}}, 5000),
-        ?assertReceive({monitor_done, {ok, _}}, 0),
+        ?assertReceive({monitor_done, #{aborted := false}}, 0),
         ?assertEqual(undefined, handler_of(ListenerRef))
     end).
 

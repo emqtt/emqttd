@@ -65,7 +65,7 @@
     cluster_info/0
 ]).
 
-%% Called by the listener monitor when the time is up.
+%% Called by the listener monitor when the time is up, or on abort.
 -export([listeners_monitor_done/4]).
 
 -define(COMMANDS, [
@@ -1394,7 +1394,8 @@ listeners(_) ->
             "connections held in its tarpit. Prints {\"result\":\"running\"} when\n"
             "started, or {\"result\":\"<reason>\"}."},
         {"listeners monitor <Identifier> --abort",
-            "Stop the counting on the listener, and write no file.\n"
+            "Stop the counting on the listener early, and write the counts so far\n"
+            "to its file.\n"
             "Prints {\"result\":\"aborted\"}, or {\"result\":\"<reason>\"}."}
     ]).
 
@@ -1421,12 +1422,14 @@ start_monitor(ListenerId, DurationMs, Done, File) ->
     end.
 
 -doc """
-Write the result of `listeners monitor` to its file when the time is up. On
-abort, delete the file, and return the error when that fails: `--abort` prints it.
+Write the counts of `listeners monitor` to its file, when the time is up or on
+abort. Return the error when the write fails: `--abort` prints it.
 """.
-listeners_monitor_done({ok, #{totals := Totals, peers := Peers}}, File, Info, Top) ->
+listeners_monitor_done(Summary, File, Info, Top) ->
+    #{totals := Totals, peers := Peers, aborted := Aborted} = Summary,
     Json = emqx_utils_json:encode(
         Info#{
+            aborted => Aborted,
             totals => Totals,
             peer_count => length(Peers),
             top => [monitor_peer_json(Peer) || Peer <- lists:sublist(Peers, Top)]
@@ -1434,14 +1437,11 @@ listeners_monitor_done({ok, #{totals := Totals, peers := Peers}}, File, Info, To
         [pretty, force_utf8]
     ),
     case write_monitor_file(File, [Json, $\n], []) of
-        ok -> ok;
-        {error, {file, Reason, _}} -> log_monitor_file_error(File, Reason)
-    end;
-listeners_monitor_done(aborted, File, _Info, _Top) ->
-    case file:delete(File) of
-        ok -> ok;
-        {error, enoent} -> ok;
-        {error, Reason} -> {error, {file, Reason, File}}
+        ok ->
+            ok;
+        {error, {file, Reason, _}} = Error ->
+            log_monitor_file_error(File, Reason),
+            Error
     end.
 
 log_monitor_file_error(File, Reason) ->
