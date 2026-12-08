@@ -323,6 +323,7 @@ configs(put, #{body := Body, query_string := #{<<"mode">> := Mode} = QS}, _Req) 
     end,
     Opts = #{
         mode => Mode,
+        source => api,
         log => none,
         ignore_readonly => maps:get(<<"ignore_readonly">>, QS, false)
     },

@@ -2320,11 +2320,7 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
     ),
     ?assertNotReceive({publish, _}),
 
-    %% Root config
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigGlobal)),
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigNS1)),
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigNS2)),
-
+    %% Rule engine settings belong to the cluster.
     {200, RootConfig0} = get_rule_engine_config(TCConfigGlobal),
     ?assertMatch(
         {200, #{<<"jq_function_default_timeout">> := 1_000}},
@@ -2332,30 +2328,21 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
             RootConfig0#{<<"jq_function_default_timeout">> := 1_000}, TCConfigGlobal
         )
     ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 2_000}},
-        set_rule_engine_config(
-            RootConfig0#{<<"jq_function_default_timeout">> := 2_000}, TCConfigNS1
-        )
+    lists:foreach(
+        fun(TCConfigNS) ->
+            ?assertEqual({200, #{}}, get_rule_engine_config(TCConfigNS)),
+            ?assertEqual({200, #{}}, set_rule_engine_config(#{}, TCConfigNS)),
+            ?assertMatch(
+                {400, _},
+                set_rule_engine_config(#{<<"jq_function_default_timeout">> => 2_000}, TCConfigNS)
+            ),
+            ?assertMatch({200, #{<<"data">> := [_]}}, list(TCConfigNS))
+        end,
+        [TCConfigNS1, TCConfigNS2]
     ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 3_000}},
-        set_rule_engine_config(
-            RootConfig0#{<<"jq_function_default_timeout">> := 3_000}, TCConfigNS2
-        )
-    ),
-
     ?assertMatch(
         {200, #{<<"jq_function_default_timeout">> := 1_000}},
         get_rule_engine_config(TCConfigGlobal)
-    ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 2_000}},
-        get_rule_engine_config(TCConfigNS1)
-    ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 3_000}},
-        get_rule_engine_config(TCConfigNS2)
     ),
 
     %% Viewer cannot mutate anything
@@ -2401,8 +2388,9 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
     ?assertMatch({200, _}, update(IdNS1, ConfigNS1, TCConfigGlobal, #{ns => NS2})),
     ?assertMatch({200, _}, simulate(IdNS1, SimulateParams, TCConfigGlobal, #{ns => NS2})),
     ?assertMatch({204, _}, reset_metrics(IdNS1, TCConfigGlobal, #{ns => NS2})),
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigGlobal, #{ns => NS2})),
-    ?assertMatch({200, _}, set_rule_engine_config(RootConfig0, TCConfigGlobal, #{ns => NS2})),
+    ?assertEqual({200, #{}}, get_rule_engine_config(TCConfigGlobal, #{ns => NS2})),
+    ?assertEqual({200, #{}}, set_rule_engine_config(#{}, TCConfigGlobal, #{ns => NS2})),
+    ?assertMatch({400, _}, set_rule_engine_config(RootConfig0, TCConfigGlobal, #{ns => NS2})),
     ?assertMatch({204, _}, delete(IdNS1, TCConfigGlobal, #{ns => NS2})),
 
     %% Delete
