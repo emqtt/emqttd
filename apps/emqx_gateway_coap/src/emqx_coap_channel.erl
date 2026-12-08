@@ -61,9 +61,9 @@
     conn_state :: conn_state(),
     %% Session token to identity this connection
     token :: binary() | undefined,
-    %% The UDP source of the request being handled: the proxy that delivered
-    %% it, or `undefined' for the source that opened this connection. Between
-    %% requests it is the source of the downlink.
+    %% The UDP source of the request being handled: the UDP proxy that
+    %% delivered it, or `undefined' for a connection without a UDP proxy.
+    %% Between requests it is the source of the downlink.
     source = undefined :: emqx_coap_tm:source()
 }).
 
@@ -159,7 +159,8 @@ init(
         session = emqx_coap_session:new(),
         keepalive = emqx_keepalive:init(Heartbeat),
         connection_required = maps:get(connection_required, Config, false),
-        conn_state = idle
+        conn_state = idle,
+        source = maps:get(udp_proxy_id, Config, undefined)
     }.
 
 validator(Action, Topic, Ctx, ClientInfo) ->

@@ -1356,13 +1356,10 @@ t_connection_request_from_other_source_not_answered_from_cache(_) ->
 
         ?assertEqual([Pid], emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>)),
         ?assertEqual(ProxyA, current_udp_proxy_id(Pid)),
+        PubURI = client_uri(pubsub_uri("coap/cache_per_source"), <<"client1">>, Token),
         ?assertMatch(
             {ok, changed, _},
-            raw_udp_request(
-                SockA,
-                client_uri(pubsub_uri("coap/cache_per_source"), <<"client1">>, Token),
-                make_req(post, <<"a">>)
-            )
+            raw_udp_exchange(SockA, raw_req(post, MsgId + 1, <<"tok-a">>, PubURI, <<"a">>))
         ),
         ?assertEqual({ok, created, Token}, raw_udp_exchange(SockA, ConnReqA)),
         ?assertEqual({error, timeout}, gen_udp:recv(SockB, 0, 300))
@@ -1373,8 +1370,8 @@ t_connection_request_from_other_source_not_answered_from_cache(_) ->
     end.
 
 -doc """
-After a client moves its downlink to a new UDP source with its token, a
-retransmission from the new source gets the reply to its first transmission,
+A client moves its downlink to a new UDP source with its token. A
+retransmission from either source gets the reply to its first transmission,
 and the request is not processed again.
 """.
 t_retransmission_after_downlink_move_answered_from_cache(_) ->
@@ -1382,20 +1379,27 @@ t_retransmission_after_downlink_move_answered_from_cache(_) ->
     {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
     {ok, SockA2} = gen_udp:open(0, [binary, {active, false}]),
     ok = emqx:subscribe(Topic),
+    ConnReq = raw_req(post, 16#431F, <<"tok-a">>, connection_uri(<<"client1">>)),
     try
-        Token = raw_connection(SockA, <<"client1">>),
+        {ok, created, Token} = raw_udp_exchange(SockA, ConnReq),
         [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
         ProxyA = current_udp_proxy_id(Pid),
         URI = client_uri(pubsub_uri(binary_to_list(Topic)), <<"client1">>, Token),
-        PubReq = raw_req(post, 16#4321, <<"tok-a2">>, URI, <<"once">>),
+        PubReqA = raw_req(post, 16#4320, <<"tok-a">>, URI, <<"from-a">>),
+        PubReqA2 = raw_req(post, 16#4321, <<"tok-a2">>, URI, <<"from-a2">>),
+
+        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA, PubReqA)),
+        ?assertMatch(#message{payload = <<"from-a">>}, receive_deliver(2000)),
 
         %% The first transmission comes from a source that is not the downlink.
-        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA2, PubReq)),
+        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA2, PubReqA2)),
         ?assertNotEqual(ProxyA, current_udp_proxy_id(Pid)),
         %% The retransmission comes from the new downlink.
-        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA2, PubReq)),
+        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA2, PubReqA2)),
+        ?assertMatch(#message{payload = <<"from-a2">>}, receive_deliver(2000)),
 
-        ?assertMatch(#message{payload = <<"once">>}, receive_deliver(2000)),
+        %% A retransmission from the first source, which is not the downlink now.
+        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA, PubReqA)),
         ?assertEqual({error, timeout}, receive_deliver(500))
     after
         _ = emqx:unsubscribe(Topic),

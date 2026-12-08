@@ -333,7 +333,7 @@ init_state(WrappedSock, Peername, Options, FrameMod, ChannMod) ->
     FrameOpts = emqx_gateway_utils:frame_options(Options),
     ParseState = FrameMod:initial_parse_state(FrameOpts),
     Serialize = get_serialize_opts(FrameMod, FrameOpts),
-    Channel = ChannMod:init(ConnInfo, Options),
+    Channel = ChannMod:init(ConnInfo, channel_options(WrappedSock, Options)),
     GcState = emqx_gateway_utils:init_gc_state(Options),
     StatsTimer = emqx_gateway_utils:stats_timer(Options),
     IdleTimeout = emqx_gateway_utils:idle_timeout(Options),
@@ -359,6 +359,15 @@ init_state(WrappedSock, Peername, Options, FrameMod, ChannMod) ->
         listener = maps:get(listener, Options, undefined),
         defer_udp_proxy_takeover = maps:get(defer_udp_proxy_takeover, Options, false)
     }.
+
+%% A channel that receives datagrams from more than one UDP proxy gets the
+%% proxy that opened the connection, so that it can tell the sources apart.
+channel_options(
+    {esockd_udp_proxy, ProxyId, _Sock}, Options = #{defer_udp_proxy_takeover := true}
+) ->
+    Options#{udp_proxy_id => ProxyId};
+channel_options(_WrappedSock, Options) ->
+    Options.
 
 run_loop(
     Parent,
@@ -511,6 +520,13 @@ handle_msg({'$gen_cast', Req}, State) ->
     with_channel(handle_cast, [Req], State);
 handle_msg({datagram, _SockPid, Data}, State) ->
     parse_incoming(Data, State);
+handle_msg({{esockd_udp_proxy, _, _}, Data, _Packets}, State = #state{socket = Socket}) when
+    element(1, Socket) =/= esockd_udp_proxy
+->
+    %% This connection has its own transport, for example a DTLS session.
+    %% It does not handle datagrams that a UDP proxy dispatches to it.
+    ?SLOG(debug, #{msg => "drop_udp_proxy_data_on_other_transport", size => iolist_size(Data)}),
+    {ok, State};
 handle_msg(
     {{esockd_udp_proxy, ProxyId, _Socket} = NSock, Data, Packets},
     State = #state{
