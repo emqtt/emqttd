@@ -111,6 +111,7 @@ t_authenticate(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -159,6 +160,12 @@ t_authenticate(_Config) ->
         ServerFinalMessage, ClientCache#{algorithm => Algorithm}
     ).
 
+%% A valid credential with a different CONNECT username produces one authentication failure.
+t_authenticate_username_mismatch(_Config) ->
+    init_auth(<<"scram-user">>, <<"password">>, sha512),
+    Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
+    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+
 t_authenticate_bad_props(_Config) ->
     Algorithm = sha512,
     Username = <<"u">>,
@@ -170,6 +177,7 @@ t_authenticate_bad_props(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>
@@ -194,6 +202,7 @@ t_authenticate_bad_username(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = <<"badusername">>,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -219,6 +228,7 @@ t_authenticate_bad_password(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -337,6 +347,7 @@ t_update_user_keys(_Config) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -437,7 +448,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
     Config = config(),
     {ok, State} = emqx_authn_scram_mnesia:create(<<"id">>, Config),
 
-    Username = <<"u">>,
+    Username = <<"u,=">>,
     Password = <<"p">>,
 
     UserInfo0 = UserInfo#{
@@ -447,7 +458,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
 
     {ok, _} = emqx_authn_scram_mnesia:add_user(UserInfo0, State),
 
-    ClientFirstMessage = sasl_auth_scram:client_first_message(Username),
+    ClientFirstMessage = sasl_auth_scram:client_first_message(<<"u=2C=3D">>),
 
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_mnesia:authenticate(
@@ -483,7 +494,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
         ServerFinalMessage, ClientCache#{algorithm => sha512}
     ),
 
-    ?assertMatch(#{is_superuser := ExpectedIsSuperuser}, UserInfo1),
+    ?assertMatch(#{is_superuser := ExpectedIsSuperuser, authn_identity := Username}, UserInfo1),
 
     ok = emqx_authn_scram_mnesia:destroy(State).
 

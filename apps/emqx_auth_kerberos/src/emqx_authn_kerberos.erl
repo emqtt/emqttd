@@ -90,7 +90,7 @@ get_server_fqdn(Principal) ->
 
 auth_new(Principal) ->
     ServerFQDN = get_server_fqdn(Principal),
-    case sasl_auth:server_new(?SERVICE, Principal, ServerFQDN) of
+    case sasl_auth:server_new(?SERVICE, Principal, ServerFQDN, #{return_username => true}) of
         {ok, SaslConn} ->
             {ok, SaslConn};
         Error ->
@@ -105,9 +105,9 @@ auth_begin(SaslConn, ClientToken) ->
     case sasl_auth:server_start(SaslConn, ClientToken) of
         {ok, {sasl_continue, ServerToken}} ->
             {continue, ServerToken, #{sasl_conn => SaslConn}};
-        {ok, {sasl_ok, ServerToken}} ->
+        {ok, {sasl_ok, ServerToken, Username}} ->
             sasl_auth:server_done(SaslConn),
-            {ok, #{}, ServerToken};
+            {ok, #{authn_identity => Username}, ServerToken};
         Reason ->
             ?TRACE_AUTHN_PROVIDER("sasl_kerberos_start_failed", #{
                 reason => Reason,
@@ -121,9 +121,9 @@ auth_continue(SaslConn, ClientToken) ->
     case sasl_auth:server_step(SaslConn, ClientToken) of
         {ok, {sasl_continue, ServerToken}} ->
             {continue, ServerToken, #{sasl_conn => SaslConn}};
-        {ok, {sasl_ok, ServerToken}} ->
+        {ok, {sasl_ok, ServerToken, Username}} ->
             sasl_auth:server_done(SaslConn),
-            {ok, #{}, ServerToken};
+            {ok, #{authn_identity => Username}, ServerToken};
         Reason ->
             ?TRACE_AUTHN_PROVIDER("sasl_kerberos_step_failed", #{
                 reason => Reason,

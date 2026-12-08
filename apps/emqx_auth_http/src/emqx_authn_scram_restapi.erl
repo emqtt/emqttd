@@ -70,7 +70,7 @@ authenticate(
     State
 ) ->
     RetrieveFun = fun(Username) ->
-        retrieve(Username, Credential, State)
+        retrieve(Credential#{username => Username}, State)
     end,
     OnErrFun = fun(Msg, Reason) ->
         ?TRACE_AUTHN_PROVIDER(Msg, #{
@@ -92,7 +92,6 @@ destroy(#{resource_id := ResourceId}) ->
 %%--------------------------------------------------------------------
 
 retrieve(
-    Username,
     Credential,
     #{
         resource_id := ResourceId,
@@ -100,7 +99,7 @@ retrieve(
         request_timeout := RequestTimeout
     } = State
 ) ->
-    case emqx_authn_http:generate_request(Credential#{username := Username}, State) of
+    case emqx_authn_http:generate_request(Credential, State) of
         {ok, Request} ->
             Response = emqx_resource:simple_sync_query(
                 ResourceId, {Method, Request, RequestTimeout}

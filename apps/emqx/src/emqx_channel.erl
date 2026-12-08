@@ -2349,21 +2349,17 @@ process_authenticate(
     end.
 
 do_authenticate(
-    #{auth_method := AuthMethod} = Credential,
-    #channel{clientinfo = ClientInfo} = Channel
+    #{auth_method := AuthMethod} = Credential0, #channel{conninfo = ConnInfo} = Channel
 ) ->
+    Credential = Credential0#{connect_username => maps:get(username, ConnInfo, undefined)},
     Properties = #{'Authentication-Method' => AuthMethod},
     case emqx_access_control:authenticate(Credential) of
         {ok, AuthResult} ->
-            {ok, Properties, Channel#channel{
-                clientinfo = merge_auth_result(ClientInfo, AuthResult),
-                auth_cache = #{}
-            }};
+            complete_enhanced_auth(AuthResult, Properties, Channel);
         {ok, AuthResult, AuthData} ->
-            {ok, Properties#{'Authentication-Data' => AuthData}, Channel#channel{
-                clientinfo = merge_auth_result(ClientInfo, AuthResult),
-                auth_cache = #{}
-            }};
+            complete_enhanced_auth(
+                AuthResult, Properties#{'Authentication-Data' => AuthData}, Channel
+            );
         {continue, AuthCache} ->
             {continue, Properties, Channel#channel{auth_cache = AuthCache}};
         {continue, AuthData, AuthCache} ->
@@ -2371,7 +2367,7 @@ do_authenticate(
                 auth_cache = AuthCache
             }};
         {error, Reason} ->
-            log_auth_failure(Reason),
+            log_auth_failure(Reason, #{auth_method => AuthMethod}),
             {error, emqx_reason_codes:connack_error(Reason)}
     end;
 do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
@@ -2383,13 +2379,23 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
             {error, emqx_reason_codes:connack_error(Reason)}
     end.
 
+complete_enhanced_auth(#{authn_identity := _} = AuthResult, Properties, Channel) ->
+    complete_enhanced_auth(
+        maps:without([authn_identity, username], AuthResult), Properties, Channel
+    );
+complete_enhanced_auth(AuthResult, Properties, #channel{clientinfo = ClientInfo} = Channel) ->
+    {ok, Properties, Channel#channel{
+        clientinfo = merge_auth_result(ClientInfo, AuthResult),
+        auth_cache = #{}
+    }}.
+
 log_auth_failure(Reason) ->
+    log_auth_failure(Reason, #{}).
+
+log_auth_failure(Reason, Details) ->
     ?SLOG_THROTTLE(
         warning,
-        #{
-            msg => authentication_failure,
-            reason => Reason
-        },
+        Details#{msg => authentication_failure, reason => Reason},
         #{tag => "AUTHN"}
     ).
 

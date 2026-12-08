@@ -186,6 +186,7 @@ frame_error(_) -> ?RC_MALFORMED_PACKET.
 
 connack_error(protocol_error) -> ?RC_PROTOCOL_ERROR;
 connack_error(bad_username_or_password) -> ?RC_BAD_USER_NAME_OR_PASSWORD;
+connack_error(enhanced_auth_username_mismatch) -> ?RC_NOT_AUTHORIZED;
 connack_error(not_authorized) -> ?RC_NOT_AUTHORIZED;
 connack_error(server_unavailable) -> ?RC_SERVER_UNAVAILABLE;
 connack_error(server_busy) -> ?RC_SERVER_BUSY;

@@ -45,6 +45,29 @@ end_per_testcase(_, _Config) ->
 t_authenticate(_) ->
     ?assertMatch({ok, _}, emqx_access_control:authenticate(clientinfo())).
 
+%% An identity-bearing result requires a matching CONNECT username even when the caller omits the auth method.
+t_authn_identity_requires_connect_username(_) ->
+    Username = <<"test-user">>,
+    Credential = clientinfo(#{username => Username}),
+    Hook = {?MODULE, return_authn_identity, [Username]},
+    ok = emqx_hooks:put('client.authenticate', Hook, ?HP_AUTHN),
+    try
+        Mismatch = {error, enhanced_auth_username_mismatch},
+        ?assertEqual(Mismatch, emqx_access_control:authenticate(Credential)),
+        ?assertEqual(
+            Mismatch, emqx_access_control:authenticate(Credential#{auth_method => <<"method">>})
+        ),
+        ?assertEqual(
+            Mismatch, emqx_access_control:authenticate(Credential#{connect_username => <<"other">>})
+        ),
+        ?assertEqual(
+            {ok, #{authn_identity => Username}},
+            emqx_access_control:authenticate(Credential#{connect_username => Username})
+        )
+    after
+        ok = emqx_hooks:del('client.authenticate', {?MODULE, return_authn_identity})
+    end.
+
 t_authorize(_) ->
     ?assertEqual(allow, emqx_access_control:authorize(clientinfo(), ?AUTHZ_PUBLISH, <<"t">>)).
 
@@ -96,6 +119,9 @@ t_quick_deny_anonymous(_) ->
 %%--------------------------------------------------------------------
 %% Helper functions
 %%--------------------------------------------------------------------
+
+return_authn_identity(_Credential, _Acc, Identity) ->
+    {stop, {ok, #{authn_identity => Identity}}}.
 
 authz_stub(_Client, _Action, ValidTopic, _DefaultResult, ValidTopic) -> {stop, #{result => allow}};
 authz_stub(_Client, _Action, _Topic, _DefaultResult, _ValidTopic) -> {stop, #{result => deny}}.

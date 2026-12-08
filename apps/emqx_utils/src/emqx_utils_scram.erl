@@ -46,12 +46,18 @@ ensure_auth_method(_AuthMethod, _AuthData, _Conf) ->
 check_client_first_message(
     Bin, _Cache, #{iteration_count := IterationCount}, RetrieveFun, OnErrFun
 ) ->
+    Retrieve = fun(Username) ->
+        case RetrieveFun(Username) of
+            {ok, UserInfo} -> {ok, UserInfo#{authn_identity => Username}};
+            Error -> Error
+        end
+    end,
     case
         sasl_auth_scram:check_client_first_message(
             Bin,
             #{
                 iteration_count => IterationCount,
-                retrieve => RetrieveFun
+                retrieve => Retrieve
             }
         )
     of
@@ -64,7 +70,9 @@ check_client_first_message(
             {error, not_authorized}
     end.
 
-check_client_final_message(Bin, Cache, #{algorithm := Alg}, OnErrFun, ResultKeys) ->
+check_client_final_message(
+    Bin, #{authn_identity := _} = Cache, #{algorithm := Alg}, OnErrFun, ResultKeys
+) ->
     case
         sasl_auth_scram:check_client_final_message(
             Bin,
@@ -72,8 +80,11 @@ check_client_final_message(Bin, Cache, #{algorithm := Alg}, OnErrFun, ResultKeys
         )
     of
         {ok, ServerFinalMessage} ->
-            {ok, maps:with(ResultKeys, Cache), ServerFinalMessage};
+            {ok, maps:with([authn_identity | ResultKeys], Cache), ServerFinalMessage};
         {error, Reason} ->
             OnErrFun("check_client_final_message_error", Reason),
             {error, not_authorized}
-    end.
+    end;
+check_client_final_message(_Bin, _Cache, _Conf, OnErrFun, _ResultKeys) ->
+    OnErrFun("check_client_final_message_error", missing_identity),
+    {error, not_authorized}.
