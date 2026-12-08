@@ -52,6 +52,21 @@ global_accepts_file_forms_test_() ->
      || {Name, Value} <- file_forms()
     ].
 
+-doc """
+A converted file secret serializes back to the same `file://` source, with one prefix.
+`make_serializable` and the config writer both go through `source/1`.
+""".
+file_source_round_trip_test_() ->
+    [
+        {atom_to_list(Name), fun() ->
+            Secret = convert(Value, #{}),
+            ?assertEqual(?FILE_SRC, emqx_schema_secret:source(Secret)),
+            ?assertEqual(?FILE_SRC, convert(Secret, #{make_serializable => true})),
+            ?assertEqual(Secret, convert(convert(Secret, #{make_serializable => true}), #{}))
+        end}
+     || {Name, Value} <- file_forms()
+    ].
+
 namespace_accepts_other_values_test_() ->
     Opts = ns_opts(),
     Unwrap = fun(Value) -> emqx_secret:unwrap(convert(Value, Opts)) end,

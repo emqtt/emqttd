@@ -10,6 +10,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
 -include_lib("emqx/include/emqx_channel.hrl").
+-include_lib("snabbkaffe/include/test_macros.hrl").
 
 -define(CLIENT_ID, iolist_to_binary(["client_with_session-", atom_to_list(?FUNCTION_NAME)])).
 
@@ -127,6 +128,31 @@ t_discard(_Config) ->
         },
         stepdown(?CLIENT_ID, discard)
     ).
+
+-doc """
+When the channel stops with an error, `gen_server` writes the channel state to
+the log. The report shows the shape of the state, and it does not hold the
+payload of a message that waits in the session.
+""".
+t_error_report_keeps_no_payload(_Config) ->
+    erlang:process_flag(trap_exit, true),
+    ClientId = ?CLIENT_ID,
+    Topic = <<"t/", ClientId/binary>>,
+    Payload = <<"pending-payload-7d2c9a51">>,
+    {ok, Client} = emqtt_connect(ClientId, false),
+    {ok, _, [1]} = emqtt:subscribe(Client, Topic, 1),
+    {ok, Pid} = emqx_eviction_agent_channel:start_supervised(evict_session_opts(ClientId)),
+    _ = emqx:publish(emqx_message:make(<<"publisher">>, 1, Topic, Payload)),
+    %% The message is in the channel state before the channel stops.
+    ?retry(100, 50, ?assert(holds(sys:get_state(Pid), Payload))),
+    Reports = emqx_cth_log_capture:capture(error, fun() ->
+        ok = gen_server:stop(Pid, test_error, 5000)
+    end),
+    ?assertMatch(
+        [#{reason := test_error, state := #{session := _, clientinfo := _}}],
+        [R || #{label := {gen_server, terminate}} = R <- Reports]
+    ),
+    ?assertNot(holds(Reports, Payload)).
 
 t_stop(_Config) ->
     erlang:process_flag(trap_exit, true),
@@ -252,6 +278,10 @@ received(Tag, Pid) ->
     after 0 ->
         ct:fail({not_received, Tag})
     end.
+
+holds(Term, Payload) ->
+    Printed = unicode:characters_to_binary(io_lib:format("~0p", [Term])),
+    binary:match(Printed, Payload) =/= nomatch.
 
 evict_session_opts(ClientId) ->
     maps:with(

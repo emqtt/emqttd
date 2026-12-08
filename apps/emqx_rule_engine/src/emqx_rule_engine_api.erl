@@ -955,19 +955,22 @@ run_fuzzy_match(E = {_, #{from := Froms}}, [{source, in, SourceIds} | Fuzzy]) ->
 run_fuzzy_match(E, [_ | Fuzzy]) ->
     run_fuzzy_match(E, Fuzzy).
 
+rule_engine_update(Namespace, Params) when is_binary(Namespace), map_size(Params) =:= 0 ->
+    {ok, #{}};
 rule_engine_update(Namespace, Params0) ->
-    case emqx_rule_api_schema:check_params(Params0, rule_engine) of
-        {ok, _CheckedParams} ->
-            Rules = emqx_rule_engine_config:list_raw_rules(Namespace),
-            Params = Params0#{<<"rules">> => Rules},
-            {ok, #{config := Config}} = emqx_conf:update(
+    maybe
+        {ok, _} ?= emqx_rule_api_schema:check_params(Params0, rule_engine),
+        ok ?= emqx_config:check_config_scope(Namespace, #{?ROOT_KEY_BIN => Params0}),
+        ok ?= emqx_rule_engine_config:check_api_policy(Params0),
+        Params = emqx_rule_engine_config:with_current_policy(Namespace, Params0),
+        Rules = emqx_rule_engine_config:list_raw_rules(Namespace),
+        {ok, #{config := Config}} ?=
+            emqx_conf:update(
                 [?ROOT_KEY],
-                Params,
+                Params#{<<"rules">> => Rules},
                 with_namespace(#{override_to => cluster}, Namespace)
             ),
-            {ok, Config};
-        {error, Reason} ->
-            {error, Reason}
+        {ok, Config}
     end.
 
 ensure_last_modified_at(RawConfig) ->

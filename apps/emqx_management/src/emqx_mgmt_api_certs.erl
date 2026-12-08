@@ -436,6 +436,14 @@ validate_no_dependencies(Namespace, BundleName) ->
     end.
 
 handle_upload_files(Namespace, BundleName, Files) ->
+    case validate_upload_files(Files) of
+        ok ->
+            do_handle_upload_files(Namespace, BundleName, Files);
+        {error, Msg} ->
+            ?BAD_REQUEST(Msg)
+    end.
+
+do_handle_upload_files(Namespace, BundleName, Files) ->
     %% Special case: if an ACME account key exists, we forbid uploading key and chain
     %% files as it's probably an user error, since ACME client will generate these other
     %% kinds.  Updating CA and the account key itself is fine.
@@ -470,6 +478,65 @@ ns_bundle_filter(Req, #{method := post} = _Meta) ->
     end;
 ns_bundle_filter(Req, _Meta) ->
     {ok, Req}.
+
+%% Checks the content of each uploaded file before any file is written. The error
+%% message names the file kind and the reason, never the file content: a key file is
+%% secret.
+validate_upload_files(Files) ->
+    Password = maps:get(?FILE_KIND_KEY_PASSWORD, Files, undefined),
+    Kinds = [?FILE_KIND_CA, ?FILE_KIND_CHAIN, ?FILE_KIND_KEY, ?FILE_KIND_ACC_KEY],
+    validate_upload_files([{K, maps:get(K, Files)} || K <- Kinds, is_map_key(K, Files)], Password).
+
+validate_upload_files([], _Password) ->
+    ok;
+validate_upload_files([{Kind, Contents} | Rest], Password) ->
+    case validate_upload_file(Kind, Contents, Password) of
+        ok ->
+            validate_upload_files(Rest, Password);
+        {error, Reason} ->
+            {error, iolist_to_binary(["Invalid `", atom_to_binary(Kind), "` file: ", Reason])}
+    end.
+
+validate_upload_file(Kind, PEM, _Password) when Kind =:= ?FILE_KIND_CA; Kind =:= ?FILE_KIND_CHAIN ->
+    explain_pem_error(emqx_tls_lib:validate_certs_pem(PEM));
+validate_upload_file(?FILE_KIND_KEY, PEM, Password) ->
+    case emqx_tls_lib:validate_key_pem(PEM, Password) of
+        {error, #{reason := encrypted_keyfile_missing_password}} ->
+            %% The password can be uploaded in a later request, so the key cannot be
+            %% decrypted to check it now.
+            ok;
+        Result ->
+            explain_pem_error(Result)
+    end;
+validate_upload_file(?FILE_KIND_ACC_KEY, PEM, _Password) ->
+    %% The bundle holds no password for the ACME account key.
+    explain_pem_error(emqx_tls_lib:validate_key_pem(PEM, undefined)).
+
+explain_pem_error(ok) ->
+    ok;
+explain_pem_error({error, #{reason := not_a_certificate, type := Type}}) ->
+    {error, ["PEM entry is not a certificate: ", atom_to_binary(Type)]};
+explain_pem_error({error, #{reason := Reason}}) ->
+    {error, pem_error_msg(Reason)}.
+
+pem_error_msg(no_certificate_found) ->
+    <<"no PEM certificate found">>;
+pem_error_msg(failed_to_parse_certfile) ->
+    <<"malformed PEM data">>;
+pem_error_msg(failed_to_decode_certificate) ->
+    <<"malformed X.509 certificate">>;
+pem_error_msg(failed_to_parse_keyfile) ->
+    <<"expected exactly one PEM private key">>;
+pem_error_msg(not_a_private_key) ->
+    <<"PEM entry is not a private key">>;
+pem_error_msg(failed_to_decode) ->
+    <<"malformed private key">>;
+pem_error_msg(encrypted_keyfile_missing_password) ->
+    <<"encrypted key is not supported">>;
+pem_error_msg(bad_password_or_invalid_keyfile) ->
+    <<"wrong key_password, or malformed private key">>;
+pem_error_msg(Reason) ->
+    atom_to_binary(Reason).
 
 does_acc_key_exist(Namespace, BundleName) ->
     case emqx_managed_certs:list_managed_files(Namespace, BundleName) of
