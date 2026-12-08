@@ -17,6 +17,7 @@
 -module(emqx_coap_channel_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include("emqx_coap.hrl").
 
 sock_closed_cleanup_uses_keepalive_interval_test() ->
     ok = meck:new(emqx_utils, [passthrough]),
@@ -145,3 +146,41 @@ can_resume_with_peercert_test() ->
     %% A session without a certificate has nothing to compare.
     [?assert(Can(Old, New)) || Old <- [nossl, undefined], New <- [Cert1, nossl, undefined]],
     ?assertNot(Can(unexpected, Cert1)).
+
+candidate_connection_request_preserves_session_test() ->
+    Msg = emqx_coap_message:request(con, post, <<>>, #{uri_path => [<<"mqtt">>, <<"connection">>]}),
+    ok = meck:new(emqx_coap_session, [passthrough]),
+    try
+        ok = meck:expect(emqx_coap_session, handle_request, fun(_, _) -> #{} end),
+        Channel = connected_channel(#{}),
+        ?assertMatch(
+            {ok, {outgoing, #coap_message{method = {error, unauthorized}}}, Channel},
+            emqx_coap_channel:handle_udp_proxy_in(Msg, Channel)
+        ),
+        ?assertNot(meck:called(emqx_coap_session, handle_request, ['_', '_']))
+    after
+        meck:unload(emqx_coap_session)
+    end.
+
+udp_migration_cancels_close_timer_test() ->
+    Cleanup = sock_closed_takeover_cleanup,
+    Ref = emqx_utils:start_timer(60000, Cleanup),
+    Channel = connected_channel(#{Cleanup => Ref}),
+    Query = #{<<"clientid">> => <<"client">>, <<"token">> => <<"token">>},
+    Msg = emqx_coap_message:request(con, get, <<>>, #{uri_query => Query}),
+    ok = meck:new(emqx_coap_session, [passthrough]),
+    try
+        ok = meck:expect(emqx_coap_session, handle_request, fun(_, _) -> #{} end),
+        {ok, {udp_proxy, commit}, Resumed} = emqx_coap_channel:handle_udp_proxy_in(Msg, Channel),
+        ?assertEqual(false, erlang:read_timer(Ref)),
+        ?assertEqual({ok, Resumed}, emqx_coap_channel:handle_timeout(Ref, Cleanup, Resumed))
+    after
+        emqx_utils:cancel_timer(Ref),
+        meck:unload(emqx_coap_session)
+    end.
+
+connected_channel(Timers) ->
+    ClientInfo = #{clientid => <<"client">>},
+    Keepalive = emqx_keepalive:init(0),
+    {channel, #{}, #{}, ClientInfo, session, Keepalive, Timers#{keepalive => make_ref()}, true,
+        connected, <<"token">>}.

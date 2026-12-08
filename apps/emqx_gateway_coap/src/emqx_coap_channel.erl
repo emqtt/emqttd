@@ -190,13 +190,13 @@ handle_in(Msg, Channel0) ->
     Channel = ensure_keepalive_timer(Channel0),
     case emqx_coap_message:is_request(Msg) of
         true ->
-            check_auth_state(Msg, Channel);
+            check_auth_state(Msg, Channel, current);
         _ ->
             call_session(handle_response, Msg, Channel)
     end.
 
 %% A message from a UDP source that is not the current downlink of this channel.
-%% Only a request carries the client ID and token that check_auth_state/2 can
+%% Only a request carries the client ID and token that check_auth_state/3 can
 %% verify, so other messages are dropped. The source can send them once one of
 %% its requests has been accepted and the downlink has moved to it.
 -spec handle_udp_proxy_in(coap_message() | {frame_error, any()}, channel()) ->
@@ -207,7 +207,7 @@ handle_in(Msg, Channel0) ->
 handle_udp_proxy_in(Msg, Channel) ->
     case emqx_coap_message:is_request(Msg) of
         true ->
-            handle_in(Msg, Channel);
+            check_auth_state(Msg, ensure_keepalive_timer(Channel), candidate);
         false ->
             ?SLOG(debug, #{
                 msg => "drop_coap_message_from_non_downlink_udp_source",
@@ -245,7 +245,13 @@ handle_timeout(_, {keepalive, NewVal}, #channel{keepalive = KeepAlive} = Channel
     end;
 handle_timeout(_, {transport, Msg}, Channel) ->
     call_session(timeout, Msg, Channel);
-handle_timeout(_, sock_closed_takeover_cleanup, Channel) ->
+handle_timeout(
+    Ref,
+    sock_closed_takeover_cleanup,
+    #channel{
+        timers = #{sock_closed_takeover_cleanup := Ref}
+    } = Channel
+) ->
     {shutdown, sock_closed, ensure_disconnected(sock_closed, Channel)};
 handle_timeout(_, disconnect, Channel) ->
     {shutdown, normal, Channel};
@@ -458,12 +464,14 @@ ensure_keepalive_timer(Fun, #channel{keepalive = KeepAlive} = Channel) ->
     Heartbeat = emqx_keepalive:info(check_interval, KeepAlive),
     Fun(keepalive, Heartbeat, keepalive, Channel).
 
-check_auth_state(Msg, #channel{connection_required = false} = Channel) ->
+check_auth_state(Msg, #channel{connection_required = false} = Channel, current) ->
     call_session(handle_request, Msg, Channel);
-check_auth_state(Msg, #channel{connection_required = true} = Channel) ->
+check_auth_state(Msg, #channel{connection_required = true} = Channel, Source) ->
     case is_create_connection_request(Msg) of
+        true when Source =:= candidate ->
+            invalid_token_reply(Msg, Channel);
         true ->
-            with_udp_proxy_decision(reject, call_session(handle_request, Msg, Channel));
+            call_session(handle_request, Msg, Channel);
         false ->
             URIQuery = emqx_coap_message:extract_uri_query(Msg),
             case get_query_value(<<"token">>, URIQuery) of
@@ -471,7 +479,7 @@ check_auth_state(Msg, #channel{connection_required = true} = Channel) ->
                     ?SLOG(debug, #{msg => "token_required_in_conn_mode", message => Msg}),
                     with_udp_proxy_decision(reject, missing_token_or_clientid_reply(Msg, Channel));
                 _ ->
-                    check_token(Msg, Channel)
+                    check_token(Msg, Channel, Source)
             end
     end.
 
@@ -506,7 +514,8 @@ check_token(
     #channel{
         token = Token,
         clientinfo = ClientInfo
-    } = Channel
+    } = Channel,
+    Source
 ) ->
     #{clientid := ClientId} = ClientInfo,
     URIQuery = emqx_coap_message:extract_uri_query(Msg),
@@ -519,7 +528,7 @@ check_token(
         false ->
             case {ReqClientId, ReqToken} of
                 {ClientId, Token} when ReqClientId =/= undefined, ReqToken =/= undefined ->
-                    with_udp_proxy_decision(commit, call_session(handle_request, Msg, Channel));
+                    handle_authenticated_request(Msg, Channel, Source);
                 {ClientId, ReqToken1} when
                     ReqClientId =/= undefined, ReqToken1 =/= undefined, ReqToken1 =/= Token
                 ->
@@ -545,6 +554,19 @@ check_token(
                     with_udp_proxy_decision(reject, missing_token_or_clientid_reply(Msg, Channel))
             end
     end.
+
+handle_authenticated_request(Msg, Channel, current) ->
+    call_session(handle_request, Msg, Channel);
+handle_authenticated_request(Msg, Channel = #channel{timers = Timers}, candidate) ->
+    NewChannel =
+        case maps:take(sock_closed_takeover_cleanup, Timers) of
+            {Ref, Remaining} ->
+                emqx_utils:cancel_timer(Ref),
+                Channel#channel{timers = Remaining};
+            error ->
+                Channel
+        end,
+    with_udp_proxy_decision(commit, call_session(handle_request, Msg, NewChannel)).
 
 try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel = #channel{conninfo = ConnInfo}) ->
     %% The channel that holds the session checks the token and the peer
