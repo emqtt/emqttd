@@ -81,7 +81,7 @@
     %% Listener Tag
     listener :: listener() | undefined,
     %% Defer UDP proxy ownership changes until the channel validates the packet.
-    %% The channel module must then export handle_udp_proxy_in/2.
+    %% The channel module must then export handle_udp_proxy_in/3.
     defer_udp_proxy_takeover = false :: boolean()
 }).
 
@@ -946,12 +946,12 @@ do_handle_incoming(Packet, FrameMod, State) ->
     ?SLOG(debug, #{msg => "packet_received", packet => FrameMod:format(Packet)}),
     with_channel(handle_in, [Packet], State).
 
-handle_udp_proxy_incoming(Packet, NSock, State) ->
+handle_udp_proxy_incoming(Packet, {esockd_udp_proxy, ProxyId, _} = NSock, State) ->
     #state{channel = Channel, frame_mod = FrameMod, chann_mod = ChannMod} = State,
     Ctx = ChannMod:info(ctx, Channel),
     ok = inc_incoming_stats(Ctx, FrameMod, Packet),
     ?SLOG(debug, #{msg => "packet_received", packet => FrameMod:format(Packet)}),
-    with_udp_proxy_channel(handle_udp_proxy_in, [Packet], NSock, State).
+    with_udp_proxy_channel(handle_udp_proxy_in, [Packet, ProxyId], NSock, State).
 
 %%--------------------------------------------------------------------
 %% With Channel
