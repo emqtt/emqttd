@@ -30,7 +30,11 @@ esockd_only_cases() ->
     [
         t_tarpit_held_then_reset,
         t_tarpit_size,
-        t_monitor_access
+        t_monitor_access,
+        t_monitor_access_overlapping_starts,
+        t_monitor_access_listener_update,
+        t_monitor_access_listener_restart,
+        t_monitor_access_abort_after_time_up
     ].
 
 tls_only_cases() ->
@@ -284,8 +288,9 @@ t_tarpit_size(Config) ->
         end
     end).
 
-%% monitor_access/2 counts accepted and refused sockets by client IP, then
-%% removes the esockd event handler.
+%% start_monitor_access/3 counts accepted and refused sockets by client IP,
+%% calls back when the time is up, then removes the esockd event handler.
+%% abort_monitor_access/1 stops it early.
 t_monitor_access(Config) ->
     Type = ?config(proto, Config),
     Name = ?FUNCTION_NAME,
@@ -300,29 +305,26 @@ t_monitor_access(Config) ->
         },
         Config
     ),
-    ?assertEqual({error, not_found}, emqx_listeners:monitor_access("tcp:nosuch", 1000)),
+    Done = {fun(Result, Pid) -> Pid ! {monitor_done, Result} end, [self()]},
+    Start = fun(Id, Ms) -> emqx_listeners:start_monitor_access(Id, Ms, Done) end,
+    Abort = fun emqx_listeners:abort_monitor_access/1,
+    ?assertEqual({error, not_found}, Start("tcp:nosuch", 1000)),
+    ?assertEqual({error, not_found}, Abort("tcp:nosuch")),
     %% An unknown name creates no atom.
     UnknownName = "pr20286_" ++ integer_to_list(erlang:unique_integer([positive])),
-    ?assertEqual(
-        {error, not_found}, emqx_listeners:monitor_access("tcp:" ++ UnknownName, 1000)
-    ),
+    ?assertEqual({error, not_found}, Start("tcp:" ++ UnknownName, 1000)),
     ?assertMatch({error, _}, emqx_utils:safe_to_existing_atom(UnknownName)),
-    ?assertEqual({error, not_support}, emqx_listeners:monitor_access("ws:default", 1000)),
-    ?assertMatch(
-        {error, {invalid_listener_id, _}}, emqx_listeners:monitor_access("nosuch", 1000)
-    ),
+    ?assertEqual({error, not_support}, Start("ws:default", 1000)),
+    ?assertMatch({error, {invalid_listener_id, _}}, Start("nosuch", 1000)),
     with_listener(Type, Name, LConf, fun() ->
-        Self = self(),
-        Monitor = spawn_link(fun() ->
-            Self ! {monitor_result, emqx_listeners:monitor_access(ListenerId, 2000)}
-        end),
         HandlerOf = fun() ->
             proplists:get_value(access_event_handler, esockd:get_options(ListenerRef))
         end,
-        ?retry(50, 40, ?assertNotEqual(undefined, HandlerOf())),
-        ?assertEqual(
-            {error, already_monitoring}, emqx_listeners:monitor_access(ListenerId, 1000)
-        ),
+        ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
+        %% Returns at once, with the handler set.
+        ?assertEqual(ok, Start(ListenerId, 2000)),
+        ?assertNotEqual(undefined, HandlerOf()),
+        ?assertEqual({error, already_monitoring}, Start(ListenerId, 1000)),
         %% The first is accepted, the next two are over the rate limit.
         Socks = [
             begin
@@ -331,28 +333,212 @@ t_monitor_access(Config) ->
             end
          || _ <- lists:seq(1, 3)
         ],
-        Result =
-            receive
-                {monitor_result, R} -> R
-            after 5000 -> ct:fail({no_monitor_result, Monitor})
-            end,
+        Result = receive_monitor_done(),
         lists:foreach(fun gen_tcp:close/1, Socks),
         Counts = #{accepted => 1, closed_rate_limited => 2},
-        ?assertEqual({ok, #{totals => Counts, peers => [{{127, 0, 0, 1}, Counts}]}}, Result),
+        ?assertEqual(
+            #{totals => Counts, peers => [{{127, 0, 0, 1}, Counts}], aborted => false}, Result
+        ),
         ?assertEqual(undefined, HandlerOf()),
-        %% The handler is removed early when the caller is gone.
-        {Caller, CallerMRef} = spawn_monitor(fun() ->
-            emqx_listeners:monitor_access(ListenerId, 60000)
-        end),
-        ?retry(50, 40, ?assertNotEqual(undefined, HandlerOf())),
-        exit(Caller, kill),
-        receive
-            {'DOWN', CallerMRef, process, Caller, killed} -> ok
-        end,
-        ?retry(100, 20, ?assertEqual(undefined, HandlerOf())),
+        %% Abort: the callback gets the counts so far, and the handler is
+        %% removed.
+        ?assertEqual(ok, Start(ListenerId, 60000)),
+        ?assertEqual(ok, Abort(ListenerId)),
+        ?assertReceive({monitor_done, #{totals := #{}, peers := [], aborted := true}}, 0),
+        ?assertEqual(undefined, HandlerOf()),
+        ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
+        %% A handler left by a killed counting process does not block a new one.
+        ?assertEqual(ok, Start(ListenerId, 60000)),
+        {_, [Tab]} = HandlerOf(),
+        Worker = ets:info(Tab, owner),
+        WorkerMRef = erlang:monitor(process, Worker),
+        exit(Worker, kill),
+        ?assertReceive({'DOWN', WorkerMRef, process, Worker, killed}),
+        ?assertMatch({_, [Tab]}, HandlerOf()),
+        ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
+        ?assertEqual(ok, Start(ListenerId, 60000)),
+        ?assertEqual(ok, Abort(ListenerId)),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
+        %% A handler set by someone else is not ours to replace or abort.
+        Other = {fun(_Event, _Meta) -> ok end, []},
+        ok = esockd:set_options(ListenerRef, [{access_event_handler, Other}]),
+        ?assertEqual({error, already_monitoring}, Start(ListenerId, 1000)),
+        ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
+        ok = esockd:set_options(ListenerRef, [{access_event_handler, undefined}]),
         ok = emqx_listeners:stop_listener(ListenerId),
-        ?assertEqual({error, not_running}, emqx_listeners:monitor_access(ListenerId, 1000))
+        ?assertEqual({error, not_running}, Start(ListenerId, 1000)),
+        ?assertEqual({error, not_monitoring}, Abort(ListenerId)),
+        ?assertNotReceive({monitor_done, _})
     end).
+
+%% A second start is refused while the first one sets its handler.
+t_monitor_access_overlapping_starts(Config) ->
+    with_monitor_listener(Config, ?FUNCTION_NAME, fun(ListenerId, ListenerRef) ->
+        Test = self(),
+        ok = pause_set_options(fun(Opts) -> Opts =/= [{access_event_handler, undefined}] end),
+        Worker = overlapping_starts(Test, ListenerId),
+        {_, [Tab]} = handler_of(ListenerRef),
+        ?assertEqual(Worker, ets:info(Tab, owner)),
+        ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
+        ?assertNotReceive({monitor_done, _})
+    end).
+
+%% The first start waits in `esockd:set_options/2' while the second one runs.
+overlapping_starts(Test, ListenerId) ->
+    try
+        _ = spawn_link(fun() -> Test ! {first_start, start_monitor(Test, ListenerId)} end),
+        Worker = receive_paused(),
+        ?assertEqual({error, already_monitoring}, start_monitor(Test, ListenerId)),
+        ok = resume(Worker),
+        ?assertReceive({first_start, ok}, 5000),
+        Worker
+    after
+        meck:unload(esockd)
+    end.
+
+%% A listener update removes the handler. The counting keeps its claim, sets
+%% the handler again when the update asks, and does not remove a handler that
+%% is not its own.
+t_monitor_access_listener_update(Config) ->
+    Name = ?FUNCTION_NAME,
+    with_monitor_listener(Config, Name, fun(ListenerId, ListenerRef) ->
+        Test = self(),
+        ok = start_monitor(Test, ListenerId),
+        Own = handler_of(ListenerRef),
+        ok = pause_set_options(fun(Opts) -> Opts =:= [{access_event_handler, Own}] end),
+        ok = update_listener(Config, Name, ListenerId, ListenerRef),
+        ?assertEqual(Own, handler_of(ListenerRef)),
+        Other = {fun(_Event, _Meta) -> ok end, []},
+        ok = esockd:set_options(ListenerRef, [{access_event_handler, Other}]),
+        ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
+        ?assertEqual(Other, handler_of(ListenerRef)),
+        ok = esockd:set_options(ListenerRef, [{access_event_handler, undefined}])
+    end).
+
+%% The update asks the counting to set its handler again, which waits here
+%% until the checks are done.
+update_listener(Config, Name, ListenerId, ListenerRef) ->
+    Type = ?config(proto, Config),
+    Update = #{<<"max_conn_rate">> => <<"2/1m">>},
+    try
+        {ok, _} = emqx:update_config([listeners, Type, Name], {update, Update}),
+        Worker = receive_paused(),
+        ?assertEqual(undefined, handler_of(ListenerRef)),
+        ?assertEqual({error, already_monitoring}, start_monitor(self(), ListenerId)),
+        resume(Worker)
+    after
+        meck:unload(esockd)
+    end.
+
+%% A listener restart starts the listener without the handler, and then asks
+%% the counting to set it again.
+t_monitor_access_listener_restart(Config) ->
+    with_monitor_listener(Config, ?FUNCTION_NAME, fun(ListenerId, ListenerRef) ->
+        Test = self(),
+        ok = start_monitor(Test, ListenerId),
+        Own = handler_of(ListenerRef),
+        ok = pause_set_options(fun(Opts) -> Opts =:= [{access_event_handler, Own}] end),
+        ok = restart_listener(ListenerId, ListenerRef),
+        ?assertEqual(Own, handler_of(ListenerRef)),
+        ?assertEqual(ok, emqx_listeners:abort_monitor_access(ListenerId)),
+        ?assertReceive({monitor_done, #{aborted := true}}, 0),
+        ?assertEqual(undefined, handler_of(ListenerRef))
+    end).
+
+restart_listener(ListenerId, ListenerRef) ->
+    try
+        ok = emqx_listeners:restart_listener(ListenerId),
+        Worker = receive_paused(),
+        ?assertEqual(undefined, handler_of(ListenerRef)),
+        resume(Worker)
+    after
+        meck:unload(esockd)
+    end.
+
+%% An abort that comes after the time is up does not count as an abort.
+t_monitor_access_abort_after_time_up(Config) ->
+    with_monitor_listener(Config, ?FUNCTION_NAME, fun(ListenerId, ListenerRef) ->
+        Test = self(),
+        ok = pause_set_options(fun(Opts) -> Opts =:= [{access_event_handler, undefined}] end),
+        ok = abort_while_removing(Test, ListenerId),
+        ?assertReceive({abort, {error, not_monitoring}}, 5000),
+        ?assertReceive({monitor_done, #{aborted := false}}, 0),
+        ?assertEqual(undefined, handler_of(ListenerRef))
+    end).
+
+%% The time is up, and the counting is removing its handler when the abort
+%% comes.
+abort_while_removing(Test, ListenerId) ->
+    Abort = fun() -> Test ! {abort, emqx_listeners:abort_monitor_access(ListenerId)} end,
+    try
+        ok = emqx_listeners:start_monitor_access(ListenerId, 1000, monitor_done(Test)),
+        Worker = receive_paused(),
+        _ = spawn_link(Abort),
+        ?retry(10, 100, ?assertMatch({_, 1}, process_info(Worker, message_queue_len))),
+        resume(Worker)
+    after
+        meck:unload(esockd)
+    end.
+
+with_monitor_listener(Config, Name, Fun) ->
+    Type = ?config(proto, Config),
+    ListenerId = emqx_listeners:listener_id(Type, Name),
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    ListenerRef = {ListenerId, {{127, 0, 0, 1}, Port}},
+    LConf = listener_config(Type, #{<<"bind">> => format_bind({"127.0.0.1", Port})}, Config),
+    with_listener(Type, Name, LConf, fun() -> Fun(ListenerId, ListenerRef) end).
+
+start_monitor(Test, ListenerId) ->
+    emqx_listeners:start_monitor_access(ListenerId, 60000, monitor_done(Test)).
+
+monitor_done(Test) ->
+    {fun(Result, Pid) -> Pid ! {monitor_done, Result} end, [Test]}.
+
+handler_of(ListenerRef) ->
+    proplists:get_value(access_event_handler, esockd:get_options(ListenerRef)).
+
+%% `esockd:set_options/2' waits for `resume' when `Pred(Opts)' holds, after it
+%% tells the test process. It tells the test process again when it is done,
+%% so that the mock is not unloaded during the call.
+pause_set_options(Pred) ->
+    Test = self(),
+    ok = meck:new(esockd, [passthrough, no_history, no_link]),
+    meck:expect(esockd, set_options, fun(Ref, Opts) ->
+        Pause = Pred(Opts),
+        ok = maybe_pause(Pause, Test),
+        Result = meck:passthrough([Ref, Opts]),
+        _ = Pause andalso (Test ! {set_options_done, self()}),
+        Result
+    end).
+
+maybe_pause(false, _Test) ->
+    ok;
+maybe_pause(true, Test) ->
+    Test ! {paused, self()},
+    receive
+        resume -> ok
+    end.
+
+receive_paused() ->
+    receive
+        {paused, Pid} -> Pid
+    after 5000 -> ct:fail(set_options_not_paused)
+    end.
+
+resume(Pid) ->
+    Pid ! resume,
+    receive
+        {set_options_done, Pid} -> ok
+    after 5000 -> ct:fail(set_options_not_done)
+    end.
+
+receive_monitor_done() ->
+    receive
+        {monitor_done, Result} -> Result
+    after 5000 -> ct:fail(no_monitor_result)
+    end.
 
 esockd_tarpit_opts(ListenerRef) ->
     proplists:get_value(tarpit, esockd:get_options(ListenerRef)).

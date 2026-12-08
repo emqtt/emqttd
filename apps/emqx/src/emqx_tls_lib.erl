@@ -492,33 +492,23 @@ is_pem(MaybePem) ->
         _:_ -> false
     end.
 
--define(catching(BODY, ON_ERROR),
-    try
-        {ok, BODY}
-    catch
-        _:_ -> ON_ERROR
-    end
-).
--define(catching(BODY), ?catching(BODY, error)).
 try_validate_pem(PEM, keyfile, Password) ->
     do_validate_keyfile(PEM, Password);
 try_validate_pem(PEM, _, _Password) ->
     do_validate_certfile(PEM).
 
 do_validate_certfile(PEM) ->
-    maybe
-        {ok, [{'Certificate' = Type, DER, not_encrypted} | _]} ?=
-            ?catching(public_key:pem_decode(PEM)),
-        {ok, _} ?= ?catching(public_key:der_decode(Type, DER)),
+    try
+        [{'Certificate' = Type, DER, not_encrypted} | _] = public_key:pem_decode(PEM),
+        _ = public_key:der_decode(Type, DER),
         ok
-    else
-        _ -> {error, #{reason => failed_to_parse_certfile}}
+    catch
+        _:_ -> {error, #{reason => failed_to_parse_certfile}}
     end.
 
 do_validate_keyfile(PEM, Password) ->
-    case ?catching(public_key:pem_decode(PEM)) of
-        {ok, [Entry]} ->
-            {Type, _DER, _EncryptionData} = Entry,
+    try public_key:pem_decode(PEM) of
+        [{Type, _DER, _EncryptionData} = Entry] ->
             %% Ensure it's actually a key type, not a certificate
             case is_key_type(Type) andalso der_decode_file(Entry, Password) of
                 {ok, _} ->
@@ -530,6 +520,8 @@ do_validate_keyfile(PEM, Password) ->
             end;
         _ ->
             {error, #{reason => failed_to_parse_keyfile}}
+    catch
+        _:_ -> {error, #{reason => failed_to_parse_keyfile}}
     end.
 
 is_key_type('RSAPrivateKey') -> true;
@@ -539,17 +531,19 @@ is_key_type('PrivateKeyInfo') -> true;
 is_key_type(_) -> false.
 
 der_decode_file({Type, DER, not_encrypted}, _Password) ->
-    ?catching(
-        public_key:der_decode(Type, DER), {error, #{reason => failed_to_decode, type => Type}}
-    );
+    try
+        {ok, public_key:der_decode(Type, DER)}
+    catch
+        _:_ -> {error, #{reason => failed_to_decode, type => Type}}
+    end;
 der_decode_file({_EncType, _EncDER, _EncryptionData}, Password) when ?NO_PWD(Password) ->
     {error, #{reason => encrypted_keyfile_missing_password}};
 der_decode_file({_EncType, _EncDER, _EncryptionData} = EncryptedEntry, Password) ->
-    ?catching(
-        public_key:pem_entry_decode(EncryptedEntry, emqx_secret:unwrap(Password)),
-        {error, #{reason => bad_password_or_invalid_keyfile}}
-    ).
--undef(catching).
+    try
+        {ok, public_key:pem_entry_decode(EncryptedEntry, emqx_secret:unwrap(Password))}
+    catch
+        _:_ -> {error, #{reason => bad_password_or_invalid_keyfile}}
+    end.
 
 %% Write the pem file to the given dir.
 %% To make it simple, the file is always overwritten.
