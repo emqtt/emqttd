@@ -63,7 +63,9 @@
     token :: binary() | undefined,
     %% The UDP source of the request being handled: the UDP proxy that
     %% delivered it, or `undefined' for a connection without a UDP proxy.
-    %% Between requests it is the source of the downlink.
+    %% It is `client' while a request with the client's token is handled, see
+    %% call_session_as_client/2. Between requests it is the source of the
+    %% downlink.
     source = undefined :: emqx_coap_tm:source()
 }).
 
@@ -510,7 +512,7 @@ check_token(
         false ->
             case {ReqClientId, ReqToken} of
                 {ClientId, Token} when ReqClientId =/= undefined, ReqToken =/= undefined ->
-                    with_udp_proxy_decision(commit, call_session(handle_request, Msg, Channel));
+                    with_udp_proxy_decision(commit, call_session_as_client(Msg, Channel));
                 {ClientId, ReqToken1} when
                     ReqClientId =/= undefined, ReqToken1 =/= undefined, ReqToken1 =/= Token
                 ->
@@ -572,7 +574,7 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
             NChannel = ensure_connected(Channel0),
             %% The channel is connected without a connection request. The
             %% connection process writes the channel info on this event.
-            Result = with_connected_event(call_session(handle_request, Msg, NChannel)),
+            Result = with_connected_event(call_session_as_client(Msg, NChannel)),
             with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
@@ -910,6 +912,14 @@ call_session(handle_request, Msg, #channel{session = Session, source = Source} =
 call_session(Fun, Msg, #channel{session = Session} = Channel) ->
     Result = emqx_coap_session:Fun(Msg, Session),
     handle_result(Result, Channel).
+
+%% A request with the client ID and the token of the client. Only the client
+%% can send it, and it can send it from any address, also when its address
+%% changes between a request and its retransmission. So the exchange is not
+%% tied to the source of the request.
+call_session_as_client(Msg, #channel{source = Source} = Channel) ->
+    Result = call_session(handle_request, Msg, Channel#channel{source = client}),
+    set_result_source(Source, Result).
 
 handle_result(Result, Channel) ->
     iter(

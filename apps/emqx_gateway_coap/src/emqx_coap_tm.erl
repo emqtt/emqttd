@@ -36,7 +36,8 @@
 -type message_id() :: 0..?MAX_MESSAGE_ID.
 %% The endpoint that sent a request. A request is a duplicate of an earlier
 %% one only when both have the same message ID and the same source
-%% (RFC 7252, section 4.5).
+%% (RFC 7252, section 4.5). A caller that has identified the sender by other
+%% means can give a source that does not depend on the address.
 -type source() :: term().
 -type token_key() :: {token, token()}.
 -type state_machine_key() :: {in, source(), message_id()} | {out, message_id()}.

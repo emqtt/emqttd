@@ -1372,7 +1372,8 @@ t_connection_request_from_other_source_not_answered_from_cache(_) ->
 -doc """
 A client moves its downlink to a new UDP source with its token. A
 retransmission from either source gets the reply to its first transmission,
-and the request is not processed again.
+and the request is not processed again. This includes the connection request,
+which has no token, from the first source.
 """.
 t_retransmission_after_downlink_move_answered_from_cache(_) ->
     Topic = <<"coap/cache_after_move">>,
@@ -1398,8 +1399,41 @@ t_retransmission_after_downlink_move_answered_from_cache(_) ->
         ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA2, PubReqA2)),
         ?assertMatch(#message{payload = <<"from-a2">>}, receive_deliver(2000)),
 
-        %% A retransmission from the first source, which is not the downlink now.
+        %% Retransmissions from the first source, which is not the downlink now.
+        ?assertEqual({ok, created, Token}, raw_udp_exchange(SockA, ConnReq)),
+        ?assertNotEqual(ProxyA, current_udp_proxy_id(Pid)),
         ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA, PubReqA)),
+        ?assertEqual({error, timeout}, receive_deliver(500))
+    after
+        _ = emqx:unsubscribe(Topic),
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        gen_udp:close(SockA2),
+        gen_udp:close(SockA)
+    end.
+
+-doc """
+A client sends a request with its token, and its address changes before it
+retransmits the request. The retransmission from the new address gets the
+reply to the first transmission, and the request is not processed again.
+""".
+t_retransmission_from_new_source_answered_from_cache(_) ->
+    Topic = <<"coap/cache_new_source">>,
+    {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, SockA2} = gen_udp:open(0, [binary, {active, false}]),
+    ok = emqx:subscribe(Topic),
+    ConnReq = raw_req(post, 16#5A10, <<"tok-a">>, connection_uri(<<"client1">>)),
+    try
+        {ok, created, Token} = raw_udp_exchange(SockA, ConnReq),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        ProxyA = current_udp_proxy_id(Pid),
+        URI = client_uri(pubsub_uri(binary_to_list(Topic)), <<"client1">>, Token),
+        PubReq = raw_req(post, 16#5A11, <<"tok-a">>, URI, <<"once">>),
+
+        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA, PubReq)),
+        ?assertMatch(#message{payload = <<"once">>}, receive_deliver(2000)),
+
+        ?assertMatch({ok, changed, _}, raw_udp_exchange(SockA2, PubReq)),
+        ?assertNotEqual(ProxyA, current_udp_proxy_id(Pid)),
         ?assertEqual({error, timeout}, receive_deliver(500))
     after
         _ = emqx:unsubscribe(Topic),
