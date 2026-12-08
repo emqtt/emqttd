@@ -265,7 +265,7 @@ t_tls_handshake_timeout(Config) ->
     ),
     ClientHello = capture_client_hello(),
     with_listener(Type, Name, LConf, fun() ->
-        Baseline = count_tls_resources(),
+        Baseline = tls_resources(),
         %% Half of the clients send a ClientHello, the others send nothing.
         %% None of them finishes the handshake. The listener must close each
         %% of them well before the 15 s default handshake timeout.
@@ -284,7 +284,7 @@ t_tls_handshake_timeout(Config) ->
             [wait_closed(Socket, 5_000) || Socket <- Sockets]
         ),
         lists:foreach(fun gen_tcp:close/1, Sockets),
-        ?retry(100, 30, ?assertEqual(Baseline, count_tls_resources()))
+        ?retry(100, 30, ?assertEqual([], tls_resources() -- Baseline))
     end).
 
 test_refused_before_tls_handshake(Name, Limits, Config) ->
@@ -300,7 +300,7 @@ test_refused_before_tls_handshake(Name, Limits, Config) ->
         %% This client takes the only connection slot, or the only token:
         Client = emqtt_connect("127.0.0.1", Port, Config),
         pong = emqtt:ping(Client),
-        Baseline = count_tls_resources(),
+        Baseline = tls_resources(),
         %% The listener refuses all of these before the TLS handshake.
         %% Half of them send a ClientHello, the others send nothing.
         Sockets = lists:map(
@@ -319,7 +319,7 @@ test_refused_before_tls_handshake(Name, Limits, Config) ->
             [wait_closed(Socket) || Socket <- Sockets]
         ),
         lists:foreach(fun gen_tcp:close/1, Sockets),
-        ?retry(100, 30, ?assertEqual(Baseline, count_tls_resources())),
+        ?retry(100, 30, ?assertEqual([], tls_resources() -- Baseline)),
         ok = emqtt:disconnect(Client)
     end).
 
@@ -332,11 +332,14 @@ wait_closed(Socket, Timeout) ->
         {error, Reason} -> Reason
     end.
 
-%% Count TLS connection processes and TCP ports of this node.
-count_tls_resources() ->
-    TLSConns = proplists:get_value(active, supervisor:count_children(tls_connection_sup)),
+%% Track identities so earlier connections can finish closing during the test.
+tls_resources() ->
+    TLSConns = [
+        Pid
+     || {_, Pid, _, _} <- supervisor:which_children(tls_connection_sup), is_pid(Pid)
+    ],
     TCPPorts = [P || P <- erlang:ports(), erlang:port_info(P, name) =:= {name, "tcp_inet"}],
-    #{tls_connections => TLSConns, tcp_ports => length(TCPPorts)}.
+    TLSConns ++ TCPPorts.
 
 capture_client_hello() ->
     {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
