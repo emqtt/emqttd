@@ -24,6 +24,9 @@
     "  connection_required = true\n"
     "  subscribe_qos = qos1\n"
     "  publish_qos = qos1\n"
+    "  listeners.udp.default {\n"
+    "    bind = 5683\n"
+    "  }\n"
     "  listeners.dtls.default {\n"
     "    bind = 5684\n"
     "    dtls_options {\n"
@@ -631,6 +634,50 @@ t_dtls_keeps_its_transport(_Config) ->
         ?assertMatch({ok, changed, _}, publish(Channel, "coap/dtls_transport", Token))
     after
         _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        er_coap_channel:close(Channel),
+        emqx_coap_dtls_client_socket:close(Sock)
+    end.
+
+%% A client connected on a DTLS listener is served only on its DTLS session.  A
+%% UDP datagram that names its client ID gets no answer, also with the valid
+%% token, and does not change the transport of the client.
+t_udp_datagram_for_dtls_client_dropped(_Config) ->
+    {ok, Sock, Channel} = dtls_connect(),
+    {ok, USock} = gen_udp:open(0, [binary, {active, false}]),
+    try
+        Token = connection(Channel, <<"client1">>),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        #{sockinfo := #{socktype := SockType, peername := Peer}} = emqx_gateway_conn:info(Pid),
+        Send = fun(URI, Req, MsgId) ->
+            Data = emqx_coap_SUITE:encode_udp_request(URI, Req, MsgId, <<"udp">>),
+            ok = gen_udp:send(USock, {127, 0, 0, 1}, 5683, Data)
+        end,
+        Send(
+            emqx_coap_SUITE:compose_uri(
+                ?MQTT_PREFIX ++ "/connection", #{"clientid" => <<"client1">>}, false
+            ),
+            emqx_coap_SUITE:make_req(post),
+            16#7100
+        ),
+        ?assertEqual({error, timeout}, gen_udp:recv(USock, 0, 500)),
+        Send(
+            emqx_coap_SUITE:compose_uri(
+                "coap://127.0.0.1/ps/coap/udp_for_dtls",
+                #{"clientid" => <<"client1">>, "token" => list_to_binary(Token)},
+                false
+            ),
+            emqx_coap_SUITE:make_req(post, <<"x">>),
+            16#7101
+        ),
+        ?assertEqual({error, timeout}, gen_udp:recv(USock, 0, 500)),
+        ?assertEqual([Pid], emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>)),
+        ?assertMatch(
+            #{sockinfo := #{socktype := SockType, peername := Peer}}, emqx_gateway_conn:info(Pid)
+        ),
+        ?assertMatch({ok, changed, _}, publish(Channel, "coap/dtls_after_udp", Token))
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        gen_udp:close(USock),
         er_coap_channel:close(Channel),
         emqx_coap_dtls_client_socket:close(Sock)
     end.

@@ -1118,16 +1118,57 @@ t_create_connection_duplicate_is_per_source(_) ->
             raw_udp_request(
                 SockA,
                 client_uri(pubsub_uri("coap/dup_per_source"), ClientId, Token),
-                make_req(post, <<"x">>)
+                make_req(post, <<"x">>),
+                MsgId + 1
             )
         ),
         ?assertMatch(
             {ok, deleted, _},
-            raw_udp_request(SockA, connection_uri(ClientId, Token), make_req(delete))
+            raw_udp_request(
+                SockA, connection_uri(ClientId, Token), make_req(delete), MsgId + 2
+            )
         )
     after
         _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
         gen_udp:close(SockB),
+        gen_udp:close(SockA)
+    end.
+
+%% A client publishes from one address, moves to a second address with its token
+%% and publishes from there.  Each address then sends its publish request again
+%% with the same message ID.  The gateway publishes each payload once.
+t_publish_retransmission_after_downlink_move(_) ->
+    ClientId = <<"retransmit_after_move">>,
+    Topic = <<"coap/retransmit_after_move">>,
+    {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, SockA2} = gen_udp:open(0, [binary, {active, false}]),
+    ok = emqx:subscribe(Topic),
+    try
+        Token = raw_connection(SockA, ClientId, 16#6100),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+        ProxyA = current_udp_proxy_id(Pid),
+        PubURI = client_uri(pubsub_uri(binary_to_list(Topic)), ClientId, Token),
+        PubA = encode_udp_request(PubURI, make_req(post, <<"from-a">>), 16#6101, <<"pa">>),
+        PubA2 = encode_udp_request(PubURI, make_req(post, <<"from-a2">>), 16#6102, <<"pb">>),
+
+        ok = gen_udp:send(SockA, {127, 0, 0, 1}, 5683, PubA),
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(SockA)),
+        ?assertMatch(#message{payload = <<"from-a">>}, receive_deliver(2000)),
+
+        ok = gen_udp:send(SockA2, {127, 0, 0, 1}, 5683, PubA2),
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(SockA2)),
+        ?assertMatch(#message{payload = <<"from-a2">>}, receive_deliver(2000)),
+        ?assertNotEqual(ProxyA, current_udp_proxy_id(Pid)),
+
+        ok = gen_udp:send(SockA2, {127, 0, 0, 1}, 5683, PubA2),
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(SockA2)),
+        ok = gen_udp:send(SockA, {127, 0, 0, 1}, 5683, PubA),
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(SockA)),
+        ?assertEqual({error, timeout}, receive_deliver(500))
+    after
+        _ = emqx:unsubscribe(Topic),
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        gen_udp:close(SockA2),
         gen_udp:close(SockA)
     end.
 
@@ -1569,6 +1610,11 @@ encode_udp_request(URI, #coap_message{options = Opts} = Req, MsgId, Token) ->
         options = [{uri_path, Path}, {uri_query, Query} | Opts]
     }).
 
+raw_udp_request(Socket, URI, Req, MsgId) ->
+    Data = encode_udp_request(URI, Req, MsgId, crypto:strong_rand_bytes(4)),
+    ok = gen_udp:send(Socket, {127, 0, 0, 1}, 5683, Data),
+    recv_raw_udp_response(Socket).
+
 raw_udp_request(Socket, URI, Req) ->
     ok = send_raw_udp_request(Socket, URI, Req),
     recv_raw_udp_response(Socket).
@@ -1577,6 +1623,12 @@ recv_raw_udp_response(Socket) ->
     {ok, {_Host, _Port, ResponseData}} = gen_udp:recv(Socket, 0, 2000),
     #coap_message{method = {Class, Code}, payload = Payload} = parse_udp_message(ResponseData),
     {Class, Code, Payload}.
+
+raw_connection(Socket, ClientId, MsgId) ->
+    {ok, created, Token} = raw_udp_request(
+        Socket, connection_uri(ClientId), make_req(post), MsgId
+    ),
+    Token.
 
 raw_connection(Socket, ClientId) ->
     {ok, created, Token} = raw_udp_request(Socket, connection_uri(ClientId), make_req(post)),
