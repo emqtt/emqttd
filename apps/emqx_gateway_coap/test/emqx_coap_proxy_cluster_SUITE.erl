@@ -74,7 +74,16 @@ t_udp_downlink_migration_across_nodes(Config) ->
         ?assertEqual({error, timeout}, emqx_coap_SUITE:with_message_response(Channel1, 300)),
         {ok, {?HOST, Port2, NotificationData}} = gen_udp:recv(Sock2, 0, 2000),
         #coap_message{payload = CommittedPayload} =
-            emqx_coap_SUITE:parse_udp_message(NotificationData)
+            emqx_coap_SUITE:parse_udp_message(NotificationData),
+
+        ProxyPid = emqx_coap_SUITE:current_udp_proxy_id(ConnPid),
+        ?assertEqual(Node2, node(ProxyPid)),
+        ok = erpc:call(Node1, esockd_udp_proxy, close, [ProxyPid]),
+        ?retry(
+            50,
+            20,
+            ?assertMatch(#{sockinfo := #{sockstate := closed}}, emqx_gateway_conn:info(ConnPid))
+        )
     after
         _ = catch erpc:call(Node1, emqx_gateway_cm, kick_session, [coap, ClientId]),
         er_coap_channel:close(Channel1),
