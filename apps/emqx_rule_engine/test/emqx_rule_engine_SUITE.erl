@@ -2838,25 +2838,38 @@ t_republish_triggers_other_actions(_Config) ->
     ok.
 
 -doc """
-The republish stack does not stay set after a `republish`: a second message
-from the same publishing process is republished too.
+The republish stack does not stay set after a chain of `republish` actions:
+a second message from the same publishing process goes through the chain too.
+Rule A republishes from `cleared/a` to `cleared/b`, and rule B from `cleared/b`
+to `cleared/c`. The pop after rule B leaves rule A in the stack, and the pop
+after rule A erases the key.
 """.
 t_republish_stack_cleared(_Config) ->
-    ok = create_republish_rule(?TMP_RULEID, <<"cleared/a">>, <<"cleared/b">>),
-    _Client = start_republish_test_client(<<"cleared/b">>),
-    %% Publish from the test process, so that the rule runs in this process.
+    RuleA = <<"t_republish_stack_cleared_a">>,
+    RuleB = <<"t_republish_stack_cleared_b">>,
+    ok = create_republish_rule(RuleA, <<"cleared/a">>, <<"cleared/b">>),
+    ok = create_republish_rule(RuleB, <<"cleared/b">>, <<"cleared/c">>),
+    _Client = start_republish_test_client(<<"cleared/#">>),
+    %% Publish from the test process, so that the rules run in this process.
     _ = emqx_broker:publish(emqx_message:make(<<"cleared/a">>, <<"1">>)),
     ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     _ = emqx_broker:publish(emqx_message:make(<<"cleared/a">>, <<"2">>)),
     ?assertEqual(undefined, erlang:get(?REPUBLISH_STACK_PD_KEY)),
     Received = collect_publishes(1000, 100),
     ?assertEqual(
-        [{<<"cleared/b">>, <<"1">>}, {<<"cleared/b">>, <<"2">>}],
-        Received
+        #{<<"cleared/a">> => 2, <<"cleared/b">> => 2, <<"cleared/c">> => 2},
+        count_by_topic(Received),
+        #{received => Received}
     ),
-    ?assertMatch(
-        #{'actions.total' := 2, 'actions.success' := 2, 'actions.discarded' := 0},
-        get_counters(?TMP_RULEID)
+    lists:foreach(
+        fun(RuleId) ->
+            ?assertMatch(
+                #{'actions.total' := 2, 'actions.success' := 2, 'actions.discarded' := 0},
+                get_counters(RuleId),
+                #{rule_id => RuleId}
+            )
+        end,
+        [RuleA, RuleB]
     ),
     ok.
 
