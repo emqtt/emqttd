@@ -27,7 +27,8 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1
 ]).
 
 -type opts() :: #{
@@ -184,6 +185,30 @@ terminate(Reason, #{clientinfo := ClientInfo, session := Session} = Channel) ->
 
 code_change(_OldVsn, Channel, _Extra) ->
     {ok, Channel}.
+
+%% The channel holds the session of an evicted client, with its pending
+%% messages. `gen_server` writes the state, the last message and the reason to
+%% the log when the process ends with an error. Keep their shape only.
+%% `sys:get_status/1` shows the same reduced state, and `sys:get_state/1` still
+%% returns the full state.
+format_status(Status) ->
+    maps:map(
+        fun
+            (state, Channel) ->
+                emqx_utils_scrub:term(Channel);
+            (message, Message) ->
+                emqx_utils_scrub:term(Message);
+            (reason, {Reason, Stacktrace}) when is_list(Stacktrace) ->
+                {emqx_utils_scrub:term(Reason), emqx_utils_scrub:stacktrace(Stacktrace)};
+            (reason, Reason) ->
+                emqx_utils_scrub:term(Reason);
+            (log, Events) ->
+                [emqx_utils_scrub:term(Event) || Event <- Events];
+            (_Key, Value) ->
+                Value
+        end,
+        Status
+    ).
 
 %%--------------------------------------------------------------------
 %% Internal functions
