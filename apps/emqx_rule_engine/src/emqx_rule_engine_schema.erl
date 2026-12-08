@@ -15,8 +15,8 @@
     roots/0,
     fields/1,
     desc/1,
-    post_config_update/5,
-    propagated_post_config_update/5,
+    post_config_update/6,
+    propagated_post_config_update/6,
     rule_engine_settings/0
 ]).
 
@@ -365,42 +365,14 @@ validate_ssrf_cidrs(Cidrs) ->
             {error, <<"Invalid CIDR prefix length">>}
     end.
 
-post_config_update(
-    [rule_engine, jq_implementation_module],
-    _Req,
-    NewSysConf,
-    _OldSysConf,
-    _AppEnvs
-) ->
-    jq:set_implementation_module(NewSysConf),
+post_config_update(_Path, _Req, _New, _Old, _AppEnvs, #{namespace := Ns}) when is_binary(Ns) ->
     ok;
-post_config_update(
-    [rule_engine, ssrf],
-    _Req,
-    NewSysConf,
-    _OldSysConf,
-    _AppEnvs
-) ->
-    emqx_utils_ssrf:refresh_cache(NewSysConf),
-    ok.
+post_config_update([rule_engine, jq_implementation_module], _Req, New, _Old, _AppEnvs, _Context) ->
+    jq:set_implementation_module(New);
+post_config_update([rule_engine, ssrf], _Req, New, _Old, _AppEnvs, _Context) ->
+    emqx_utils_ssrf:refresh_cache(New).
 
-%% Public REST endpoints (`PUT /api/v5/configs?mode=merge`,
-%% `PUT /api/v5/configs/rule_engine`) update at the parent `[rule_engine]`
-%% path; the framework then propagates into sub-handlers using the
-%% `propagated_post_config_update` callback name. Without these clauses
-%% the SSRF policy cache is never refreshed for runtime toggles via
-%% those endpoints.
-%%
-%% The `undefined` guards skip propagation when the sub-key isn't carried
-%% by the new parent config — e.g. `jq_implementation_module` is hidden
-%% and deprecated, so it never appears in the atomized rule-engine map.
-propagated_post_config_update(
-    [rule_engine, ssrf] = Path, Req, NewSysConf, OldSysConf, AppEnvs
-) when NewSysConf =/= undefined ->
-    post_config_update(Path, Req, NewSysConf, OldSysConf, AppEnvs);
-propagated_post_config_update(
-    [rule_engine, jq_implementation_module] = Path, Req, NewSysConf, OldSysConf, AppEnvs
-) when NewSysConf =/= undefined ->
-    post_config_update(Path, Req, NewSysConf, OldSysConf, AppEnvs);
-propagated_post_config_update(_, _, _, _, _) ->
-    ok.
+propagated_post_config_update(_Path, _Req, undefined, _Old, _AppEnvs, _Context) ->
+    ok;
+propagated_post_config_update(Path, Req, New, Old, AppEnvs, Context) ->
+    post_config_update(Path, Req, New, Old, AppEnvs, Context).
