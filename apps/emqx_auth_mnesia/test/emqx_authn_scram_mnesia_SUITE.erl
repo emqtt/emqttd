@@ -164,7 +164,7 @@ t_authenticate(_Config) ->
 t_authenticate_username_mismatch(_Config) ->
     init_auth(<<"scram-user">>, <<"password">>, sha512),
     Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
-    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+    emqx_authn_test_lib:assert_authn_username_mismatch(<<"scram:built_in_database">>, Callbacks).
 
 t_authenticate_bad_props(_Config) ->
     Algorithm = sha512,
@@ -463,6 +463,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_mnesia:authenticate(
             #{
+                connect_username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFirstMessage,
                 auth_cache => #{}
@@ -480,21 +481,26 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
             }
         ),
 
-    {ok, UserInfo1, ServerFinalMessage} =
-        emqx_authn_scram_mnesia:authenticate(
-            #{
-                auth_method => <<"SCRAM-SHA-512">>,
-                auth_data => ClientFinalMessage,
-                auth_cache => ServerCache
-            },
-            State
-        ),
+    FinalCredential = #{
+        auth_method => <<"SCRAM-SHA-512">>,
+        auth_data => ClientFinalMessage,
+        auth_cache => ServerCache
+    },
+    Mismatch = {error, enhanced_auth_username_mismatch},
+    ?assertEqual(Mismatch, emqx_authn_scram_mnesia:authenticate(FinalCredential, State)),
+    ?assertEqual(
+        Mismatch,
+        emqx_authn_scram_mnesia:authenticate(FinalCredential#{connect_username => <<>>}, State)
+    ),
+    {ok, UserInfo1, ServerFinalMessage} = emqx_authn_scram_mnesia:authenticate(
+        FinalCredential#{connect_username => Username}, State
+    ),
 
     ok = sasl_auth_scram:check_server_final_message(
         ServerFinalMessage, ClientCache#{algorithm => sha512}
     ),
 
-    ?assertMatch(#{is_superuser := ExpectedIsSuperuser, authn_identity := Username}, UserInfo1),
+    ?assertEqual(#{is_superuser => ExpectedIsSuperuser}, UserInfo1),
 
     ok = emqx_authn_scram_mnesia:destroy(State).
 

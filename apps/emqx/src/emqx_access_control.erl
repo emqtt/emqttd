@@ -67,9 +67,11 @@ authenticate(Credential) ->
                     on_authentication_complete(Credential, NotSuperUser, ok),
                     {ok, NotSuperUser};
                 {ok, AuthResult} = OkResult ->
-                    complete_authentication(Credential, AuthResult, OkResult);
+                    on_authentication_complete(Credential, AuthResult, ok),
+                    OkResult;
                 {ok, AuthResult, _AuthData} = OkResult ->
-                    complete_authentication(Credential, AuthResult, OkResult);
+                    on_authentication_complete(Credential, AuthResult, ok),
+                    OkResult;
                 {error, Reason} = Error ->
                     on_authentication_complete(Credential, Reason, error),
                     Error;
@@ -239,24 +241,6 @@ inc_authn_metrics(anonymous) ->
     emqx_metrics:inc('client.auth.anonymous'),
     emqx_metrics:inc('authentication.success.anonymous'),
     emqx_metrics:inc('authentication.success').
-
-complete_authentication(Credential, AuthResult, OkResult) ->
-    case matches_authn_identity(Credential, AuthResult) of
-        true ->
-            on_authentication_complete(Credential, AuthResult, ok),
-            OkResult;
-        false ->
-            Reason = enhanced_auth_username_mismatch,
-            on_authentication_complete(Credential, Reason, error),
-            {error, Reason}
-    end.
-
-%% The CONNECT username is the name on the wire. Credential.username may come from a certificate.
-matches_authn_identity(Credential, #{authn_identity := Identity}) ->
-    Username = maps:get(connect_username, Credential, undefined),
-    is_binary(Identity) andalso Identity =/= <<>> andalso Identity =:= Username;
-matches_authn_identity(_Credential, _AuthResult) ->
-    true.
 
 on_authentication_complete(Credential, Reason, error) ->
     emqx_hooks:run(

@@ -131,7 +131,7 @@ t_authenticate_username_mismatch(_Config) ->
     set_user_handler(<<"scram-user">>, <<"password">>),
     init_auth(),
     Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
-    emqx_authn_test_lib:assert_authn_username_mismatch(Callbacks).
+    emqx_authn_test_lib:assert_authn_username_mismatch(<<"scram:http">>, Callbacks).
 
 t_authenticate_bad_props(_Config) ->
     Username = <<"u">>,
@@ -320,7 +320,7 @@ t_auth_expire(_Config) ->
     timer:sleep(WaitTime),
     ?assertEqual(false, erlang:is_process_alive(Pid)).
 
-t_is_superuser() ->
+t_is_superuser(_Config) ->
     State = init_auth(),
     ok = test_is_superuser(State, false),
     ok = test_is_superuser(State, true),
@@ -337,6 +337,7 @@ test_is_superuser(State, ExpectedIsSuperuser) ->
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_restapi:authenticate(
             #{
+                connect_username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFirstMessage,
                 auth_cache => #{}
@@ -357,6 +358,7 @@ test_is_superuser(State, ExpectedIsSuperuser) ->
     {ok, UserInfo1, ServerFinalMessage} =
         emqx_authn_scram_restapi:authenticate(
             #{
+                connect_username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFinalMessage,
                 auth_cache => ServerCache

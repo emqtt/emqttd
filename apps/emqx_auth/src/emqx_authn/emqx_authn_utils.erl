@@ -23,6 +23,8 @@
 -export([
     create_resource/3,
     update_resource/3,
+    authenticate_scram/5,
+    check_connect_username/3,
     check_password_from_selected_map/3,
     parse_deep/1,
     parse_str/1,
@@ -47,6 +49,41 @@
 %%--------------------------------------------------------------------
 %% APIs
 %%--------------------------------------------------------------------
+
+authenticate_scram(
+    #{auth_method := Method, auth_data := Data, auth_cache := Cache} = Credential,
+    Config,
+    RetrieveFun,
+    OnErrFun,
+    ResultKeys
+) ->
+    Retrieve = fun(Username) ->
+        case RetrieveFun(Username) of
+            {ok, UserInfo} -> {ok, UserInfo#{scram_username => Username}};
+            Error -> Error
+        end
+    end,
+    case
+        emqx_utils_scram:authenticate(Method, Data, Cache, Config, Retrieve, OnErrFun, ResultKeys)
+    of
+        {ok, _, _} = Success ->
+            check_connect_username(Credential, maps:get(scram_username, Cache, undefined), Success);
+        Other ->
+            Other
+    end;
+authenticate_scram(_Credential, _Config, _RetrieveFun, _OnErrFun, _ResultKeys) ->
+    ignore.
+
+-spec check_connect_username(map(), binary() | undefined, Success) ->
+    Success | {error, enhanced_auth_username_mismatch}
+when
+    Success :: {ok, map(), binary()}.
+check_connect_username(#{connect_username := Name}, Name, Success) when
+    is_binary(Name), Name =/= <<>>
+->
+    Success;
+check_connect_username(_Credential, _Name, _Success) ->
+    {error, enhanced_auth_username_mismatch}.
 
 create_resource(ResourceId, Module, Config) ->
     Result = emqx_resource:create_local(
