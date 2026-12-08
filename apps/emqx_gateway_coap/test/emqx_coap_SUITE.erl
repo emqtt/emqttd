@@ -1134,6 +1134,37 @@ t_create_connection_duplicate_is_per_source(_) ->
         gen_udp:close(SockA)
     end.
 
+%% A client sends a publish request from one address and sends it again with the
+%% same message ID from a new address.  The gateway answers the second request
+%% from its cache, moves the downlink to the new address and publishes once.
+t_retransmission_from_new_source_answered_from_cache(_) ->
+    ClientId = <<"retransmit_new_source">>,
+    Topic = <<"coap/retransmit_new_source">>,
+    {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, SockA2} = gen_udp:open(0, [binary, {active, false}]),
+    ok = emqx:subscribe(Topic),
+    try
+        Token = raw_connection(SockA, ClientId, 16#5A10),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+        ProxyA = current_udp_proxy_id(Pid),
+        PubURI = client_uri(pubsub_uri(binary_to_list(Topic)), ClientId, Token),
+        Pub = encode_udp_request(PubURI, make_req(post, <<"once">>), 16#5A11, <<"pub">>),
+
+        ok = gen_udp:send(SockA, {127, 0, 0, 1}, 5683, Pub),
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(SockA)),
+        ok = gen_udp:send(SockA2, {127, 0, 0, 1}, 5683, Pub),
+        ?assertMatch({ok, changed, _}, recv_raw_udp_response(SockA2)),
+        ?assertNotEqual(ProxyA, current_udp_proxy_id(Pid)),
+
+        ?assertMatch(#message{payload = <<"once">>}, receive_deliver(2000)),
+        ?assertEqual({error, timeout}, receive_deliver(500))
+    after
+        _ = emqx:unsubscribe(Topic),
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        gen_udp:close(SockA2),
+        gen_udp:close(SockA)
+    end.
+
 %% A client publishes from one address, moves to a second address with its token
 %% and publishes from there.  Each address then sends its publish request again
 %% with the same message ID.  The gateway publishes each payload once.
