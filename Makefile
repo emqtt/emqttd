@@ -13,7 +13,7 @@ include env.sh
 
 # Dashboard version
 # from https://github.com/emqx/emqx-dashboard5
-export EMQX_DASHBOARD_VERSION ?= 2.2.3
+export EMQX_DASHBOARD_VERSION ?= 2.2.4-beta.1
 
 .PHONY: print-dashboard-version
 print-dashboard-version:
