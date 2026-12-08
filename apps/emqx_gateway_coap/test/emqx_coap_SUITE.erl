@@ -1076,6 +1076,61 @@ t_refused_request_for_other_client_keeps_downlink(_) ->
         er_coap_udp_socket:close(Sock1)
     end.
 
+%% A request is a duplicate only when it repeats the message ID of an earlier
+%% request from the same source address.  The gateway does not answer a
+%% create-connection request from another address with the answer to a connected
+%% client's request, also when the message ID is the same.  A retransmission from
+%% the client's own address gets the earlier answer.
+t_create_connection_duplicate_is_per_source(_) ->
+    ClientId = <<"dup_per_source">>,
+    {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, SockB} = gen_udp:open(0, [binary, {active, false}]),
+    MsgId = 16#5A5A,
+    ConnectA = encode_udp_request(connection_uri(ClientId), make_req(post), MsgId, <<"tokA">>),
+    ConnectB = encode_udp_request(
+        compose_uri(?MQTT_PREFIX ++ "/connection", #{"clientid" => ClientId}, false),
+        make_req(post),
+        MsgId,
+        <<"tokA">>
+    ),
+    try
+        ok = gen_udp:send(SockA, {127, 0, 0, 1}, 5683, ConnectA),
+        {ok, created, Token} = recv_raw_udp_response(SockA),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+        ProxyA = current_udp_proxy_id(Pid),
+
+        ok = gen_udp:send(SockB, {127, 0, 0, 1}, 5683, ConnectB),
+        case gen_udp:recv(SockB, 0, 1000) of
+            {error, timeout} ->
+                ok;
+            {ok, {_, _, Data}} ->
+                #coap_message{method = Method, payload = Payload} = parse_udp_message(Data),
+                ?assertNotEqual({ok, created}, Method),
+                ?assertEqual(nomatch, binary:match(Payload, Token))
+        end,
+        ?assertEqual([Pid], emqx_gateway_cm_registry:lookup_channels(coap, ClientId)),
+        ?assertEqual(ProxyA, current_udp_proxy_id(Pid)),
+
+        ok = gen_udp:send(SockA, {127, 0, 0, 1}, 5683, ConnectA),
+        ?assertEqual({ok, created, Token}, recv_raw_udp_response(SockA)),
+        ?assertMatch(
+            {ok, changed, _},
+            raw_udp_request(
+                SockA,
+                client_uri(pubsub_uri("coap/dup_per_source"), ClientId, Token),
+                make_req(post, <<"x">>)
+            )
+        ),
+        ?assertMatch(
+            {ok, deleted, _},
+            raw_udp_request(SockA, connection_uri(ClientId, Token), make_req(delete))
+        )
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        gen_udp:close(SockB),
+        gen_udp:close(SockA)
+    end.
+
 %% A UDP source serves one client at a time.  A second client that connects from a
 %% source whose first client is still connected is refused and does not share the
 %% proxy of that client.  Once the first client has closed its connection, the same
@@ -1505,6 +1560,14 @@ send_raw_udp_request(Socket, URI, #coap_message{options = Opts} = Req) ->
     },
     Data = er_coap_message_parser:encode(Req2),
     gen_udp:send(Socket, {127, 0, 0, 1}, 5683, Data).
+
+encode_udp_request(URI, #coap_message{options = Opts} = Req, MsgId, Token) ->
+    {_, _, Path, Query} = er_coap_client:resolve_uri(URI),
+    er_coap_message_parser:encode(Req#coap_message{
+        id = MsgId,
+        token = Token,
+        options = [{uri_path, Path}, {uri_query, Query} | Opts]
+    }).
 
 raw_udp_request(Socket, URI, Req) ->
     ok = send_raw_udp_request(Socket, URI, Req),
