@@ -1374,11 +1374,21 @@ listeners(["enable", ListenerId, Enable0]) ->
             ])
     end;
 listeners(["monitor", ListenerId, "--abort"]) ->
-    monitor_reply(emqx_listeners:abort_monitor_access(ListenerId), aborted);
+    case emqx_listeners:abort_monitor_access(ListenerId) of
+        {ok, File} ->
+            emqx_ctl:print("Aborted, wrote the counts so far to ~ts~n", [File]);
+        {error, Reason} = Error ->
+            print_monitor_error(Reason, ListenerId),
+            Error
+    end;
 listeners(["monitor", ListenerId, Duration | Opts]) ->
-    monitor_reply(listeners_monitor(ListenerId, Duration, Opts), running);
-listeners(["monitor" | _]) ->
-    monitor_reply({error, invalid_arguments}, running);
+    case listeners_monitor(ListenerId, Duration, Opts) of
+        {ok, File} ->
+            emqx_ctl:print("Started, will write ~ts in ~ts~n", [File, Duration]);
+        {error, Reason} = Error ->
+            print_monitor_error(Reason, ListenerId),
+            Error
+    end;
 listeners(_) ->
     emqx_ctl:usage([
         {"listeners", "List listeners"},
@@ -1391,12 +1401,10 @@ listeners(_) ->
             "or refuses, by client IP, for Duration (1s to 1h, e.g. 30s), and return.\n"
             "When the time is up, write the top N IPs (default 20) as JSON to a new\n"
             "file on this node. Restarts the listener's acceptors, which resets\n"
-            "connections held in its tarpit. Prints {\"result\":\"running\"} when\n"
-            "started, or {\"result\":\"<reason>\"}."},
+            "connections held in its tarpit."},
         {"listeners monitor <Identifier> --abort",
             "Stop the counting on the listener early, and write the counts so far\n"
-            "to its file.\n"
-            "Prints {\"result\":\"aborted\"}, or {\"result\":\"<reason>\"}."}
+            "to its file."}
     ]).
 
 listeners_monitor(ListenerId, Duration, Opts) ->
@@ -1415,7 +1423,7 @@ listeners_monitor(ListenerId, Duration, Opts) ->
 start_monitor(ListenerId, DurationMs, Done, File) ->
     case emqx_listeners:start_monitor_access(ListenerId, DurationMs, Done) of
         ok ->
-            ok;
+            {ok, File};
         {error, _} = Error ->
             _ = file:delete(File),
             Error
@@ -1423,7 +1431,8 @@ start_monitor(ListenerId, DurationMs, Done, File) ->
 
 -doc """
 Write the counts of `listeners monitor` to its file, when the time is up or on
-abort. Return the error when the write fails: `--abort` prints it.
+abort. Return `{ok, File}`, or the error when the write fails: `--abort`
+prints it.
 """.
 listeners_monitor_done(Summary, File, Info, Top) ->
     #{totals := Totals, peers := Peers, aborted := Aborted} = Summary,
@@ -1438,7 +1447,7 @@ listeners_monitor_done(Summary, File, Info, Top) ->
     ),
     case write_monitor_file(File, [Json, $\n], []) of
         ok ->
-            ok;
+            {ok, File};
         {error, {file, Reason, _}} = Error ->
             log_monitor_file_error(File, Reason),
             Error
@@ -1453,39 +1462,56 @@ write_monitor_file(File, Data, Modes) ->
         {error, Reason} -> {error, {file, Reason, File}}
     end.
 
-%% Scripts read the result, so it is JSON also on errors.
-monitor_reply(ok, Result) ->
-    print_monitor_result(Result),
-    ok;
-monitor_reply({error, Reason} = Error, _Result) ->
-    print_monitor_result(monitor_error_code(Reason)),
-    Error.
+print_monitor_error({invalid_duration, Duration}, _ListenerId) ->
+    emqx_ctl:print("Invalid duration: ~ts, expected 1s to 1h, e.g. 30s~n", [Duration]);
+print_monitor_error({invalid_options, Opts}, _ListenerId) ->
+    Expected = "expected --out <Path> [--top <N>], N > 0",
+    emqx_ctl:print("Invalid options: ~ts, ~ts~n", [format_monitor_opts(Opts), Expected]);
+print_monitor_error({file, eexist, File}, _ListenerId) ->
+    emqx_ctl:print("File already exists: ~ts~n", [File]);
+print_monitor_error({file, Reason, File}, _ListenerId) ->
+    emqx_ctl:print("Cannot write ~ts: ~ts~n", [File, file:format_error(Reason)]);
+print_monitor_error({invalid_listener_id, _}, ListenerId) ->
+    emqx_ctl:print("Invalid listener: ~0p~n", [ListenerId]);
+print_monitor_error(not_found, ListenerId) ->
+    emqx_ctl:print("Listener not found: ~0p~n", [ListenerId]);
+print_monitor_error(not_support, ListenerId) ->
+    emqx_ctl:print("Not a TCP or SSL listener: ~0p~n", [ListenerId]);
+print_monitor_error(not_running, ListenerId) ->
+    emqx_ctl:print("Listener not running: ~0p~n", [ListenerId]);
+print_monitor_error(already_monitoring, ListenerId) ->
+    emqx_ctl:print("Listener already monitored: ~0p~n", [ListenerId]);
+print_monitor_error(not_monitoring, ListenerId) ->
+    emqx_ctl:print("Listener not monitored: ~0p~n", [ListenerId]);
+print_monitor_error(Reason, ListenerId) ->
+    emqx_ctl:print("Failed to monitor ~ts: ~0p~n", [ListenerId, Reason]).
 
-print_monitor_result(Result) ->
-    emqx_ctl:print("~ts~n", [emqx_utils_json:encode(#{result => Result})]).
-
-monitor_error_code({file, Reason, _File}) -> emqx_utils:format("file_~0p", [Reason]);
-monitor_error_code({invalid_listener_id, _}) -> invalid_listener_id;
-monitor_error_code(Reason) when is_atom(Reason) -> Reason;
-monitor_error_code(Reason) -> emqx_utils:format(Reason).
+format_monitor_opts([]) -> "none";
+format_monitor_opts(Opts) -> lists:join(" ", Opts).
 
 parse_monitor_duration(Duration) ->
     case emqx_schema:to_duration_ms(Duration) of
         {ok, Ms} when Ms >= 1000, Ms =< 3600_000 -> {ok, Ms};
-        _ -> {error, invalid_duration}
+        _ -> {error, {invalid_duration, Duration}}
     end.
 
-parse_monitor_opts([], #{out := _} = Acc) ->
+parse_monitor_opts(Opts, Acc) ->
+    case parse_monitor_opts1(Opts, Acc) of
+        {ok, _} = Ok -> Ok;
+        error -> {error, {invalid_options, Opts}}
+    end.
+
+parse_monitor_opts1([], #{out := _} = Acc) ->
     {ok, Acc};
-parse_monitor_opts(["--out", Out | More], Acc) when Out =/= "" ->
-    parse_monitor_opts(More, Acc#{out => Out});
-parse_monitor_opts(["--top", N | More], Acc) ->
+parse_monitor_opts1(["--out", Out | More], Acc) when Out =/= "" ->
+    parse_monitor_opts1(More, Acc#{out => Out});
+parse_monitor_opts1(["--top", N | More], Acc) ->
     case string:to_integer(N) of
-        {Top, ""} when Top > 0 -> parse_monitor_opts(More, Acc#{top => Top});
-        _ -> {error, invalid_options}
+        {Top, ""} when Top > 0 -> parse_monitor_opts1(More, Acc#{top => Top});
+        _ -> error
     end;
-parse_monitor_opts(_, _Acc) ->
-    {error, invalid_options}.
+parse_monitor_opts1(_, _Acc) ->
+    error.
 
 monitor_peer_json({IP, Counts}) ->
     Counts#{

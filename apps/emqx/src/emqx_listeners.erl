@@ -92,7 +92,7 @@
     aborted := boolean()
 }.
 %% `{F, Args}': called as `apply(F, [monitor_access_summary() | Args])'.
-%% Return `ok' or `{error, Reason}': an abort returns it.
+%% Return `ok', `{ok, Term}' or `{error, Reason}': an abort returns it.
 -type monitor_access_done() :: {fun(), [term()]}.
 
 -export_type([monitor_access_summary/0, monitor_access_done/0]).
@@ -314,7 +314,7 @@ Return what its `Done` callback returns for the counts so far. Return
 `{error, not_monitoring}` when no counting runs, also when its time was up
 before the abort.
 """.
--spec abort_monitor_access(listener_id() | string()) -> ok | {error, term()}.
+-spec abort_monitor_access(listener_id() | string()) -> ok | {ok, term()} | {error, term()}.
 abort_monitor_access(Id) ->
     maybe
         {ok, ESockdRef} ?= esockd_listener_ref(Id),
@@ -426,6 +426,7 @@ reply_abort({aborted, From, Ref}, Result) ->
 
 monitor_access_done({F, Args}, Result) ->
     try apply(F, [Result | Args]) of
+        {ok, _} = Ok -> Ok;
         {error, _} = Error -> Error;
         _ -> ok
     catch
