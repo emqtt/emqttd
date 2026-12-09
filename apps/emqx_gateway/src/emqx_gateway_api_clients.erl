@@ -294,6 +294,7 @@ lookup_topic(GwName, ClientId, Topic) ->
 
 parse_lookup_topic(Topic) ->
     try emqx_topic:parse(Topic) of
+        {_ParsedTopic, #{is_exclusive := true}} -> error;
         {ParsedTopic, _} -> {ok, ParsedTopic}
     catch
         error:_ -> error

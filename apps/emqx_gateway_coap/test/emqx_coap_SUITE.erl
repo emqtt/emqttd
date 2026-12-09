@@ -3032,7 +3032,8 @@ t_observe_shared_subscription_invalid_opts(_) ->
         {"$share/g1/$queue/t", ""},
         {"$queue/$share/g1/t", ""},
         {"$queue/", ""},
-        {"$exclusive/", ""}
+        {"$exclusive/", ""},
+        {"$exclusive/qa/coap/shared", ""}
     ],
     Action = fun({Topic, ExtraQuery}, Channel, Token) ->
         URI = pubsub_uri(Topic, Token) ++ ExtraQuery,
@@ -3080,6 +3081,152 @@ t_clients_shared_subscription_api_with_mountpoint(_) ->
     after
         _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
         update_coap_with_mountpoint(<<>>)
+    end.
+
+-doc """
+CoAP Observe and the client subscription REST API reject `$exclusive/<topic>`
+filters and do not subscribe to the inner topic or clear an existing MQTT
+exclusive reservation.
+""".
+t_observe_exclusive_subscription_preserves_mqtt_owner(_) ->
+    InnerTopic = <<"qa/coap/excl">>,
+    ExclFilter = "$exclusive/qa/coap/excl",
+    allow = emqx_exclusive_subscription:check_subscribe(
+        #{clientid => <<"mqtt-owner">>}, InnerTopic
+    ),
+    ?assertEqual(<<"mqtt-owner">>, emqx_exclusive_subscription:dirty_lookup_clientid(InnerTopic)),
+    try
+        with_connection(fun(Channel, Token) ->
+            URI = pubsub_uri(ExclFilter, Token),
+            ?assertMatch(
+                {error, bad_request, _},
+                do_request(Channel, URI, make_req(get, <<>>, [{observe, 0}]))
+            ),
+            UnReq = (make_req(get, <<>>, [{observe, 1}]))#coap_message{token = <<"excl">>},
+            ?assertMatch({error, bad_request, _}, do_message_request(Channel, URI, UnReq)),
+
+            Path = "/gateways/coap/clients/client1/subscriptions",
+            ExclSubReq = #{
+                topic => <<"$exclusive/qa/coap/excl">>,
+                qos => 0,
+                nl => 0,
+                rap => 0,
+                rh => 0
+            },
+            ?assertMatch({400, _}, request(post, Path, ExclSubReq)),
+
+            PlainSubReq = ExclSubReq#{topic => InnerTopic},
+            ?assertMatch({201, #{topic := InnerTopic}}, request(post, Path, PlainSubReq)),
+            ?assertMatch(
+                {404, _},
+                request(delete, Path ++ "/%24exclusive%2Fqa%2Fcoap%2Fexcl")
+            ),
+            ?assertMatch({204, _}, request(delete, Path ++ "/qa%2Fcoap%2Fexcl")),
+            ?assertEqual(
+                <<"mqtt-owner">>,
+                emqx_exclusive_subscription:dirty_lookup_clientid(InnerTopic)
+            ),
+            true
+        end),
+        ?assertEqual(
+            <<"mqtt-owner">>,
+            emqx_exclusive_subscription:dirty_lookup_clientid(InnerTopic)
+        )
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        ok = emqx_exclusive_subscription:unsubscribe(InnerTopic, #{is_exclusive => true})
+    end.
+
+-doc """
+With `broker.shared_dispatch_ack_enabled` enabled, CoAP shared subscriptions
+acknowledge immediate QoS 1/2 deliveries, negatively acknowledge dispatches
+under CON backpressure or missing observations so healthy group members receive
+them, and queue retry deliveries when all group members are backpressured.
+""".
+t_observe_shared_subscription_dispatch_ack(_) ->
+    OldAckEnabled = emqx:get_config([broker, shared_dispatch_ack_enabled], false),
+    ok = emqx_config:put([broker, shared_dispatch_ack_enabled], true),
+    {ok, Sock1, Channel1} = er_coap_udp_socket:connect({127, 0, 0, 1}, 5683),
+    {ok, Sock2, Channel2} = er_coap_udp_socket:connect({127, 0, 0, 1}, 5683),
+    try
+        with_notify_type(qos, fun() ->
+            Token1 = connection_for_client(Channel1, <<"client1">>),
+            Token2 = connection_for_client(Channel2, <<"client2">>),
+            SharedFilter = "$share/g1/qa/coap/ack",
+            PubTopic = <<"qa/coap/ack">>,
+            URI1 = client_pubsub_uri(SharedFilter, <<"client1">>, Token1) ++ "&qos=2",
+            URI2 = client_pubsub_uri(SharedFilter, <<"client2">>, Token2) ++ "&qos=2",
+            {ok, content, ObsReply1} =
+                do_observe_request(Channel1, URI1, make_req(get, <<>>, [{observe, 0}])),
+            {ok, content, ObsReply2} =
+                do_observe_request(Channel2, URI2, make_req(get, <<>>, [{observe, 0}])),
+            ObsToken1 = ObsReply1#coap_message.token,
+            ObsToken2 = ObsReply2#coap_message.token,
+
+            %% Missing observation negatively acknowledges QoS 2 dispatch instead of hanging.
+            [Pid1] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+            [Pid2] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client2">>),
+            UnmatchedMsg = emqx_message:make(<<"pub">>, ?QOS_2, <<"qa/coap/unmatched">>, <<"x">>),
+            ?assertEqual(
+                {error, dropped},
+                emqx_shared_sub:do_dispatch_with_ack(
+                    Pid1, <<"g1">>, <<"qa/coap/unmatched">>, UnmatchedMsg
+                )
+            ),
+
+            %% Stall client1 with one unacknowledged CON notification while keeping client2 idle.
+            StalledNotify1 = stall_client1_con_observe(
+                PubTopic, Channel1, ObsToken1, Channel2, Pid2, ObsToken2, 1
+            ),
+            wait_observe_inflight(Pid1, 1),
+            wait_observe_inflight(Pid2, 0),
+
+            %% Under CON backpressure on client1, QoS 1/2 shared dispatches fail over to client2.
+            FailoverCases = [
+                {?QOS_1, <<"failover-q1-1">>},
+                {?QOS_2, <<"failover-q2-2">>},
+                {?QOS_1, <<"failover-q1-3">>},
+                {?QOS_2, <<"failover-q2-4">>}
+            ],
+            lists:foreach(
+                fun({QoS, Payload}) ->
+                    publish(PubTopic, QoS, Payload),
+                    Notify2 = assert_notify(Channel2, con, Payload),
+                    ?assertEqual(ObsToken2, Notify2#coap_message.token),
+                    ack_if_con(Channel2, Notify2),
+                    wait_observe_inflight(Pid2, 0)
+                end,
+                FailoverCases
+            ),
+            ?assertMatch(
+                {200, #{mqueue_len := 0}},
+                request(get, "/gateways/coap/clients/client1")
+            ),
+
+            %% Stall client2 as well, then verify all-backpressured QoS 2 retry queues and drains.
+            publish(PubTopic, ?QOS_1, <<"stall-c2">>),
+            StalledNotify2 = assert_notify(Channel2, con, <<"stall-c2">>),
+            ?assertEqual(ObsToken2, StalledNotify2#coap_message.token),
+
+            publish(PubTopic, ?QOS_2, <<"queued-retry">>),
+            ?assertEqual({error, timeout}, with_message_response(Channel1, 150)),
+            ?assertEqual({error, timeout}, with_message_response(Channel2, 150)),
+
+            ack_if_con(Channel1, StalledNotify1),
+            ack_if_con(Channel2, StalledNotify2),
+            {_Recipient, DrainedNotify} = recv_one_shared_con_notify(
+                Channel1, ObsToken1, Channel2, ObsToken2, <<"queued-retry">>
+            ),
+            ack_if_con_for(DrainedNotify, Channel1, ObsToken1, Channel2)
+        end)
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client2">>),
+        er_coap_channel:close(Channel1),
+        er_coap_udp_socket:close(Sock1),
+        er_coap_channel:close(Channel2),
+        er_coap_udp_socket:close(Sock2),
+        ok = emqx_config:put([broker, shared_dispatch_ack_enabled], OldAckEnabled)
     end.
 
 t_on_offline_event(_) ->
@@ -3819,6 +3966,55 @@ recv_one_shared_notify(Channel1, ObsToken1, Channel2, ObsToken2, Payload) ->
         Other ->
             ct:fail({unexpected_shared_delivery, Payload, Other})
     end.
+
+stall_client1_con_observe(
+    _Topic, _Channel1, _ObsToken1, _Channel2, _Pid2, _ObsToken2, N
+) when N > 10 ->
+    ct:fail(client1_never_picked_for_initial_con_notify);
+stall_client1_con_observe(Topic, Channel1, ObsToken1, Channel2, Pid2, ObsToken2, N) ->
+    Payload = iolist_to_binary(["init-con-", integer_to_list(N)]),
+    QoS =
+        case N rem 2 of
+            1 -> ?QOS_2;
+            0 -> ?QOS_1
+        end,
+    publish(Topic, QoS, Payload),
+    case recv_one_shared_con_notify(Channel1, ObsToken1, Channel2, ObsToken2, Payload) of
+        {client1, Notify1} ->
+            Notify1;
+        {client2, Notify2} ->
+            ack_if_con(Channel2, Notify2),
+            wait_observe_inflight(Pid2, 0),
+            stall_client1_con_observe(
+                Topic, Channel1, ObsToken1, Channel2, Pid2, ObsToken2, N + 1
+            )
+    end.
+
+wait_observe_inflight(Pid, Expected) ->
+    ?retry(
+        50,
+        10,
+        ?assertEqual(Expected, proplists:get_value(inflight_cnt, emqx_gateway_conn:stats(Pid)))
+    ).
+
+recv_one_shared_con_notify(Channel1, ObsToken1, Channel2, ObsToken2, Payload) ->
+    case {with_message_response(Channel1, 300), with_message_response(Channel2, 300)} of
+        {{ok, content, Notify1 = #coap_message{type = con}}, {error, timeout}} ->
+            ?assertEqual(ObsToken1, Notify1#coap_message.token),
+            ?assertEqual(Payload, notify_payload(Notify1)),
+            {client1, Notify1};
+        {{error, timeout}, {ok, content, Notify2 = #coap_message{type = con}}} ->
+            ?assertEqual(ObsToken2, Notify2#coap_message.token),
+            ?assertEqual(Payload, notify_payload(Notify2)),
+            {client2, Notify2};
+        Other ->
+            ct:fail({unexpected_shared_con_delivery, Payload, Other})
+    end.
+
+ack_if_con_for(#coap_message{token = ObsToken1} = Notify, Channel1, ObsToken1, _Channel2) ->
+    ack_if_con(Channel1, Notify);
+ack_if_con_for(Notify, _Channel1, _ObsToken1, Channel2) ->
+    ack_if_con(Channel2, Notify).
 
 make_req(Method) ->
     make_req(Method, <<>>).

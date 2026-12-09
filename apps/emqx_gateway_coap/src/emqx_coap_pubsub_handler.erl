@@ -177,9 +177,13 @@ apply_publish_opts(Opts, MQTTMsg) ->
     {ok, {observe_topic(), map()}} | error.
 parse_topic_filter(Topic, SubOpts) ->
     try
-        {ParsedTopic, ParsedSubOpts} = emqx_topic:parse(Topic, SubOpts),
-        true = emqx_topic:validate(ParsedTopic),
-        {ok, {ParsedTopic, ParsedSubOpts}}
+        case emqx_topic:parse(Topic, SubOpts) of
+            {_ParsedTopic, #{is_exclusive := true}} ->
+                error;
+            {ParsedTopic, ParsedSubOpts} ->
+                true = emqx_topic:validate(ParsedTopic),
+                {ok, {ParsedTopic, ParsedSubOpts}}
+        end
     catch
         error:_ -> error
     end.
