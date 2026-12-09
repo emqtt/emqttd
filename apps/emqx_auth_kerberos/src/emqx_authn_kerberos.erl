@@ -107,7 +107,7 @@ auth_begin(SaslConn, ClientToken, Credential) ->
             {continue, ServerToken, #{sasl_conn => SaslConn}};
         {ok, {sasl_ok, ServerToken, Username}} ->
             sasl_auth:server_done(SaslConn),
-            emqx_authn_utils:check_connect_username(Credential, Username, {ok, #{}, ServerToken});
+            emqx_authn_utils:check_authn_username(Credential, Username, {ok, #{}, ServerToken});
         Reason ->
             ?TRACE_AUTHN_PROVIDER("sasl_kerberos_start_failed", #{
                 reason => Reason,
@@ -123,7 +123,7 @@ auth_continue(SaslConn, ClientToken, Credential) ->
             {continue, ServerToken, #{sasl_conn => SaslConn}};
         {ok, {sasl_ok, ServerToken, Username}} ->
             sasl_auth:server_done(SaslConn),
-            emqx_authn_utils:check_connect_username(Credential, Username, {ok, #{}, ServerToken});
+            emqx_authn_utils:check_authn_username(Credential, Username, {ok, #{}, ServerToken});
         Reason ->
             ?TRACE_AUTHN_PROVIDER("sasl_kerberos_step_failed", #{
                 reason => Reason,

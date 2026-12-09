@@ -13,7 +13,7 @@
     init_state/2,
     cleanup_resource_config/2,
     authenticate_scram/5,
-    check_connect_username/3,
+    check_authn_username/3,
     check_password_from_selected_map/3,
     parse_deep/1,
     parse_str/1,
@@ -57,22 +57,22 @@ authenticate_scram(
         emqx_utils_scram:authenticate(Method, Data, Cache, Config, Retrieve, OnErrFun, ResultKeys)
     of
         {ok, _, _} = Success ->
-            check_connect_username(Credential, maps:get(scram_username, Cache, undefined), Success);
+            check_authn_username(Credential, maps:get(scram_username, Cache, undefined), Success);
         Other ->
             Other
     end;
 authenticate_scram(_Credential, _Config, _RetrieveFun, _OnErrFun, _ResultKeys) ->
     ignore.
 
--spec check_connect_username(map(), binary() | undefined, Success) ->
+-spec check_authn_username(map(), binary() | undefined, Success) ->
     Success | {error, enhanced_auth_username_mismatch}
 when
     Success :: {ok, map(), binary()}.
-check_connect_username(#{connect_username := Name}, Name, Success) when
+check_authn_username(#{username := Name}, Name, Success) when
     is_binary(Name), Name =/= <<>>
 ->
     Success;
-check_connect_username(_Credential, _Name, _Success) ->
+check_authn_username(_Credential, _Name, _Success) ->
     {error, enhanced_auth_username_mismatch}.
 
 create_resource(Module, ResourceConfig, #{resource_id := ResourceId} = State, Mechanism, Backend) ->

@@ -2491,11 +2491,9 @@ authentication_pipeline(Credential, Channel) ->
     ).
 
 do_authenticate(
-    #{auth_method := AuthMethod} = Credential0,
-    #channel{conninfo = ConnInfo, clientinfo = ClientInfo} = Channel
+    #{auth_method := AuthMethod} = Credential,
+    #channel{clientinfo = ClientInfo} = Channel
 ) ->
-    %% The session username may have been mapped from the client certificate.
-    Credential = Credential0#{connect_username => maps:get(username, ConnInfo, undefined)},
     Properties = #{'Authentication-Method' => AuthMethod},
     case emqx_access_control:authenticate(Credential) of
         {ok, AuthResult} ->
