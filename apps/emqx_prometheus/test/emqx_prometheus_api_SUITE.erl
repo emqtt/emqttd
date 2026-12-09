@@ -525,7 +525,8 @@ t_listener_accept_result(_Config) ->
         <<"closed_rate_limited">>,
         <<"closed_early">>,
         <<"closed_forbidden">>,
-        <<"closed_other_reasons">>
+        <<"closed_other_reasons">>,
+        <<"closed_rate_limited_tarpit">>
     ]),
     NodeLabel = iolist_to_binary(["node=\"", atom_to_binary(node()), "\","]),
     lists:foreach(
