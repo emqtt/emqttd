@@ -1,0 +1,125 @@
+name: Memory per connection
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Candidate emqx/emqx-enterprise image tag
+        required: true
+      baseline:
+        description: Baseline emqx/emqx-enterprise image tag
+        required: true
+      scenarios:
+        description: Comma-separated scenarios or all
+        default: all
+        required: true
+      runs:
+        description: Paired runs per scenario (3 to 9)
+        default: '3'
+        required: true
+  schedule:
+    - cron: '37 1 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      scenarios: ${{ steps.inputs.outputs.scenarios }}
+      candidate: ${{ steps.inputs.outputs.candidate }}
+      baseline: ${{ steps.inputs.outputs.baseline }}
+      runs: ${{ steps.inputs.outputs.runs }}
+    steps:
+      - id: inputs
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          BASELINE: ${{ inputs.baseline }}
+          SCENARIOS: ${{ inputs.scenarios || 'all' }}
+          RUNS: ${{ inputs.runs || '3' }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import urllib.request
+
+          scenarios = ["idle-tcp", "idle-tls13", "busy-tls13", "sparse-echo"]
+          requested = os.environ["SCENARIOS"]
+          matrix = scenarios if requested == "all" else [s.strip() for s in requested.split(",")]
+          if len(set(matrix)) != len(matrix) or any(s not in scenarios for s in matrix):
+              raise SystemExit("Expected distinct scenario names or all")
+          runs = os.environ["RUNS"]
+          if not re.fullmatch("[3-9]", runs):
+              raise SystemExit("Expected 3 to 9 runs")
+
+          candidate, baseline = os.environ["CANDIDATE"], os.environ["BASELINE"]
+          if os.environ["GITHUB_EVENT_NAME"] == "schedule":
+              # Follow one v6 line and consider only image tags already published on Docker Hub.
+              url = "https://hub.docker.com/v2/repositories/emqx/emqx-enterprise/tags?name=6.0.&page_size=100"
+              ga, rc = {}, {}
+              while url:
+                  with urllib.request.urlopen(url, timeout=30) as response:
+                      page = json.load(response)
+                  for item in page["results"]:
+                      name = item["name"]
+                      match = re.fullmatch(r"6\.0\.(\d+)(?:-rc\.(\d+))?", name)
+                      if match:
+                          patch, number = match.groups()
+                          if number is None:
+                              ga[int(patch)] = name
+                          else:
+                              rc[int(patch), int(number)] = name
+                  url = page["next"]
+              candidate, baseline = rc[max(rc)], ga[max(ga)]
+          for tag in (candidate, baseline):
+              if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", tag):
+                  raise SystemExit("Expected a published Docker image tag")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"candidate={candidate}\nbaseline={baseline}\nruns={runs}", file=out)
+              print(f"scenarios={json.dumps(matrix)}", file=out)
+
+  benchmark:
+    needs: select
+    runs-on: ${{ github.repository_owner == 'emqx' && 'aws-ubuntu22.04-amd64' || 'ubuntu-22.04' }}
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        scenario: ${{ fromJSON(needs.select.outputs.scenarios) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # mem-per-conn-limits.json records the 6.3.3 A/A measurement for each scenario.
+      # Fail above max(3%, 3 × measured noise) when run ranges do not overlap.
+      - name: Measure both brokers
+        env:
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+          BASELINE: ${{ needs.select.outputs.baseline }}
+          SCENARIO: ${{ matrix.scenario }}
+          RUNS: ${{ needs.select.outputs.runs }}
+        run: |
+          echo "Runner has $(nproc) CPUs and $(free -g | awk '/^Mem:/ {print $2}') GiB RAM." >> "$GITHUB_STEP_SUMMARY"
+          connections=10000
+          if [[ $SCENARIO == sparse-echo ]]; then connections=5000; fi
+          for tag in "$CANDIDATE" "$BASELINE"; do docker pull "emqx/emqx-enterprise:$tag"; done
+          scripts/perf/mem-per-conn.sh "emqx/emqx-enterprise:$CANDIDATE" "emqx/emqx-enterprise:$BASELINE" \
+            "$SCENARIO" "$connections" "$RUNS" "$RUNNER_TEMP/mem-per-conn"
+      - name: Write comparison to the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/mem-per-conn/summary.md" ]]; then
+            cat "$RUNNER_TEMP/mem-per-conn/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The benchmark did not complete." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mem-per-conn-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/mem-per-conn
