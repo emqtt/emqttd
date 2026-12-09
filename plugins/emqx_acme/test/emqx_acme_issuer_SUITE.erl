@@ -7,6 +7,8 @@
 
 all() ->
     [
+        t_acme_tls_trust,
+        t_acme_tls_empty_trust,
         t_pre_state_bundle_empty,
         t_pre_state_bundle_in_use,
         t_pre_state_treats_partial_bundle_as_empty,
@@ -339,3 +341,78 @@ unique_tmp_path(Tag) ->
         [Tag, A, B, C]
     ),
     filename:join("/tmp", lists:flatten(Name)).
+
+-doc "Use the node trust bundle for ACME HTTPS and issued chain validation.".
+t_acme_tls_trust(Config) ->
+    Path = filename:join(?config(priv_dir, Config), "acme-ca.pem"),
+    #{cert := DER} = public_key:pkix_test_root_cert("ACME Test CA", [{digest, sha256}]),
+    ok = file:write_file(Path, public_key:pem_encode([{'Certificate', DER, not_encrypted}])),
+    with_node_ca_file(Path, fun() ->
+        check_acme_request(Config, Path, public_key:pkix_decode_cert(DER, otp))
+    end).
+
+-doc "Issuance stops when the node CA file is unset, empty or unreadable.".
+t_acme_tls_empty_trust(Config) ->
+    Empty = filename:join(?config(priv_dir, Config), "empty-ca.pem"),
+    Missing = filename:join(?config(priv_dir, Config), "missing-ca.pem"),
+    ok = file:write_file(Empty, <<>>),
+    lists:foreach(
+        fun({Path, Expected}) ->
+            with_node_ca_file(Path, fun() ->
+                ?assertEqual(
+                    Expected, emqx_acme_issuer:run_acme(#{dir_url => "https://acme.example"})
+                )
+            end)
+        end,
+        [
+            {undefined, {error, no_trusted_ca_certificates}},
+            {Empty, {error, no_trusted_ca_certificates}},
+            {Missing, {error, enoent}}
+        ]
+    ).
+
+with_node_ca_file(Path, Fun) ->
+    Previous = application:get_env(emqx, trusted_certs_path, undefined),
+    set_node_ca_file(Path),
+    try
+        Fun()
+    after
+        set_node_ca_file(Previous)
+    end.
+
+set_node_ca_file(undefined) -> application:unset_env(emqx, trusted_certs_path);
+set_node_ca_file(Path) -> application:set_env(emqx, trusted_certs_path, Path).
+
+check_acme_request(Config, Path, CA) ->
+    ok = meck:new(acme_client_issuance, [passthrough, no_link]),
+    ok = meck:new(emqx_acme_challenge, [passthrough, no_link]),
+    try
+        ok = meck:expect(emqx_acme_challenge, cluster_start_listener, fun(_) -> ok end),
+        ok = meck:expect(emqx_acme_challenge, cluster_stop_listener, fun() -> ok end),
+        ok = meck:expect(acme_client_issuance, run, fun(Request, _) ->
+            SSLOpts = maps:get(ssl, maps:get(httpc_opts, Request)),
+            ?assertEqual(verify_peer, proplists:get_value(verify, SSLOpts)),
+            ?assertNot(proplists:is_defined(server_name_indication, SSLOpts)),
+            ?assertEqual(Path, proplists:get_value(cacertfile, SSLOpts)),
+            ?assertNot(proplists:is_defined(cacerts, SSLOpts)),
+            ?assertEqual([CA], maps:get(ca_certs, Request)),
+            {error, test_issuance_failed}
+        end),
+        KeyPath = filename:join(?config(priv_dir, Config), "acme-account.pem"),
+        Params = #{
+            bundle_name => <<"acme">>,
+            challenge_port => 0,
+            dir_url => "https://acme.example/directory",
+            domains => ["mqtt.example"],
+            contact => [],
+            cert_type => ec,
+            acc_key_config => "file://" ++ KeyPath
+        },
+        ?assertEqual({error, test_issuance_failed}, emqx_acme_issuer:run_acme(Params)),
+        ?assertEqual(1, meck:num_calls(acme_client_issuance, run, '_')),
+        ?assertEqual(0, meck:num_calls(emqx_managed_certs, add_managed_files, '_')),
+        ?assert(meck:validate(acme_client_issuance))
+    after
+        meck:unload(acme_client_issuance),
+        meck:unload(emqx_acme_challenge)
+    end.

@@ -11,6 +11,13 @@
 %% per-namespace state (e.g. kv_store_*) read it to scope their keys.
 -define(RULE_NAMESPACE_PD_KEY, '$rule_engine_namespace').
 
+%% Process dictionary key holding the ids of the rules whose `republish' action
+%% publishes a message in this process, the most recent first.
+-define(REPUBLISH_STACK_PD_KEY, '$rule_engine_republish_stack').
+
+%% The most `republish' actions that can publish in one process at the same time.
+-define(REPUBLISH_MAX_DEPTH, 5).
+
 -define(RES_SEP, <<":">>).
 -define(NS_SEG, <<"ns">>).
 

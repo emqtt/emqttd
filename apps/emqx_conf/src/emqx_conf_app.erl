@@ -29,7 +29,7 @@
 start(_StartType, _StartArgs) ->
     ok = mria:wait_for_tables(emqx_cluster_rpc:create_tables()),
     _ = emqx_config:create_tables(),
-    ensure_allowed_namespaced_root_keys(),
+    configure_namespace_scope(),
     try
         ok = init_conf()
     catch
@@ -124,7 +124,8 @@ sync_data_from_node() ->
 %% Internal functions
 %% ------------------------------------------------------------------------------
 
-ensure_allowed_namespaced_root_keys() ->
+configure_namespace_scope() ->
+    ok = emqx_config:set_namespaced_writable_fields(#{rule_engine => [rules]}),
     emqx_config:add_allowed_namespaced_config_root([
         <<"actions">>,
         <<"connectors">>,
