@@ -42,6 +42,9 @@ Not to be confused with the cluster ID which is set automatically by classy.
 name() ->
     application:get_env(emqx, emqx_cluster_name, emqxcl).
 
+-doc """
+Special intent `force_join` bypasses some checks.
+""".
 -spec join(node(), join) -> ok | ignore | {error, _}.
 join(Node, _) when Node =:= node() ->
     ignore;

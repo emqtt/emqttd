@@ -146,23 +146,32 @@ broker_audit_args(Args) -> Args.
 %%-----------------------------------------------------------------------------
 %% @doc Cluster with other nodes
 
-cluster(["join", SNode]) ->
-    case emqx_cluster:join(ekka_node:parse_name(SNode), join) of
-        ok ->
-            emqx_ctl:print("Join the cluster successfully.~n"),
-            %% FIXME: running status on the replicant immediately
-            %% after join produces stale output
-            mria_rlog:role() =:= core andalso
+cluster(["join" | Args]) ->
+    maybe
+        {ok, Node, Intent} ?=
+            case Args of
+                ["--force", SNode] ->
+                    {ok, ekka_node:parse_name(SNode), force_join};
+                [SNode] ->
+                    {ok, ekka_node:parse_name(SNode), join};
+                _ ->
+                    cluster([]),
+                    error
+            end,
+        case emqx_cluster:join(Node, Intent) of
+            ok ->
+                emqx_ctl:print("Join the cluster successfully.~n"),
                 cluster(["status"]),
-            ok;
-        ignore ->
-            emqx_ctl:print("Ignore.~n");
-        {error, Reason} = Error ->
-            format_cluster_error(
-                "Failed to join the cluster",
-                Reason
-            ),
-            Error
+                ok;
+            ignore ->
+                emqx_ctl:print("Ignore.~n");
+            {error, Reason} = Error ->
+                format_cluster_error(
+                    "Failed to join the cluster",
+                    Reason
+                ),
+                Error
+        end
     end;
 cluster(["leave" | Args]) ->
     maybe

@@ -102,6 +102,7 @@ start_sys_apps(DataDir) ->
     _ = classy:on_node_init(fun ?MODULE:maybe_migrate_cluster/0, 100),
     %%   Cluster:
     _ = classy:pre_join(fun emqx_cluster:pre_join/5, 50),
+    _ = classy:pre_join(fun emqx_mgmt_api_ds:pre_join/5, 50),
     _ = classy:pre_kick(fun emqx_mgmt_api_ds:pre_kick/3, 50),
     _ = classy:on_node_classify(fun ?MODULE:on_node_classify/1, 50),
     _ = classy:on_kick_decided(fun emqx_cluster_rpc:on_kick_decided/3, 100),
