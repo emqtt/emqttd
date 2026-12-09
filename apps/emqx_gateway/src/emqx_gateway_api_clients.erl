@@ -284,6 +284,8 @@ extra_sub_props(Props) ->
         #{subid => maps:get(<<"subid">>, Props, undefined)}
     ).
 
+lookup_topic(lwm2m, ClientId, Topic) ->
+    lookup_parsed_topic(lwm2m, ClientId, Topic);
 lookup_topic(GwName, ClientId, Topic) ->
     case parse_lookup_topic(Topic) of
         {ok, ParsedTopic} ->
