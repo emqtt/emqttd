@@ -337,7 +337,7 @@ test_is_superuser(State, ExpectedIsSuperuser) ->
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_restapi:authenticate(
             #{
-                connect_username => Username,
+                username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFirstMessage,
                 auth_cache => #{}
@@ -358,7 +358,7 @@ test_is_superuser(State, ExpectedIsSuperuser) ->
     {ok, UserInfo1, ServerFinalMessage} =
         emqx_authn_scram_restapi:authenticate(
             #{
-                connect_username => Username,
+                username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFinalMessage,
                 auth_cache => ServerCache

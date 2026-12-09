@@ -36,9 +36,14 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
-    Apps = emqx_cth_suite:start([emqx, emqx_conf, emqx_auth, emqx_auth_mnesia], #{
-        work_dir => ?config(priv_dir, Config)
-    }),
+    MqttConfig =
+        "mqtt.peer_cert_as_username = cn\n"
+        "listeners.ssl.default.ssl_options.verify = verify_peer",
+    Apps = emqx_cth_suite:start(
+        [{emqx, MqttConfig}, {emqx_conf, MqttConfig}, emqx_auth, emqx_auth_mnesia], #{
+            work_dir => ?config(priv_dir, Config)
+        }
+    ),
     IdleTimeout = emqx_config:get([mqtt, idle_timeout]),
     [{apps, Apps}, {idle_timeout, IdleTimeout} | Config].
 
@@ -165,6 +170,33 @@ t_authenticate_username_mismatch(_Config) ->
     init_auth(<<"scram-user">>, <<"password">>, sha512),
     Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
     emqx_authn_test_lib:assert_authn_username_mismatch(<<"scram:built_in_database">>, Callbacks).
+
+%% The SCRAM identity must match the certificate CN even when CONNECT supplies a different username.
+t_peer_cert_as_username(_Config) ->
+    CertName = <<"Client">>,
+    Other = <<"other-user">>,
+    Password = <<"password">>,
+    {ok, _} = init_auth(CertName, Password, sha512),
+    {ok, [#{state := State}]} = emqx_authn_chains:list_authenticators(?GLOBAL),
+    {ok, _} = emqx_authn_scram_mnesia:add_user(#{user_id => Other, password => Password}, State),
+    Connect = fun(ScramName, Opts) ->
+        {ok, Client} = emqtt:start_link(Opts#{
+            proto_ver => v5,
+            port => 8883,
+            ssl => true,
+            ssl_opts => emqx_common_test_helpers:client_mtls(),
+            custom_auth_callbacks => emqx_authn_test_lib:scram_client_callbacks(ScramName, Password)
+        }),
+        unlink(Client),
+        try
+            emqtt:connect(Client)
+        after
+            catch emqtt:stop(Client)
+        end
+    end,
+    ?assertMatch({ok, _}, Connect(CertName, #{})),
+    ?assertMatch({ok, _}, Connect(CertName, #{username => Other})),
+    ?assertMatch({error, {not_authorized, _}}, Connect(Other, #{username => Other})).
 
 t_authenticate_bad_props(_Config) ->
     Algorithm = sha512,
@@ -463,7 +495,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_mnesia:authenticate(
             #{
-                connect_username => Username,
+                username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFirstMessage,
                 auth_cache => #{}
@@ -490,10 +522,10 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
     ?assertEqual(Mismatch, emqx_authn_scram_mnesia:authenticate(FinalCredential, State)),
     ?assertEqual(
         Mismatch,
-        emqx_authn_scram_mnesia:authenticate(FinalCredential#{connect_username => <<>>}, State)
+        emqx_authn_scram_mnesia:authenticate(FinalCredential#{username => <<>>}, State)
     ),
     {ok, UserInfo1, ServerFinalMessage} = emqx_authn_scram_mnesia:authenticate(
-        FinalCredential#{connect_username => Username}, State
+        FinalCredential#{username => Username}, State
     ),
 
     ok = sasl_auth_scram:check_server_final_message(

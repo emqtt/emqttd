@@ -193,50 +193,30 @@ t_handle_in_extended_reauthentication(_) ->
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
     end.
 
-%% CONNECT and re-authentication check the original MQTT username and preserve the
-%% certificate-mapped username. A mismatch is logged and refused on both paths.
+%% Re-authentication uses the session username and reports a provider mismatch.
 t_enhanced_auth_username(_) ->
     mock_cm_open_session(),
-    Identity = <<"scram-user">>,
+    SessionUsername = <<"certificate-user">>,
     Props = #{'Authentication-Method' => <<"method">>},
-    {ok, Agent} = emqx_utils_agent:start_link({stop, {error, enhanced_auth_username_mismatch}}),
+    {ok, Agent} = emqx_utils_agent:start_link({stop, {ok, #{}}}),
     ok = emqx_hooks:add(
         'client.authenticate', {?MODULE, authenticate_continue, [self(), Agent]}, ?HP_HIGHEST
     ),
     try
-        Connect = fun(Username, PeerUsername) ->
-            Channel = channel(clientinfo(#{username => PeerUsername}), #{conn_state => idle}),
-            Pkt = (connpkt(Props))#mqtt_packet_connect{
-                proto_ver = ?MQTT_PROTO_V5, username = Username
-            },
-            emqx_channel:handle_in(?CONNECT_PACKET(Pkt), Channel)
-        end,
-        lists:foreach(
-            fun(Username) ->
-                ?assertMatch(
-                    {shutdown, not_authorized, ?CONNACK_PACKET(?RC_NOT_AUTHORIZED), _},
-                    Connect(Username, Identity)
-                ),
-                ?assertReceive(
-                    {authenticate, #{connect_username := Username, username := Identity}}
-                )
-            end,
-            [undefined, <<>>, <<"other">>]
-        ),
-        ok = emqx_utils_agent:set(Agent, {stop, {ok, #{}}}),
-        Resolved = <<"certificate-user">>,
-        {ok, _, Channel1} = Connect(Identity, Resolved),
-        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
-        ?assertMatch(#{username := Identity}, emqx_channel:info(conninfo, Channel1)),
-        ?assertMatch(#{username := Resolved}, emqx_channel:info(clientinfo, Channel1)),
+        Channel = channel(clientinfo(#{username => SessionUsername}), #{conn_state => idle}),
+        Pkt = (connpkt(Props))#mqtt_packet_connect{
+            proto_ver = ?MQTT_PROTO_V5, username = <<"connect-user">>
+        },
+        {ok, _, Channel1} = emqx_channel:handle_in(?CONNECT_PACKET(Pkt), Channel),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
         Reauth = ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Props),
         ?assertMatch({ok, ?AUTH_PACKET(?RC_SUCCESS), _}, emqx_channel:handle_in(Reauth, Channel1)),
-        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
         ok = emqx_utils_agent:set(Agent, {stop, {continue, #{}}}),
         {ok, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), Channel2} = emqx_channel:handle_in(
             Reauth, Channel1
         ),
-        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
         ok = emqx_utils_agent:set(Agent, {stop, {error, enhanced_auth_username_mismatch}}),
         Reports = emqx_cth_log_capture:capture(debug, fun() ->
             ?assertMatch(
@@ -245,7 +225,7 @@ t_enhanced_auth_username(_) ->
                 emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
             )
         end),
-        ?assertReceive({authenticate, #{connect_username := Identity, username := Resolved}}),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
         ?assertMatch(
             [#{reason := enhanced_auth_username_mismatch, auth_method := <<"method">>}],
             [Report || #{msg := authentication_failure} = Report <- Reports]
