@@ -347,7 +347,15 @@ get_invitation_status(get, _) ->
     {200, format_invitation_status(emqx_mgmt_cluster:invitation_status())}.
 
 force_leave(delete, #{bindings := #{node := Node0}}) ->
-    Node = ekka_node:parse_name(binary_to_list(Node0)),
+    %% A cluster member has an existing atom, so an unknown name is not a member.
+    case emqx_utils:safe_to_existing_atom(Node0) of
+        {ok, Node} ->
+            do_force_leave(Node);
+        {error, _} ->
+            {400, #{code => 'BAD_REQUEST', message => error_message(node_not_in_cluster)}}
+    end.
+
+do_force_leave(Node) ->
     case emqx_cluster:force_leave(Node) of
         ok ->
             {204};

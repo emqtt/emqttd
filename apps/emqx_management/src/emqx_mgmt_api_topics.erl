@@ -58,7 +58,8 @@ schema("/topics") ->
                 200 => [
                     {data, hoconsc:mk(hoconsc:array(hoconsc:ref(topic)), #{})},
                     {meta, hoconsc:mk(hoconsc:ref(emqx_dashboard_swagger, meta), #{})}
-                ]
+                ],
+                400 => emqx_dashboard_swagger:error_codes(['INVALID_PARAMETER'])
             }
         }
     };
@@ -118,6 +119,9 @@ do_list(Params) ->
     catch
         throw:{error, page_limit_invalid} ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
+        throw:{bad_value_type, Reason} ->
+            Message = emqx_mgmt_api:format_bad_value_type(Reason),
+            {400, #{code => <<"INVALID_PARAMETER">>, message => Message}};
         error:{invalid_topic_filter, _} ->
             {400, #{code => <<"INVALID_PARAMTER">>, message => <<"topic_filter_invalid">>}}
     end.

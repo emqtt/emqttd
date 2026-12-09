@@ -253,7 +253,7 @@ audit(get, #{query_string := QueryString}) ->
         false ->
             {400, #{code => 'BAD_REQUEST', message => ?DISABLE_MSG}};
         true ->
-            case
+            try
                 emqx_mgmt_api:node_query(
                     node(),
                     ?AUDIT,
@@ -272,6 +272,10 @@ audit(get, #{query_string := QueryString}) ->
                     {500, #{code => <<"NODE_DOWN">>, message => Message}};
                 Result ->
                     {200, Result}
+            catch
+                throw:{bad_value_type, Reason} ->
+                    Msg = emqx_mgmt_api:format_bad_value_type(Reason),
+                    {400, #{code => 'BAD_REQUEST', message => Msg}}
             end
     end.
 

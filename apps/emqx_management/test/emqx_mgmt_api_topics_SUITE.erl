@@ -210,6 +210,23 @@ t_shared_topics_invalid(_Config) ->
         emqx_utils_json:decode(Body)
     ).
 
+-doc "An unknown `node` value returns 400 and does not create an atom.".
+t_unknown_node(_Config) ->
+    Node = unknown_atom_name(),
+    Path = emqx_mgmt_api_test_util:api_path(["topics"]),
+    QS = uri_string:compose_query([{"node", Node}]),
+    Headers = emqx_mgmt_api_test_util:auth_header_(),
+    {error, {{_, 400, _}, _RespHeaders, Body}} = emqx_mgmt_api_test_util:request_api(
+        get, Path, QS, Headers, [], #{return_all => true}
+    ),
+    ?assertMatch(#{<<"code">> := <<"INVALID_PARAMETER">>}, emqx_utils_json:decode(Body)),
+    ?assertError(badarg, binary_to_existing_atom(Node)),
+    %% An existing atom that names no node matches no topic.
+    ?assertMatch(
+        #{<<"data">> := []},
+        request_json(get, ["topics"], [{"node", "undefined"}])
+    ).
+
 t_persistent_topics(_Config) ->
     PersistentOpts = #{
         proto_ver => v5,
@@ -352,6 +369,13 @@ client(Name, Overrides) ->
     ),
     {ok, _} = emqtt:connect(Client),
     Client.
+
+unknown_atom_name() ->
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    Rand = binary:encode_hex(crypto:strong_rand_bytes(8)),
+    Name = <<"unknown_", Rand/binary, "_", Suffix/binary, "@127.0.0.1">>,
+    ?assertError(badarg, binary_to_existing_atom(Name)),
+    Name.
 
 request_json(Method, Path) ->
     decode_response(request_api(Method, Path)).

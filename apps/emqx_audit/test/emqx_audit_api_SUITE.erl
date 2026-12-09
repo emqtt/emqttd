@@ -113,6 +113,22 @@ t_http_api(_) ->
     ),
     ok.
 
+-doc "An unknown `node` value returns 400 and does not create an atom.".
+t_unknown_node(_) ->
+    AuditPath = emqx_mgmt_api_test_util:api_path(["audit"]),
+    AuthHeader = emqx_mgmt_api_test_util:auth_header_(),
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    Rand = binary:encode_hex(crypto:strong_rand_bytes(8)),
+    Node = <<"unknown_", Rand/binary, "_", Suffix/binary, "@127.0.0.1">>,
+    ?assertError(badarg, binary_to_existing_atom(Node)),
+    QS = uri_string:compose_query([{"node", Node}]),
+    {error, {{_, 400, _}, _, Body}} = emqx_mgmt_api_test_util:request_api(
+        get, AuditPath, QS, AuthHeader, [], #{return_all => true}
+    ),
+    ?assertMatch(#{<<"code">> := <<"BAD_REQUEST">>}, emqx_utils_json:decode(Body)),
+    ?assertError(badarg, binary_to_existing_atom(Node)),
+    ok.
+
 -doc """
 GET /audit must not 500 when a page includes a record written by an
 SSO-authenticated user, whose `auth_meta.source` is `{Backend, Name}`

@@ -354,10 +354,13 @@ check_enabled(Request, _ReqMeta) ->
         false -> ?NOT_FOUND(<<"Durable storage is disabled">>)
     end.
 
-check_db_exists(Request = #{bindings := #{ds := DB}}, _ReqMeta) ->
-    case db_config(DB) of
-        #{} -> {ok, Request};
-        undefined -> ?NOT_FOUND(emqx_utils:format("DB '~p' does not exist", [DB]))
+check_db_exists(Request = #{bindings := Bindings = #{ds := DBName}}, _ReqMeta) ->
+    maybe
+        {ok, DB} ?= emqx_utils:safe_to_existing_atom(DBName),
+        #{} ?= db_config(DB),
+        {ok, Request#{bindings := Bindings#{ds := DB}}}
+    else
+        _ -> ?NOT_FOUND(emqx_utils:format("DB '~ts' does not exist", [DBName]))
     end;
 check_db_exists(Request, _ReqMeta) ->
     {ok, Request}.
@@ -571,7 +574,7 @@ param_storage_id() ->
         desc => ?DESC("durable_storage_name"),
         example => ?PERSISTENT_MESSAGE_DB
     },
-    {ds, mk(atom(), Info)}.
+    {ds, mk(binary(), Info)}.
 
 example_site() ->
     try
