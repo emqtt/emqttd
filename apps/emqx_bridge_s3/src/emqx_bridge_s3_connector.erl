@@ -268,8 +268,8 @@ check_bucket_accessible(Bucket, #{client_config := Config}) ->
             catch
                 error:{aws_error, {http_error, 404, _, _Reason}} ->
                     throw({unhealthy_target, "Bucket does not exist"});
-                error:Error ->
-                    throw({unhealthy_target, emqx_s3_utils:map_error_details(Error)})
+                Class:Reason when Class =:= error; Class =:= exit ->
+                    throw({unhealthy_target, emqx_s3_utils:map_error_details(Reason)})
             end
     end.
 
