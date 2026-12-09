@@ -7,6 +7,7 @@
 -feature(maybe_expr, enable).
 
 -include_lib("emqx/include/logger.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
 
 -define(LINKS_PATH, [cluster, links]).
 -define(CERTS_PATH(LinkName), filename:join(["cluster", "links", LinkName])).
@@ -146,21 +147,26 @@ actor_heartbeat_interval() ->
 
 %%
 
+-spec mk_emqtt_options(emqx_cluster_link_schema:link()) -> {ok, map()} | {error, map()}.
 mk_emqtt_options(#{server := Server, ssl := #{enable := EnableSsl} = Ssl} = LinkConf) ->
-    ClientId = maps:get(clientid, LinkConf, cluster()),
-    #{hostname := Host, port := Port} = emqx_schema:parse_server(Server, ?MQTT_HOST_OPTS),
-    Opts = maps:with([username, retry_interval, max_inflight], LinkConf),
-    TcpOpts = emqx_schema:client_tcp_opts_to_proplist(maps:get(tcp_opts, LinkConf, #{})),
-    Opts1 = Opts#{
-        host => Host,
-        port => Port,
-        clientid => ClientId,
-        proto_ver => v5,
-        tcp_opts => TcpOpts,
-        ssl => EnableSsl,
-        ssl_opts => maps:to_list(maps:remove(enable, Ssl))
-    },
-    with_password(Opts1, LinkConf).
+    maybe
+        %% Cluster links are configured only in the global namespace.
+        {ok, SSLOpts} ?= emqx_tls_lib:to_emqtt_client_opts(?global_ns, Ssl),
+        ClientId = maps:get(clientid, LinkConf, cluster()),
+        #{hostname := Host, port := Port} = emqx_schema:parse_server(Server, ?MQTT_HOST_OPTS),
+        Opts = maps:with([username, retry_interval, max_inflight], LinkConf),
+        TcpOpts = emqx_schema:client_tcp_opts_to_proplist(maps:get(tcp_opts, LinkConf, #{})),
+        Opts1 = Opts#{
+            host => Host,
+            port => Port,
+            clientid => ClientId,
+            proto_ver => v5,
+            tcp_opts => TcpOpts,
+            ssl => EnableSsl,
+            ssl_opts => SSLOpts
+        },
+        {ok, with_password(Opts1, LinkConf)}
+    end.
 
 with_password(Opts, #{password := P} = _LinkConf) ->
     Opts#{password => emqx_secret:unwrap(P)};
