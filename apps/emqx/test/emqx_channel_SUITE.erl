@@ -261,10 +261,18 @@ t_enhanced_auth_username(_) ->
         {continue, _, Channel1} = emqx_channel:handle_in(?CONNECT_PACKET(Pkt), Channel),
         ?assertReceive({authenticate, #{username := SessionUsername}}),
         Reauth = ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Props),
-        ?assertMatch({ok, ?AUTH_PACKET(?RC_SUCCESS), _}, emqx_channel:handle_in(Reauth, Channel1)),
+        ?assertMatch(
+            {ok, [{event, {set_namespace, global}}, {outgoing, ?AUTH_PACKET(?RC_SUCCESS)}], _},
+            emqx_channel:handle_in(Reauth, Channel1)
+        ),
         ?assertReceive({authenticate, #{username := SessionUsername}}),
         ok = emqx_utils_agent:set(Agent, {stop, {continue, #{}}}),
-        {ok, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), Channel2} = emqx_channel:handle_in(
+        {ok,
+            [
+                {event, {set_namespace, global}},
+                {outgoing, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION)}
+            ],
+            Channel2} = emqx_channel:handle_in(
             Reauth, Channel1
         ),
         ?assertReceive({authenticate, #{username := SessionUsername}}),

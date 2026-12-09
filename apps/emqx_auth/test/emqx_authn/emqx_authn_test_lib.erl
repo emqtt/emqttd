@@ -6,8 +6,6 @@
 
 -include("emqx_authn.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
--include_lib("emqx/include/emqx_mqtt.hrl").
--include_lib("emqx/include/asserts.hrl").
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("emqx/include/asserts.hrl").
@@ -169,8 +167,8 @@ assert_authn_username_mismatch(AuthenticatorId, Callbacks) ->
     MetricsId = emqx_authn_chains:metrics_id(?GLOBAL, AuthenticatorId),
     Counters = fun() -> emqx_metrics_worker:get_counters(authn_metrics, MetricsId) end,
     #{success := ProviderSuccess, failed := ProviderFailed} = Counters(),
-    Success = emqx_metrics:val('authentication.success'),
-    Failure = emqx_metrics:val('authentication.failure'),
+    Success = emqx_metrics:val_global('authentication.success'),
+    Failure = emqx_metrics:val_global('authentication.failure'),
     {ok, Client} = emqtt:start_link(#{
         proto_ver => v5,
         clientid => ClientId,
@@ -182,8 +180,8 @@ assert_authn_username_mismatch(AuthenticatorId, Callbacks) ->
         ?assertMatch({error, {not_authorized, _}}, emqtt:connect(Client)),
         ?assertReceive({authn_complete, enhanced_auth_username_mismatch}),
         ?assertNotReceive({authn_complete, _}, 0),
-        ?assertEqual(Success, emqx_metrics:val('authentication.success')),
-        ?assertEqual(Failure + 1, emqx_metrics:val('authentication.failure')),
+        ?assertEqual(Success, emqx_metrics:val_global('authentication.success')),
+        ?assertEqual(Failure + 1, emqx_metrics:val_global('authentication.failure')),
         ExpectedFailures = ProviderFailed + 1,
         ?assertMatch(#{success := ProviderSuccess, failed := ExpectedFailures}, Counters())
     after
