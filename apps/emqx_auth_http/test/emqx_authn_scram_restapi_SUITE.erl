@@ -164,16 +164,28 @@ test_oauth2_client_credentials(Method, TCConfig) ->
     end.
 
 t_authenticate(TCConfig) ->
-    Username = <<"u">>,
-    Password = <<"p">>,
-
-    set_user_handler(Username, Password),
     init_auth(TCConfig),
-
     ok = emqx_config:put([mqtt, idle_timeout], 500),
+    ok = emqx_authn_test_lib:enable_node_cache(true),
+    try
+        lists:foreach(
+            fun({Username, Password}) ->
+                set_user_handler(Username, Password),
+                {ok, Pid} = create_connection(Username, Password),
+                emqx_mqtt_test_client:stop(Pid)
+            end,
+            [{<<"first">>, <<"p1">>}, {<<"second">>, <<"p2">>}]
+        )
+    after
+        ok = emqx_authn_test_lib:enable_node_cache(false)
+    end.
 
-    {ok, Pid} = create_connection(Username, Password),
-    emqx_mqtt_test_client:stop(Pid).
+-doc "A valid credential with a different CONNECT username produces one authentication failure.".
+t_authenticate_username_mismatch(TCConfig) ->
+    set_user_handler(<<"scram-user">>, <<"password">>),
+    init_auth(TCConfig),
+    Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
+    emqx_authn_test_lib:assert_authn_username_mismatch(<<"scram:http">>, Callbacks).
 
 t_authenticate_bad_props(TCConfig) ->
     Username = <<"u">>,
@@ -186,6 +198,7 @@ t_authenticate_bad_props(TCConfig) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>
@@ -210,6 +223,7 @@ t_authenticate_bad_username(TCConfig) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = <<"badusername">>,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -235,6 +249,7 @@ t_authenticate_bad_password(TCConfig) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -285,6 +300,7 @@ t_destroy(TCConfig) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>
@@ -375,7 +391,7 @@ test_is_superuser(State, ExpectedIsSuperuser) ->
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_restapi:authenticate(
             #{
-                username => undefined,
+                username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFirstMessage,
                 auth_cache => #{}
@@ -396,6 +412,7 @@ test_is_superuser(State, ExpectedIsSuperuser) ->
     {ok, UserInfo1, ServerFinalMessage} =
         emqx_authn_scram_restapi:authenticate(
             #{
+                username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFinalMessage,
                 auth_cache => ServerCache
@@ -553,6 +570,7 @@ create_connection(Username, Password) ->
 
     ConnectPacket = ?CONNECT_PACKET(
         #mqtt_packet_connect{
+            username = Username,
             proto_ver = ?MQTT_PROTO_V5,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -594,11 +612,15 @@ create_connection(Username, Password) ->
     ?CONNACK_PACKET(
         ?RC_SUCCESS,
         _,
-        #{'Authentication-Data' := ServerFinalMessage}
+        #{'Authentication-Data' := ServerFinalMessage, 'Assigned-Client-Identifier' := ClientId}
     ) = receive_packet(),
 
     ok = sasl_auth_scram:check_server_final_message(
         ServerFinalMessage, ClientCache#{algorithm => ?ALGORITHM}
+    ),
+    ?assertMatch(
+        #{clientinfo := #{username := Username}, conninfo := #{username := Username}},
+        emqx_cm:get_chan_info(ClientId)
     ),
     {ok, Pid}.
 

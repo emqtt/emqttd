@@ -23,7 +23,9 @@ end_per_suite(Config) ->
 t_session_info_and_deliver(_) ->
     Session0 = emqx_coap_session:new(),
     _ = emqx_coap_session:info([inflight, mqueue, awaiting_rel], Session0),
-    _ = emqx_coap_session:handle_request(#coap_message{type = con, method = get, id = 1}, Session0),
+    _ = emqx_coap_session:handle_request(
+        undefined, #coap_message{type = con, method = get, id = 1}, Session0
+    ),
     _ = emqx_coap_session:handle_response(#coap_message{type = ack, id = 1}, Session0),
     _ = emqx_coap_session:handle_out(#coap_message{type = con, method = get}, Session0),
     _ = emqx_coap_session:timeout({1, state_timeout, ack_timeout}, Session0),

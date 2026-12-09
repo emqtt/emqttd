@@ -30,6 +30,10 @@
                 verify = verify_none
             }
         }
+
+        listeners.udp.default {
+            bind = 5683
+        }
     }
 """).
 
@@ -705,6 +709,57 @@ t_token_resume_without_handover_drops_subscriptions(_Config) ->
         er_coap_channel:close(Channel1),
         er_coap_dtls_socket:close(Sock1)
     end.
+
+-doc """
+With a UDP and a DTLS listener, a UDP datagram that names a client connected
+over DTLS is not handled by the channel of that client, also when it has the
+message ID of the client's connection request or carries the client's token.
+The client keeps its DTLS transport.
+""".
+t_udp_datagram_for_dtls_client_dropped(_Config) ->
+    {ok, DSock} = raw_dtls_connect(),
+    {ok, USock} = gen_udp:open(0, [binary, {active, false}]),
+    MsgId = 16#2345,
+    ConnURI = emqx_coap_SUITE:connection_uri(<<"client1">>),
+    try
+        #coap_message{method = {ok, created}, payload = Token} =
+            raw_dtls_exchange(DSock, raw_req(MsgId, ConnURI)),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        SockInfo = sock_info(Pid),
+
+        NoCredsURI = emqx_coap_SUITE:compose_uri(
+            ?MQTT_PREFIX ++ "/connection", #{"clientid" => <<"client1">>}, false
+        ),
+        ok = udp_send(USock, raw_req(MsgId, NoCredsURI)),
+        ?assertEqual({error, timeout}, gen_udp:recv(USock, 0, 500)),
+        ok = udp_send(USock, raw_req(MsgId + 1, publish_uri(<<"client1">>, Token))),
+        ?assertEqual({error, timeout}, gen_udp:recv(USock, 0, 500)),
+
+        ?assertEqual([Pid], emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>)),
+        ?assertEqual(SockInfo, sock_info(Pid)),
+        ?assertMatch(
+            #coap_message{method = {ok, changed}},
+            raw_dtls_exchange(DSock, raw_req(MsgId + 2, publish_uri(<<"client1">>, Token)))
+        )
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        gen_udp:close(USock),
+        _ = catch ssl:close(DSock)
+    end.
+
+raw_req(MsgId, URI) ->
+    emqx_coap_SUITE:raw_req(post, MsgId, crypto:strong_rand_bytes(4), URI).
+
+raw_dtls_exchange(Sock, Req) ->
+    ok = ssl:send(Sock, er_coap_message_parser:encode(Req)),
+    raw_recv(Sock).
+
+udp_send(Sock, Req) ->
+    gen_udp:send(Sock, {127, 0, 0, 1}, 5683, er_coap_message_parser:encode(Req)).
+
+sock_info(Pid) ->
+    #{sockinfo := #{socktype := Type, peername := Peer}} = emqx_gateway_conn:info(Pid),
+    {Type, Peer}.
 
 dtls_connect() ->
     er_coap_dtls_socket:connect({127, 0, 0, 1}, 5684, [{verify, verify_none}]).
