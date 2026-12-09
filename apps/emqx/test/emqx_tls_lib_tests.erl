@@ -20,22 +20,22 @@
 -define(bundle2, <<"some_bundle2">>).
 
 emqtt_default_ciphers_allow_chacha20_test() ->
-    ?assertEqual(ok, emqtt_handshake(#{}, tls12_peer("ECDHE-RSA-CHACHA20-POLY1305"))).
+    ?assertEqual(ok, handshake_with_emqtt_opts(#{}, tls12_peer("ECDHE-RSA-CHACHA20-POLY1305"))).
 
 emqtt_default_ciphers_reject_static_rsa_test() ->
     ?assertMatch(
         {error, {tls_alert, {insufficient_security, _}}},
-        emqtt_handshake(#{}, tls12_peer("AES128-GCM-SHA256"))
+        handshake_with_emqtt_opts(#{}, tls12_peer("AES128-GCM-SHA256"))
     ).
 
 emqtt_explicit_static_rsa_cipher_test() ->
     Client = #{<<"ciphers">> => [<<"AES128-GCM-SHA256">>]},
-    ?assertEqual(ok, emqtt_handshake(Client, tls12_peer("AES128-GCM-SHA256"))).
+    ?assertEqual(ok, handshake_with_emqtt_opts(Client, tls12_peer("AES128-GCM-SHA256"))).
 
 emqtt_explicit_ciphers_exclude_tls13_test() ->
     ?assertMatch(
         {error, {tls_alert, {insufficient_security, _}}},
-        emqtt_handshake(
+        handshake_with_emqtt_opts(
             #{<<"ciphers">> => [<<"ECDHE-RSA-AES128-GCM-SHA256">>]}, [{versions, ['tlsv1.3']}]
         )
     ).
@@ -45,7 +45,7 @@ emqtt_missing_client_certfile_test() ->
     Keyfile = emqx_common_test_helpers:app_path(emqx, "etc/certs/client-key.pem"),
     ?assertMatch(
         {error, {options, {certfile, _, {error, enoent}}}},
-        emqtt_handshake(
+        handshake_with_emqtt_opts(
             #{<<"certfile">> => bin(Certfile), <<"keyfile">> => bin(Keyfile)},
             [{verify, verify_peer}, {fail_if_no_peer_cert, false}]
         )
@@ -61,7 +61,7 @@ emqtt_missing_bundle_returns_error_test() ->
 tls12_peer(Cipher) ->
     [{versions, ['tlsv1.2']}, {ciphers, [Cipher]}].
 
-emqtt_handshake(Client, Peer) ->
+handshake_with_emqtt_opts(Client, Peer) ->
     {ok, _} = application:ensure_all_started(ssl),
     Schema = #{roots => [{ssl, hoconsc:ref(emqx_schema, "ssl_client_opts")}]},
     Raw = Client#{<<"enable">> => true, <<"verify">> => <<"verify_none">>},
@@ -83,8 +83,8 @@ emqtt_handshake(Client, Peer) ->
                 ssl:handshake(Socket, 3000)
             end
         end),
-        case emqtt_sock:connect(IP, Port, [{ssl_opts, ClientOpts}], 3000) of
-            {ok, ClientSocket} -> emqtt_sock:close(ClientSocket);
+        case ssl:connect(IP, Port, ClientOpts, 3000) of
+            {ok, ClientSocket} -> ssl:close(ClientSocket);
             {error, _} = Error -> Error
         end
     after

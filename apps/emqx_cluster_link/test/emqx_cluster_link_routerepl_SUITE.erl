@@ -168,11 +168,12 @@ t_managed_certs(_Config) ->
         #{?FILE_KIND_CA => CAFile, ?FILE_KIND_CHAIN => CertFile, ?FILE_KIND_KEY => KeyFile}
     ),
     ok = emqx_managed_certs:add_managed_files(?global_ns, BundleName, Files),
+    ActorMF = mk_actor_mf(TargetCluster),
     Link = mk_self_tls_link(TargetCluster, BundleName),
     ?check_trace(
         #{timetrap => 10_000},
         begin
-            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, mk_actor_mf(), Link),
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
             ?block_until(#{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}),
             true = erlang:unlink(RouteRepl),
             ok = gen:stop(RouteRepl, shutdown, infinity)
@@ -182,30 +183,39 @@ t_managed_certs(_Config) ->
         end
     ).
 
--doc "Checks that route replication offers the default emqtt ciphers to a TLS 1.2 ChaCha20-only peer.".
 t_default_ciphers_chacha20(init, Config) ->
-    snabbkaffe:start_trace(),
     Config;
 t_default_ciphers_chacha20('end', _Config) ->
     snabbkaffe:stop().
 
+-doc """
+Route replication and message forwarding share the same MQTT option builder.
+Connecting to a TLS 1.2 ChaCha20-only peer checks that the builder uses the emqtt
+converter. The general TLS client converter excludes this cipher by default.
+""".
 t_default_ciphers_chacha20(_Config) ->
     Actor = ?FUNCTION_NAME,
+    TargetCluster = <<"chacha20">>,
+    ActorMF = mk_actor_mf(TargetCluster),
     emqx_cth_listener:with_tls12_chacha20_listener(Actor, fun(Port) ->
-        Link = mk_self_tls_link(<<"chacha20">>, Port, #{<<"enable">> => true}),
-        {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, mk_actor_mf(), Link),
-        try
-            {ok, Event} = ?block_until(
-                #{?snk_kind := Kind, actor := Actor} when
-                    Kind =:= "cluster_link_routerepl_connected" orelse
-                        Kind =:= "cluster_link_routerepl_connection_failed",
-                5_000
-            ),
-            ?assertMatch(#{?snk_kind := "cluster_link_routerepl_connected"}, Event)
-        after
-            unlink(RouteRepl),
-            gen:stop(RouteRepl, shutdown, infinity)
-        end
+        Link = mk_self_tls_link(TargetCluster, Port, #{<<"enable">> => true}),
+        ?check_trace(
+            #{timetrap => 10_000},
+            begin
+                {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+                try
+                    {ok, _} = ?block_until(
+                        #{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}, 5_000
+                    )
+                after
+                    unlink(RouteRepl),
+                    gen:stop(RouteRepl, shutdown, infinity)
+                end
+            end,
+            fun(Trace) ->
+                ?assertEqual([], ?of_kind("cluster_link_routerepl_connection_failed", Trace))
+            end
+        )
     end).
 
 -doc """
@@ -219,11 +229,13 @@ t_managed_certs_missing_bundle('end', _Config) ->
 
 t_managed_certs_missing_bundle(_Config) ->
     Actor = ?FUNCTION_NAME,
-    Link = mk_self_tls_link(<<"nobundle">>, <<"no_such_bundle">>),
+    TargetCluster = <<"nobundle">>,
+    ActorMF = mk_actor_mf(TargetCluster),
+    Link = mk_self_tls_link(TargetCluster, <<"no_such_bundle">>),
     ?check_trace(
         #{timetrap => 10_000},
         begin
-            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, mk_actor_mf(), Link),
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
             {ok, #{reason := Reason}} = ?block_until(
                 #{?snk_kind := "cluster_link_routerepl_connection_failed", actor := Actor}
             ),
@@ -768,10 +780,10 @@ mk_self_tls_link(TargetCluster, Port, RawSsl) ->
         topics => [<<"#">>]
     }.
 
-mk_actor_mf() ->
+mk_actor_mf(Marker) ->
     fun
         (incarnation) -> erlang:system_time(millisecond);
-        (marker) -> <<"tls">>
+        (marker) -> Marker
     end.
 
 read_file(Path) ->
