@@ -161,7 +161,7 @@ validate_content_type(
 ) when
     (Method =:= put orelse
         Method =:= post orelse
-        method =:= patch) andalso
+        Method =:= patch) andalso
         Body =/= #{}
 ->
     ExpectSize = byte_size(Expect),
