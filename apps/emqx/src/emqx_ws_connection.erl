@@ -285,7 +285,12 @@ check_request_origin(_Req, #{check_origin_enable := false}) ->
 %%
 
 websocket_init([ConnInfo, Opts]) ->
-    init_connection(ConnInfo, Opts).
+    try
+        init_connection(ConnInfo, Opts)
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
 
 init_connection(
     ConnInfo = #{peername := Peername, sockname := Sockname},
@@ -375,10 +380,13 @@ get_peer_info(Type, Listener, Req, Opts) ->
             {get_peer(Req, Opts), cowboy_req:cert(Req), Host}
     end.
 
-websocket_handle(Frame, State = #state{hibernated = true}) ->
-    websocket_handle(Frame, wakeup(State));
 websocket_handle(Frame, State) ->
-    handle_ws_frame(Frame, mark_active(State)).
+    try
+        handle_ws_frame(Frame, mark_active(maybe_wakeup(State)))
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
 
 handle_ws_frame({binary, Data}, State) ->
     on_frame_in(Data, State);
@@ -394,16 +402,22 @@ handle_ws_frame({Frame, _}, State) ->
     ?TRACE("WS-MQTT", "unexpected_frame", #{frame => Frame}),
     {[{shutdown, unexpected_ws_frame}], State}.
 
-websocket_info(Info, State = #state{hibernated = true}) ->
-    websocket_info(Info, wakeup(State));
+websocket_info(Info, State) ->
+    try
+        dispatch_ws_info(Info, maybe_wakeup(State))
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
+
 %% A timer message is not activity. A connection that only wakes up for its own
 %% timers goes back to hibernation. Arm the hibernate timer again here, because
 %% a timer can fire while the connection is hibernated.
-websocket_info({timeout, TRef, hibernate}, State) ->
+dispatch_ws_info({timeout, TRef, hibernate}, State) ->
     handle_timeout(TRef, hibernate, State);
-websocket_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
+dispatch_ws_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
     handle_timeout(TRef, Msg, ensure_hibernate_timer(State));
-websocket_info(Info, State) ->
+dispatch_ws_info(Info, State) ->
     handle_ws_info(Info, mark_active(State)).
 
 handle_ws_info({call, From, Req}, State) ->
@@ -422,6 +436,17 @@ handle_ws_info({stop, Reason}, State) ->
     {[{shutdown, Reason}], State};
 handle_ws_info(Info, State) ->
     handle_info(Info, State).
+
+%% An exception in a callback makes cowboy end the process with that exception.
+%% Its reason and its stacktrace arguments can hold the connection state, and
+%% with it client data. Keep their shape only.
+-spec raise_scrubbed(error | exit | throw, term(), list()) -> no_return().
+raise_scrubbed(Class, Reason, Stacktrace) ->
+    erlang:raise(
+        Class,
+        emqx_utils_scrub:term(Reason),
+        emqx_utils_scrub:stacktrace(Stacktrace)
+    ).
 
 websocket_close({_, ReasonCode, _Payload}, State) when is_integer(ReasonCode) ->
     websocket_close(ReasonCode, State);
@@ -974,8 +999,10 @@ mark_active(State = #state{recently_active = true}) ->
 mark_active(State) ->
     ensure_hibernate_timer(State#state{recently_active = true}).
 
-wakeup(State = #state{channel = Channel}) ->
-    State#state{hibernated = false, channel = emqx_channel:wakeup(Channel)}.
+maybe_wakeup(State = #state{hibernated = true, channel = Channel}) ->
+    State#state{hibernated = false, channel = emqx_channel:wakeup(Channel)};
+maybe_wakeup(State) ->
+    State.
 
 ensure_hibernate_timer(State = #state{hibernate_after = infinity}) ->
     State;

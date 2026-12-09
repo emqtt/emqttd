@@ -431,6 +431,7 @@ validate_request(Path, Headers) ->
 %% Reject a path that has a `.` or `..` segment, also in its percent-encoded form.
 %% An HTTP server or a proxy removes such segments (RFC 3986, section 5.2.4)
 %% before it routes the request.
+%% A segment ends at `/`, at `\`, and at their percent-encoded forms `%2F` and `%5C`.
 validate_path(Path) ->
     case has_dot_segment(Path, 0) of
         true -> {error, {invalid_url_path, dot_segment}};
@@ -441,7 +442,11 @@ validate_path(Path) ->
 %% from the start of the current segment, or -1 when the segment has another byte.
 has_dot_segment(<<>>, Dots) ->
     is_dot_segment(Dots);
-has_dot_segment(<<"/", Rest/binary>>, Dots) ->
+has_dot_segment(<<C, Rest/binary>>, Dots) when C =:= $/; C =:= $\\ ->
+    is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
+has_dot_segment(<<"%2", C, Rest/binary>>, Dots) when C =:= $f; C =:= $F ->
+    is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
+has_dot_segment(<<"%5", C, Rest/binary>>, Dots) when C =:= $c; C =:= $C ->
     is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
 has_dot_segment(<<".", Rest/binary>>, Dots) when Dots >= 0 ->
     has_dot_segment(Rest, Dots + 1);
