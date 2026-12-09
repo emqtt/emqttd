@@ -663,6 +663,34 @@ t_independent_namespace_configs(TCConfig) when is_list(TCConfig) ->
     ),
     ok.
 
+t_namespaced_writable_fields(_Config) ->
+    Path = [sysmon, vm, busy_port],
+    on_exit(fun() -> emqx_config:erase_namespaced_configs(?NS) end),
+    ok = emqx_config:seed_defaults_for_all_roots_namespaced(emqx_schema, ?NS),
+    ?assertEqual(true, emqx_config:get_raw_namespaced(Path, ?NS)),
+    ok = emqx_config:set_namespaced_writable_fields(#{sysmon => [os]}),
+    on_exit(fun() -> emqx_config:set_namespaced_writable_fields(#{}) end),
+    ?assertEqual(absent, emqx_config:get_raw_namespaced(Path, ?NS, absent)),
+    Opts = #{namespace => ?NS, rawconf_with_defaults => true},
+    ?assertMatch(
+        {error, #{path := <<"sysmon.vm">>}},
+        emqx:update_config(Path, false, Opts)
+    ),
+    ?assertMatch(
+        {error, #{path := <<"sysmon.vm">>}},
+        emqx:remove_config(Path, Opts)
+    ),
+    ?assertMatch(
+        {error, #{path := <<"sysmon.future_setting">>}},
+        emqx:update_config([sysmon], #{<<"future_setting">> => true}, Opts)
+    ),
+    {ok, #{config := Conf, raw_config := Raw}} =
+        emqx:update_config([sysmon], #{<<"os">> => #{<<"cpu_check_interval">> => <<"3s">>}}, Opts),
+    ?assertEqual([os], maps:keys(Conf)),
+    ?assertEqual([<<"os">>], maps:keys(Raw)),
+    ?assertMatch(#{os := #{cpu_check_interval := 3000}}, Conf),
+    ?assertEqual(true, emqx_config:get(Path)).
+
 -doc """
 If a config root key is not part of the explicit allow list for namespaced configurations,
 we should reject the config update.
