@@ -1,0 +1,94 @@
+{ok, _} = application:ensure_all_started(emqtt),
+Scenario = os:getenv("SCENARIO"),
+Count = list_to_integer(os:getenv("CONNECTIONS")),
+Host = os:getenv("BROKER"),
+TLS = [{port, 8883}, {ssl, true}, {ssl_opts, [{versions, ['tlsv1.3']}, {verify, verify_none}]}],
+Transport =
+    case Scenario of
+        "idle-tls13" -> TLS;
+        "busy-tls13" -> TLS;
+        _ -> [{port, 1883}]
+    end,
+EchoPayload = binary:copy(<<"x">>, 16384),
+BusyPayload = binary:copy(<<"x">>, 1024),
+Ready = atomics:new(1, []),
+Receive = fun Drain() ->
+    receive
+        {publish, _} -> Drain()
+    end
+end,
+Publish = fun Send(C, Topic, Payload, Period, Deadline) ->
+    receive
+        {publish, _} -> Send(C, Topic, Payload, Period, Deadline)
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+        {ok, _} = emqtt:publish(C, Topic, Payload, 1),
+        Send(C, Topic, Payload, Period, Deadline + Period)
+    end
+end,
+Client = fun(I) ->
+    Id = integer_to_binary(I),
+    Keepalive =
+        case Scenario of
+            "sparse-echo" -> 300;
+            _ -> 60
+        end,
+    {ok, C} = emqtt:start_link([
+        {host, Host},
+        {clientid, Id},
+        {proto_ver, v4},
+        {keepalive, Keepalive}
+        | Transport
+    ]),
+    {ok, _} = emqtt:connect(C),
+    Pair =
+        case Scenario of
+            "busy-tls13" -> (I + 1) div 2;
+            _ -> I
+        end,
+    Topic = <<"bench/", (integer_to_binary(Pair))/binary>>,
+    Subscribe = Scenario =:= "sparse-echo" orelse (Scenario =:= "busy-tls13" andalso I rem 2 =:= 1),
+    case Subscribe of
+        true -> {ok, _, [1]} = emqtt:subscribe(C, Topic, 1);
+        false -> ok
+    end,
+    atomics:add(Ready, 1, 1),
+    Now = erlang:monotonic_time(millisecond),
+    case {Scenario, I} of
+        {"sparse-echo", 0} ->
+            Publish(C, Topic, <<0:512>>, 500, Now);
+        {"sparse-echo", _} ->
+            Publish(C, Topic, EchoPayload, 100000, Now + erlang:phash2(I, 100000));
+        {"busy-tls13", _} when I rem 2 =:= 0 ->
+            Publish(C, Topic, BusyPayload, 1000, Now + erlang:phash2(I, 1000));
+        _ ->
+            Receive()
+    end
+end,
+First =
+    case Scenario of
+        "sparse-echo" -> 0;
+        _ -> 1
+    end,
+lists:foreach(
+    fun(I) ->
+        spawn_link(fun() -> Client(I) end),
+        case I rem 16 of
+            0 -> timer:sleep(32);
+            _ -> ok
+        end
+    end,
+    lists:seq(First, Count)
+),
+Wait = fun F() ->
+    case atomics:get(Ready, 1) of
+        N when N =:= Count - First + 1 -> ok;
+        _ ->
+            timer:sleep(100),
+            F()
+    end
+end,
+Wait(),
+ok = file:write_file("/tmp/clients-ready", <<"ok">>),
+receive
+    stop -> halt()
+end.

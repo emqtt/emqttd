@@ -1,0 +1,79 @@
+Expected = list_to_integer(os:getenv("EXPECTED")),
+Snapshot = fun() ->
+    {ok, Status} = file:read_file("/proc/self/status"),
+    {match, [RSS]} = re:run(Status, <<"VmRSS:\\s+([0-9]+)">>, [{capture, [1], binary}]),
+    {ok, Stat} = file:read_file("/proc/self/stat"),
+    %% The command in parentheses can contain spaces. Fields 14 and 15 count CPU ticks.
+    [_, AfterName] = binary:split(Stat, <<") ">>),
+    [User, Sys] = lists:sublist(binary:split(AfterName, <<" ">>, [global]), 12, 2),
+    Ticks = binary_to_integer(User) + binary_to_integer(Sys),
+    Metrics = emqx_metrics:all(),
+    Values = [
+        erlang:monotonic_time(millisecond),
+        binary_to_integer(RSS) * 1024,
+        erlang:memory(processes),
+        recon_alloc:memory(allocated),
+        recon_alloc:memory(used),
+        Ticks,
+        proplists:get_value('messages.received', Metrics),
+        proplists:get_value('messages.delivered', Metrics),
+        length(emqx_cm:all_channels())
+    ],
+    ok = file:write_file(
+        "/tmp/node.csv", [lists:join($,, [integer_to_list(V) || V <- Values]), $\n], [append]
+    )
+end,
+case Phase of
+    baseline ->
+        [] = emqx_cm:all_channels(),
+        ok = file:write_file(
+            "/tmp/node.csv",
+            <<
+                "time_ms,rss_bytes,processes_bytes,allocated_bytes,used_bytes,cpu_ticks,"
+                "published_messages,delivered_messages,connections\n"
+            >>
+        ),
+        Snapshot();
+    steady ->
+        Pids = emqx_cm:all_channels(),
+        Expected = length(Pids),
+        {ok, File} = file:open("/tmp/process.csv", [write, raw, binary, delayed_write]),
+        ok = file:write(File, <<"sample,pid,memory_bytes,hibernated\n">>),
+        SamplePids = fun(T) ->
+            lists:foreach(
+                fun(Pid) ->
+                    [{memory, Bytes}, {current_function, MFA}] = process_info(Pid, [
+                        memory, current_function
+                    ]),
+                    Hibernate =
+                        case MFA of
+                            {erlang, hibernate, _} -> $1;
+                            _ -> $0
+                        end,
+                    ok = file:write(File, [
+                        integer_to_list(T),
+                        $,,
+                        pid_to_list(Pid),
+                        $,,
+                        integer_to_list(Bytes),
+                        $,,
+                        Hibernate,
+                        $\n
+                    ])
+                end,
+                Pids
+            )
+        end,
+        Start = erlang:monotonic_time(millisecond),
+        %% Eleven intervals cover two 60-second keepalive periods at different phases.
+        lists:foreach(
+            fun(I) ->
+                Deadline = Start + I * 11000,
+                timer:sleep(max(0, Deadline - erlang:monotonic_time(millisecond))),
+                Snapshot(),
+                SamplePids(I)
+            end,
+            lists:seq(0, 11)
+        ),
+        ok = file:close(File)
+end.

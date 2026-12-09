@@ -1,0 +1,35 @@
+{
+  "image_tag": "emqx/emqx-enterprise:6.3.3",
+  "image_id": "sha256:54778dba62a5cbcb03ca381c9bceb3d8a87cab9e3da155ed3607d994454df900",
+  "paired_runs_per_scenario": 3,
+  "max_paired_difference_pct": {
+    "idle-tcp": {
+      "rss": 7.14915,
+      "processes": 1.20091,
+      "mean": 1.26016,
+      "p50": 1.55039,
+      "p95": 0.0
+    },
+    "idle-tls13": {
+      "rss": 7.31008,
+      "processes": 2.09912,
+      "mean": 0.38965,
+      "p50": 0.489,
+      "p95": 0.0
+    },
+    "busy-tls13": {
+      "rss": 3.76335,
+      "processes": 3.2476,
+      "mean": 3.46193,
+      "p50": 0.18854,
+      "p95": 0.0
+    },
+    "sparse-echo": {
+      "rss": 21.77607,
+      "processes": 5.432,
+      "mean": 1.80656,
+      "p50": 0.84388,
+      "p95": 20.8
+    }
+  }
+}
