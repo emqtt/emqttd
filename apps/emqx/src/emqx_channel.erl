@@ -2371,7 +2371,7 @@ do_authenticate(
                 auth_cache = AuthCache
             }};
         {error, Reason} ->
-            log_auth_failure(Reason),
+            log_auth_failure(Reason, #{auth_method => AuthMethod}),
             {error, emqx_reason_codes:connack_error(Reason)}
     end;
 do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
@@ -2384,12 +2384,12 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
     end.
 
 log_auth_failure(Reason) ->
+    log_auth_failure(Reason, #{}).
+
+log_auth_failure(Reason, Details) ->
     ?SLOG_THROTTLE(
         warning,
-        #{
-            msg => authentication_failure,
-            reason => Reason
-        },
+        Details#{msg => authentication_failure, reason => Reason},
         #{tag => "AUTHN"}
     ).
 

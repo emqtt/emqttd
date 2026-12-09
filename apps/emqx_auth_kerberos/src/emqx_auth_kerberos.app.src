@@ -1,7 +1,7 @@
 %% -*- mode: erlang -*-
 {application, emqx_auth_kerberos, [
     {description, "EMQX Kerberos Authentication"},
-    {vsn, "0.1.0"},
+    {vsn, "0.1.1"},
     {registered, []},
     {mod, {emqx_auth_kerberos_app, []}},
     {applications, [

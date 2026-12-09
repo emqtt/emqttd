@@ -48,7 +48,7 @@ end).
     | {ok, map(), binary()}
     | {continue, map()}
     | {continue, binary(), map()}
-    | {error, not_authorized}.
+    | {error, not_authorized | enhanced_auth_username_mismatch}.
 authenticate(Credential) ->
     %% pre-hook quick authentication or
     %% if auth backend returning nothing but just 'ok'
