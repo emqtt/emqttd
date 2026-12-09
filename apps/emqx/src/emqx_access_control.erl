@@ -90,7 +90,7 @@ end).
     | {ok, authn_result(), authn_data()}
     | {continue, authn_cache()}
     | {continue, authn_data(), authn_cache()}
-    | {error, not_authorized}.
+    | {error, not_authorized | enhanced_auth_username_mismatch}.
 authenticate(Credential) ->
     %% pre-hook quick authentication or
     %% if auth backend returning nothing but just 'ok'
