@@ -5,6 +5,9 @@
 -module(emqx_authn_test_lib).
 
 -include("emqx_authn.hrl").
+-include_lib("emqx/include/emqx_hooks.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
+-include_lib("emqx/include/asserts.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
 -compile(nowarn_export_all).
@@ -103,4 +106,52 @@ t_clientid_override(TCConfig, Opts) when is_list(TCConfig) ->
     %% client did not specify an empty clientid.
     ?assertMatch(OriginalClientId, proplists:get_value(clientid, emqtt:info(C))),
     ok = emqtt:stop(C),
+    ok.
+
+scram_client_callbacks(Username, Password) ->
+    Method = <<"SCRAM-SHA-512">>,
+    First = sasl_auth_scram:client_first_message(Username),
+    Props = #{'Authentication-Method' => Method},
+    Init = fun() -> {Props#{'Authentication-Data' => First}, #{}} end,
+    Handle = fun(_, continue_authentication, #{'Authentication-Data' := Challenge}) ->
+        {continue, Proof, _} = sasl_auth_scram:check_server_first_message(Challenge, #{
+            client_first_message => First, password => Password, algorithm => sha512
+        }),
+        {continue, {?RC_CONTINUE_AUTHENTICATION, Props#{'Authentication-Data' => Proof}}, #{}}
+    end,
+    #{init => {Init, []}, handle_auth => Handle}.
+
+assert_authn_username_mismatch(AuthenticatorId, Callbacks) ->
+    Hook = 'client.check_authn_complete',
+    ClientId = <<"username-mismatch-test">>,
+    ok = emqx_hooks:add(Hook, {?MODULE, record_authn_result, [ClientId, self()]}, ?HP_HIGHEST),
+    on_exit(fun() -> emqx_hooks:del(Hook, {?MODULE, record_authn_result}) end),
+    MetricsId = emqx_authn_chains:metrics_id(?GLOBAL, AuthenticatorId),
+    Counters = fun() -> emqx_metrics_worker:get_counters(authn_metrics, MetricsId) end,
+    #{success := ProviderSuccess, failed := ProviderFailed} = Counters(),
+    Success = emqx_metrics:val('authentication.success'),
+    Failure = emqx_metrics:val('authentication.failure'),
+    {ok, Client} = emqtt:start_link(#{
+        proto_ver => v5,
+        clientid => ClientId,
+        username => <<"different-connect-name">>,
+        custom_auth_callbacks => Callbacks
+    }),
+    unlink(Client),
+    try
+        ?assertMatch({error, {not_authorized, _}}, emqtt:connect(Client)),
+        ?assertReceive({authn_complete, enhanced_auth_username_mismatch}),
+        ?assertNotReceive({authn_complete, _}, 0),
+        ?assertEqual(Success, emqx_metrics:val('authentication.success')),
+        ?assertEqual(Failure + 1, emqx_metrics:val('authentication.failure')),
+        ExpectedFailures = ProviderFailed + 1,
+        ?assertMatch(#{success := ProviderSuccess, failed := ExpectedFailures}, Counters())
+    after
+        catch emqtt:stop(Client)
+    end.
+
+record_authn_result(#{clientid := ClientId}, #{reason_code := Reason}, ClientId, Pid) ->
+    Pid ! {authn_complete, Reason},
+    ok;
+record_authn_result(_, _, _, _) ->
     ok.
