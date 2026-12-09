@@ -12,6 +12,10 @@
 
 -behaviour(minirest_api).
 
+%% `qs2ms/3' builds the match-spec variables `$2'.. `$N' with `binary_to_atom/2';
+%% N is bounded by the number of query parameters.
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -import(hoconsc, [mk/2, ref/1, ref/2]).
 
 -import(

@@ -304,7 +304,7 @@ lookup_client(GwName, ClientId, {M, F}) ->
         begin
             Info = emqx_gateway_cm:get_chan_info(GwName, ClientId, Pid),
             Stats = emqx_gateway_cm:get_chan_stats(GwName, ClientId, Pid),
-            M:F({{ClientId, Pid}, Info, Stats})
+            erlang:apply(M, F, [{{ClientId, Pid}, Info, Stats}])
         end
      || Pid <- emqx_gateway_cm:lookup_by_clientid(GwName, ClientId)
     ].
