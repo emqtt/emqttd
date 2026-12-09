@@ -1265,7 +1265,7 @@ listeners([]) ->
                     AcceptStats =
                         case emqx_listeners:accept_stats(Id, Bind) of
                             {error, _} -> [];
-                            AS -> [{accept_stats, {counters, 20, AS}}]
+                            AS -> [{accept_stats, {counters, 26, AS}}]
                         end;
                 false ->
                     CurrentConns = [],
@@ -2003,8 +2003,8 @@ indent_print({Key, Val}) ->
 
 %% Nested counters are indented two more spaces than their parent. Zero
 %% counters are not printed. Each block has its own key width: 27 fits the
-%% longest shutdown reason (`client_identifier_not_valid`), 20 fits the longest
-%% accept stat (`closed_other_reasons`). A longer key is padded, not truncated.
+%% longest shutdown reason (`client_identifier_not_valid`), 26 fits the longest
+%% accept stat (`closed_rate_limited_tarpit`). A longer key is padded, not truncated.
 indent_print_counter(Width, {Key, Count}) ->
     emqx_ctl:print("    ~ts: ~w~n", [string:pad(counter_key(Key), Width), Count]).
 

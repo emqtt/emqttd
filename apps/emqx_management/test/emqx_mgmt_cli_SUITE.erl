@@ -1508,6 +1508,41 @@ dump_client_stats(File, Batch, Sleep) ->
         str(Sleep)
     ]).
 
+-doc """
+Check that `listeners` prints the tarpit accept stat, the longest accept stat
+key, aligned with the other accept stats.
+""".
+t_listeners_accept_stats_tarpit(_Config) ->
+    Name = ?FUNCTION_NAME,
+    Id = emqx_listeners:listener_id(tcp, Name),
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    Conf = #{
+        <<"bind">> => iolist_to_binary(["127.0.0.1:", integer_to_list(Port)]),
+        <<"max_conn_rate">> => <<"1/1m">>,
+        <<"tarpit">> => #{<<"delay">> => <<"5s">>}
+    },
+    {ok, _} = emqx:update_config([listeners, tcp, Name], {create, Conf}),
+    try
+        TcpOpts = [binary, {active, false}],
+        %% Takes the only token of the connection rate limit.
+        {ok, Accepted} = gen_tcp:connect({127, 0, 0, 1}, Port, TcpOpts),
+        %% Refused by the rate limit and held in the tarpit.
+        {ok, Held} = gen_tcp:connect({127, 0, 0, 1}, Port, TcpOpts),
+        ?retry(
+            100,
+            20,
+            ?assertMatch(
+                #{accepted := 1, closed_rate_limited_tarpit := 1},
+                maps:from_list(accept_stats_lines(listener_block(atom_to_list(Id))))
+            )
+        ),
+        ok = gen_tcp:close(Held),
+        ok = gen_tcp:close(Accepted)
+    after
+        _ = emqx_listeners:stop_listener(Id),
+        _ = emqx:remove_config([listeners, tcp, Name])
+    end.
+
 %% Return the lines printed for one listener, without the listener id line.
 listener_block(Id) ->
     {ok, Output} = capture_ctl(["listeners"]),
@@ -1516,9 +1551,9 @@ listener_block(Id) ->
     lists:takewhile(fun(L) -> binary:first(L) =:= $\s end, Rest).
 
 %% Return the nested counters printed under `accept_stats`. Check that they
-%% are non-zero, follow the esockd order and have their colon in column 24.
+%% are non-zero, follow the esockd order and have their colon in column 30.
 accept_stats_lines(Block) ->
-    Stats = counter_lines(<<"accept_stats">>, 20, Block),
+    Stats = counter_lines(<<"accept_stats">>, 26, Block),
     Order = [
         accepted,
         closed_sys_limit,
@@ -1527,7 +1562,8 @@ accept_stats_lines(Block) ->
         closed_rate_limited,
         closed_early,
         closed_forbidden,
-        closed_other_reasons
+        closed_other_reasons,
+        closed_rate_limited_tarpit
     ],
     Keys = [K || {K, _} <- Stats],
     ?assertEqual([K || K <- Order, lists:member(K, Keys)], Keys),
