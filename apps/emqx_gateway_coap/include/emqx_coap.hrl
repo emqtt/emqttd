@@ -80,9 +80,10 @@
 ]).
 
 -type resource_context() :: {atom(), message_options()}.
+-type observe_topic() :: emqx_types:topic() | emqx_types:share().
 
 -type sub_data() :: #{
-    topic := emqx_types:topic(),
+    topic := observe_topic(),
     token := binary(),
     subopts := emqx_types:subopts(),
     resource_context => resource_context()

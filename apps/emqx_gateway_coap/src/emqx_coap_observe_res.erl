@@ -34,7 +34,7 @@
     resource_context => resource_context() | undefined
 }.
 
--type manager() :: #{emqx_types:topic() => res()}.
+-type manager() :: #{observe_topic() => res()}.
 
 %%--------------------------------------------------------------------
 %% API
@@ -70,11 +70,11 @@ update_subscription(#{topic := Topic, subopts := SubOpts} = SubData, Manager) ->
             Manager1
     end.
 
--spec remove(emqx_types:topic(), manager()) -> manager().
+-spec remove(observe_topic(), manager()) -> manager().
 remove(Topic, Manager) ->
     maps:remove(Topic, Manager).
 
--spec res_changed(emqx_types:topic(), manager()) -> undefined | {token(), seq_id(), manager()}.
+-spec res_changed(observe_topic(), manager()) -> undefined | {token(), seq_id(), manager()}.
 res_changed(Topic, Manager) ->
     case maps:get(Topic, Manager, undefined) of
         undefined ->

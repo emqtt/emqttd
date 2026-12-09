@@ -10,7 +10,7 @@
 -include_lib("emqx/include/emqx_access_control.hrl").
 -include("emqx_coap.hrl").
 
--export([handle_request/4, handle_request/6]).
+-export([handle_request/4, handle_request/6, parse_topic_filter/2]).
 
 -import(emqx_coap_medium, [reply/2, reply/3]).
 -import(emqx_coap_channel, [run_hooks/3]).
@@ -173,16 +173,37 @@ apply_publish_opts(Opts, MQTTMsg) ->
         Opts
     ).
 
+-spec parse_topic_filter(emqx_types:topic(), map()) ->
+    {ok, {observe_topic(), map()}} | error.
+parse_topic_filter(Topic, SubOpts) ->
+    try
+        {ParsedTopic, ParsedSubOpts} = emqx_topic:parse(Topic, SubOpts),
+        true = emqx_topic:validate(ParsedTopic),
+        {ok, {ParsedTopic, ParsedSubOpts}}
+    catch
+        error:_ -> error
+    end.
+
 subscribe(#coap_message{token = <<>>} = Msg, _, _, _, _) ->
     reply({error, bad_request}, <<"observe without token">>, Msg);
 subscribe(#coap_message{token = Token} = Msg, Topic, Ctx, CInfo, IsConnectionless) ->
-    #{qos := QoS} = SubOpts = get_sub_opts(Msg),
+    case parse_topic_filter(Topic, get_sub_opts(Msg)) of
+        {ok, {ParsedTopic, SubOpts}} ->
+            authorize_and_subscribe(
+                Msg, Token, ParsedTopic, SubOpts, Ctx, CInfo, IsConnectionless
+            );
+        error ->
+            reply({error, bad_request}, <<"invalid topic">>, Msg)
+    end.
+
+authorize_and_subscribe(Msg, Token, ParsedTopic, SubOpts, Ctx, CInfo, IsConnectionless) ->
+    #{qos := QoS} = SubOpts,
     Action = ?AUTHZ_SUBSCRIBE(QoS),
-    case emqx_coap_channel:validator(Action, Topic, Ctx, CInfo) of
+    AuthzTopic = emqx_topic:get_shared_real_topic(ParsedTopic),
+    case emqx_coap_channel:validator(Action, AuthzTopic, Ctx, CInfo) of
         allow ->
             #{clientid := ClientId} = CInfo,
-
-            MountTopic = mount(CInfo, Topic),
+            MountTopic = mount(CInfo, ParsedTopic),
             emqx_broker:subscribe(MountTopic, ClientId, SubOpts),
             maybe_run_session_subscribed(IsConnectionless, Ctx, CInfo, MountTopic, SubOpts),
             ?SUB(MountTopic, Token, SubOpts, Msg);
@@ -196,16 +217,24 @@ maybe_run_session_subscribed(false, Ctx, CInfo, MountTopic, SubOpts) ->
     run_hooks(Ctx, 'session.subscribed', [CInfo, MountTopic, SubOpts]).
 
 unsubscribe(Msg, Topic, Ctx, CInfo, Session) ->
-    MountTopic = mount(CInfo, Topic),
+    case parse_topic_filter(Topic, #{}) of
+        {ok, {ParsedTopic, _}} ->
+            unsubscribe_parsed(Msg, ParsedTopic, Ctx, CInfo, Session);
+        error ->
+            reply({error, bad_request}, <<"invalid topic">>, Msg)
+    end.
+
+unsubscribe_parsed(Msg, ParsedTopic, Ctx, CInfo, Session) ->
+    MountTopic = mount(CInfo, ParsedTopic),
     case emqx_coap_session:observe_matches(MountTopic, Msg, Session) of
-        true -> do_unsubscribe(Msg, Topic, MountTopic, Ctx, CInfo);
+        true -> do_unsubscribe(Msg, MountTopic, Ctx, CInfo);
         false -> reply({error, bad_request}, Msg)
     end.
 
-do_unsubscribe(Msg, Topic, MountTopic, Ctx, CInfo) ->
+do_unsubscribe(Msg, MountTopic, Ctx, CInfo) ->
     emqx_broker:unsubscribe(MountTopic),
-    run_hooks(Ctx, 'session.unsubscribed', [CInfo, Topic, mk_subopts()]),
+    run_hooks(Ctx, 'session.unsubscribed', [CInfo, MountTopic, mk_subopts()]),
     ?UNSUB(MountTopic, Msg).
 
 mount(#{mountpoint := Mountpoint}, Topic) ->
-    <<Mountpoint/binary, Topic/binary>>.
+    emqx_mountpoint:mount(Mountpoint, Topic).
