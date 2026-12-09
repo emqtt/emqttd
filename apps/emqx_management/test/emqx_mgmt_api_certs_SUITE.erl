@@ -1448,8 +1448,9 @@ t_list_trusted_certs(TCConfig) when is_list(TCConfig) ->
 
 -doc """
 Verifies that a `ca` file entry which is not a valid X.509 certificate is listed with its
-fingerprint only, and that this fingerprint deletes the entry. The file upload API does not
-check the content of a `ca` file, so such an entry can be in a bundle.
+fingerprint only, and that this fingerprint deletes the entry. The file upload API rejects
+such a file, but a bundle stored before that check can still hold one, so the test stores
+it through `emqx_managed_certs` directly.
 """.
 t_list_trusted_certs_malformed_entry() ->
     [{matrix, true}].
@@ -1460,9 +1461,11 @@ t_list_trusted_certs_malformed_entry(TCConfig) when is_list(TCConfig) ->
     BadDer = <<"not a certificate">>,
     BadPEM = public_key:pem_encode([{'Certificate', BadDer, not_encrypted}]),
     Bundle1 = <<"bundle1">>,
-    ?assertMatch(
-        {204, _},
-        upload_file_global(Bundle1, ?FILE_KIND_CA, <<BadPEM/binary, CA1/binary>>)
+    ?assertEqual(
+        ok,
+        emqx_managed_certs:add_managed_files(?global_ns, Bundle1, #{
+            ?FILE_KIND_CA => <<BadPEM/binary, CA1/binary>>
+        })
     ),
     BadFingerprint = binary:encode_hex(crypto:hash(sha256, BadDer)),
     {200, [BadEntry, #{<<"fingerprint">> := _, <<"subject">> := _}]} =
