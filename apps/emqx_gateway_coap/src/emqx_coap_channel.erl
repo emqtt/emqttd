@@ -20,7 +20,7 @@
 -export([
     init/2,
     handle_in/2,
-    handle_udp_proxy_in/2,
+    handle_udp_proxy_in/3,
     handle_frame_error/2,
     handle_deliver/2,
     handle_timeout/3,
@@ -60,7 +60,13 @@
     %% Connection State
     conn_state :: conn_state(),
     %% Session token to identity this connection
-    token :: binary() | undefined
+    token :: binary() | undefined,
+    %% The UDP source of the request being handled: the UDP proxy that
+    %% delivered it, or `undefined' for a connection without a UDP proxy.
+    %% It is `client' while a request with the client's token is handled, see
+    %% call_session_as_client/2. Between requests it is the source of the
+    %% downlink.
+    source = undefined :: emqx_coap_tm:source()
 }).
 
 -type channel() :: #channel{}.
@@ -155,7 +161,8 @@ init(
         session = emqx_coap_session:new(),
         keepalive = emqx_keepalive:init(Heartbeat),
         connection_required = maps:get(connection_required, Config, false),
-        conn_state = idle
+        conn_state = idle,
+        source = maps:get(udp_proxy_id, Config, undefined)
     }.
 
 validator(Action, Topic, Ctx, ClientInfo) ->
@@ -187,15 +194,21 @@ handle_in(Msg, Channel0) ->
 %% Only a request carries the client ID and token that check_auth_state/2 can
 %% verify, so other messages are dropped. The source can send them once one of
 %% its requests has been accepted and the downlink has moved to it.
--spec handle_udp_proxy_in(coap_message() | {frame_error, any()}, channel()) ->
+%% The session handles the request as one from `ProxyId'. The channel keeps
+%% `ProxyId' as its source only when the downlink moves to it.
+-spec handle_udp_proxy_in(coap_message() | {frame_error, any()}, pid(), channel()) ->
     {ok, channel()}
     | {ok, replies(), channel()}
     | {shutdown, Reason :: term(), channel()}
     | {shutdown, Reason :: term(), replies(), channel()}.
-handle_udp_proxy_in(Msg, Channel) ->
+handle_udp_proxy_in(Msg, ProxyId, Channel = #channel{source = Downlink}) ->
     case emqx_coap_message:is_request(Msg) of
         true ->
-            handle_in(Msg, Channel);
+            Result = handle_in(Msg, Channel#channel{source = ProxyId}),
+            case udp_proxy_decision(Result) of
+                commit -> Result;
+                reject -> set_result_source(Downlink, Result)
+            end;
         false ->
             ?SLOG(debug, #{
                 msg => "drop_coap_message_from_non_downlink_udp_source",
@@ -499,7 +512,7 @@ check_token(
         false ->
             case {ReqClientId, ReqToken} of
                 {ClientId, Token} when ReqClientId =/= undefined, ReqToken =/= undefined ->
-                    with_udp_proxy_decision(commit, call_session(handle_request, Msg, Channel));
+                    with_udp_proxy_decision(commit, call_session_as_client(Msg, Channel));
                 {ClientId, ReqToken1} when
                     ReqClientId =/= undefined, ReqToken1 =/= undefined, ReqToken1 =/= Token
                 ->
@@ -561,7 +574,7 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
             NChannel = ensure_connected(Channel0),
             %% The channel is connected without a connection request. The
             %% connection process writes the channel info on this event.
-            Result = with_connected_event(call_session(handle_request, Msg, NChannel)),
+            Result = with_connected_event(call_session_as_client(Msg, NChannel)),
             with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
@@ -591,6 +604,28 @@ with_udp_proxy_decision(Decision, {ok, Replies, Channel}) when is_list(Replies) 
     {ok, [{udp_proxy, Decision} | Replies], Channel};
 with_udp_proxy_decision(_Decision, Shutdown) ->
     Shutdown.
+
+%% The decision that the connection takes from the replies: the last one, or
+%% `reject' when there is none.
+udp_proxy_decision({ok, {udp_proxy, Decision}, _Channel}) ->
+    Decision;
+udp_proxy_decision({ok, Replies, _Channel}) when is_list(Replies) ->
+    lists:foldl(
+        fun
+            ({udp_proxy, Decision}, _Acc) -> Decision;
+            (_Reply, Acc) -> Acc
+        end,
+        reject,
+        Replies
+    );
+udp_proxy_decision(_Result) ->
+    reject.
+
+%% The channel is the last element of each result.
+set_result_source(Source, Result) ->
+    N = tuple_size(Result),
+    Channel = element(N, Result),
+    setelement(N, Result, Channel#channel{source = Source}).
 
 %% A session that was created with a peer certificate can be resumed only by a
 %% connection that presents the same certificate.
@@ -871,9 +906,20 @@ shutdown_and_reply(Reason, Reply, Channel) ->
 %% Call Chain
 %%--------------------------------------------------------------------
 
+call_session(handle_request, Msg, #channel{session = Session, source = Source} = Channel) ->
+    Result = emqx_coap_session:handle_request(Source, Msg, Session),
+    handle_result(Result, Channel);
 call_session(Fun, Msg, #channel{session = Session} = Channel) ->
     Result = emqx_coap_session:Fun(Msg, Session),
     handle_result(Result, Channel).
+
+%% A request with the client ID and the token of the client. Only the client
+%% can send it, and it can send it from any address, also when its address
+%% changes between a request and its retransmission. So the exchange is not
+%% tied to the source of the request.
+call_session_as_client(Msg, #channel{source = Source} = Channel) ->
+    Result = call_session(handle_request, Msg, Channel#channel{source = client}),
+    set_result_source(Source, Result).
 
 handle_result(Result, Channel) ->
     iter(
@@ -1028,8 +1074,8 @@ process_subscribe({Sub, Msg}, Result, #channel{session = Session} = Channel, Ite
     iter([session, fun process_session/4 | Iter], Result2, Channel).
 
 %% leaf node
-process_reply(Reply, Result, #channel{session = Session} = Channel, _) ->
-    Session2 = emqx_coap_session:set_reply(Reply, Session),
+process_reply(Reply, Result, #channel{session = Session, source = Source} = Channel, _) ->
+    Session2 = emqx_coap_session:set_reply(Source, Reply, Session),
     Outs = maps:get(out, Result, []),
     Outs2 = lists:reverse(Outs),
     Events = maps:get(events, Result, []),
