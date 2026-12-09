@@ -761,25 +761,11 @@ qs(K1, V1, K2, V2, Type) ->
 
 qs(K, Value0, Type) ->
     try
-        qs(K, to_type(single_value(Value0, Type), Type))
+        qs(K, to_type(Value0, Type))
     catch
         throw:bad_value_type ->
             throw({bad_value_type, {K, Type, Value0}})
     end.
-
-%% A repeated query parameter arrives as the list of its values, in request order.
-%% A `binary' parameter can take a list, for example several client IDs. For the other
-%% types, only the last value is used.
-single_value([_ | _] = Values, Type) when
-    Type =:= atom;
-    Type =:= integer;
-    Type =:= timestamp;
-    Type =:= ip;
-    Type =:= ip_port
-->
-    lists:last(Values);
-single_value(Value, _Type) ->
-    Value.
 
 qs(<<"gte_", Key/binary>>, Value) ->
     {binary_to_existing_atom(Key, utf8), '>=', Value};
@@ -976,28 +962,6 @@ params2qs_test_() ->
         ?_assertEqual(
             {1, {[{ip_port, '=:=', {{0, 0, 0, 0, 0, 0, 0, 1}, 8888}}], []}},
             parse_qstring([{<<"ip_port">>, <<"::1:8888">>}], QSchema)
-        ),
-        ?_assertEqual(
-            {3, {[{atom, '=:=', b}, {int, '=:=', 2}, {ip, '=:=', {127, 0, 0, 2}}], []}},
-            parse_qstring(
-                [
-                    {<<"atom">>, [<<"a">>, <<"b">>]},
-                    {<<"int">>, [<<"1">>, <<"2">>]},
-                    {<<"ip">>, [<<"127.0.0.1">>, <<"127.0.0.2">>]}
-                ],
-                QSchema
-            )
-        ),
-        ?_assertEqual(
-            {1, {[{range, '>=', 2, '=<', 5}], []}},
-            parse_qstring(
-                [{<<"gte_range">>, [<<"1">>, <<"2">>]}, {<<"lte_range">>, <<"5">>}],
-                QSchema
-            )
-        ),
-        ?_assertEqual(
-            {1, {[{str, '=:=', [<<"a">>, <<"b">>]}], []}},
-            parse_qstring([{<<"str">>, [<<"a">>, <<"b">>]}], QSchema)
         ),
         ?_assertThrow(
             {bad_value_type, {<<"ip">>, ip, <<"helloworld">>}},

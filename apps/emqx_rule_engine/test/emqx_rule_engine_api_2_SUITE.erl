@@ -1371,21 +1371,6 @@ t_filter_by_source_and_action(_Config) ->
 
     ok.
 
-%% A repeated single-value filter uses its last value. The rules API passes the raw query
-%% string to the query parser, so the repeated `enable' arrives there as a list.
-t_filter_by_repeated_enable(_Config) ->
-    {201, #{<<"id">> := EnabledId}} = create_rule(#{<<"enable">> => true}),
-    {201, #{<<"id">> := DisabledId}} = create_rule(#{<<"enable">> => false}),
-    ?assertEqual(
-        {200, [DisabledId]},
-        list_rules_just_ids([{<<"enable">>, <<"true">>}, {<<"enable">>, <<"false">>}])
-    ),
-    ?assertEqual(
-        {200, [EnabledId]},
-        list_rules_just_ids([{<<"enable">>, <<"false">>}, {<<"enable">>, <<"true">>}])
-    ),
-    ok.
-
 %% Checks that creating a rule with a `null' JSON value id is forbidden.
 t_create_rule_with_null_id(_Config) ->
     ?assertMatch(
