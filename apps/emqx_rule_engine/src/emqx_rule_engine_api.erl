@@ -905,7 +905,7 @@ wrap(Xs) when is_list(Xs) -> Xs;
 wrap(X) -> [X].
 
 generate_match_spec(Namespace, Qs) ->
-    {MatchHead, Conds} = match_enable(Qs),
+    {MatchHead, Conds} = match_enable(Qs, '$2'),
     NsSpec =
         case Namespace of
             all -> '_';
@@ -914,11 +914,11 @@ generate_match_spec(Namespace, Qs) ->
     [{{?KEY(NsSpec, '_'), MatchHead}, Conds, ['$_']}].
 
 %% Only the enable filter is handled by ETS. The other filters run in run_fuzzy_match/2.
-match_enable([]) ->
+match_enable([], _MatchVar) ->
     {#{}, []};
-match_enable(Filters) ->
-    Conditions = lists:map(fun({enable, Op, Value}) -> {Op, '$2', Value} end, Filters),
-    {#{enable => '$2'}, Conditions}.
+match_enable(Filters, MatchVar) ->
+    Conditions = lists:map(fun({enable, Op, Value}) -> {Op, MatchVar, Value} end, Filters),
+    {#{enable => MatchVar}, Conditions}.
 
 fuzzy_match_fun([]) ->
     undefined;
