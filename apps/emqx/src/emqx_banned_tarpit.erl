@@ -65,7 +65,7 @@ process is not expected to crash, so that is accepted.
 admit() ->
     case emqx_config:get([banned, tarpit], #{}) of
         #{delay := Delay, max := Max} when Delay > 0, Max > 0 ->
-            take_slot(Delay, Max, persistent_term:get(?COUNTER_KEY, undefined));
+            take_slot(Delay, Max, get_counter());
         _ ->
             false
     end.
@@ -73,7 +73,7 @@ admit() ->
 -doc "Return the number of taken tarpit slots on this node.".
 -spec count() -> non_neg_integer().
 count() ->
-    case persistent_term:get(?COUNTER_KEY, undefined) of
+    case get_counter() of
         undefined -> 0;
         Counter -> atomics:get(Counter, 1)
     end.
@@ -151,7 +151,7 @@ handle_info(_Info, Counter) ->
 %% The counter outlives a restart. A restarted process has no holder, so it
 %% sets the counter to 0.
 init_counter() ->
-    case persistent_term:get(?COUNTER_KEY, undefined) of
+    case get_counter() of
         undefined ->
             Counter = atomics:new(1, [{signed, false}]),
             ok = persistent_term:put(?COUNTER_KEY, Counter),
@@ -160,3 +160,7 @@ init_counter() ->
             ok = atomics:put(Counter, 1, 0),
             Counter
     end.
+
+%% `undefined' until this process first starts.
+get_counter() ->
+    persistent_term:get(?COUNTER_KEY, undefined).
