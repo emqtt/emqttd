@@ -226,6 +226,20 @@ t_get_db(Config) ->
     ),
     ?ON(N1, emqx_ds_raft_test_helpers:wait_db_transitions_done(messages)).
 
+-doc "An unknown durable storage name returns 404 and does not create an atom.".
+t_get_unknown_db(Config) ->
+    [N1 | _] = ?config(cluster, Config),
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    DB = <<"unknown_", (binary:encode_hex(crypto:strong_rand_bytes(8)))/binary, Suffix/binary>>,
+    ?assertMatch({error, _}, erpc:call(N1, emqx_utils, safe_to_existing_atom, [DB])),
+    ?assertMatch({error, {_, 404, _}}, request_api(get, ["ds", "storages", DB], Config)),
+    ?assertMatch(
+        {error, {_, 404, _}},
+        request_api(get, ["ds", "storages", DB, "replicas"], Config)
+    ),
+    ?assertMatch({error, _}, erpc:call(N1, emqx_utils, safe_to_existing_atom, [DB])),
+    ok.
+
 t_get_replicas(Config) ->
     %% Unknown DBs must result in error 404:
     ?assertMatch(

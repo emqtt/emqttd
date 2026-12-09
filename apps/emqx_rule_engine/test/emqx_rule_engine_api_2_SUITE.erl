@@ -1371,6 +1371,38 @@ t_filter_by_source_and_action(_Config) ->
 
     ok.
 
+-doc """
+The `enable` filter of `GET /rules` accepts only `true` and `false`.
+Any other value, and a repeated parameter, returns 400 and does not create an atom.
+""".
+t_filter_by_enable(_Config) ->
+    {201, #{<<"id">> := Id1}} = create_rule(#{<<"enable">> => true}),
+    {201, #{<<"id">> := Id2}} = create_rule(#{<<"enable">> => false}),
+    ?assertEqual({200, [Id1]}, list_rules_just_ids([{<<"enable">>, <<"true">>}])),
+    ?assertEqual({200, [Id2]}, list_rules_just_ids([{<<"enable">>, <<"false">>}])),
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    Unknown =
+        <<"unknown_", (binary:encode_hex(crypto:strong_rand_bytes(8)))/binary, Suffix/binary>>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    lists:foreach(
+        fun(QS) ->
+            ?assertMatch(
+                {400, #{<<"code">> := <<"BAD_REQUEST">>}},
+                list_rules(QS),
+                #{query => QS}
+            )
+        end,
+        [
+            [{<<"enable">>, Unknown}],
+            [{<<"enable">>, <<"ok">>}],
+            [{<<"enable">>, <<"TRUE">>}],
+            [{<<"enable">>, <<"true">>}, {<<"enable">>, <<"false">>}],
+            [{<<"enable">>, <<"true">>}, {<<"enable">>, <<"true">>}]
+        ]
+    ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    ok.
+
 %% Checks that creating a rule with a `null' JSON value id is forbidden.
 t_create_rule_with_null_id(_Config) ->
     ?assertMatch(

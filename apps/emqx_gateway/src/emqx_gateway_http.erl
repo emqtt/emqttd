@@ -245,11 +245,11 @@ authn(GwName) ->
 authn(GwName, ListenerId) ->
     {_, Type, Name} = emqx_gateway_utils:parse_listener_id(ListenerId),
     Path = [gateway, GwName, listeners, Type, Name, ?AUTHN],
+    %% Read the config first: it raises `config_not_found` for a listener that is not configured,
+    %% so the chain name below is built only for a configured listener.
+    Conf = emqx:get_raw_config(Path),
     ChainName = emqx_gateway_utils:listener_chain(GwName, Type, Name),
-    wrap_chain_name(
-        ChainName,
-        emqx_utils:redact(emqx_utils_maps:jsonable_map(emqx:get_raw_config(Path)))
-    ).
+    wrap_chain_name(ChainName, emqx_utils:redact(emqx_utils_maps:jsonable_map(Conf))).
 
 wrap_chain_name(ChainName, Conf) ->
     case emqx_authn_chains:list_authenticators(ChainName) of
@@ -304,7 +304,7 @@ lookup_client(GwName, ClientId, {M, F}) ->
         begin
             Info = emqx_gateway_cm:get_chan_info(GwName, ClientId, Pid),
             Stats = emqx_gateway_cm:get_chan_stats(GwName, ClientId, Pid),
-            M:F({{ClientId, Pid}, Info, Stats})
+            erlang:apply(M, F, [{{ClientId, Pid}, Info, Stats}])
         end
      || Pid <- emqx_gateway_cm:lookup_by_clientid(GwName, ClientId)
     ].

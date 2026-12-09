@@ -134,7 +134,7 @@ end).
 ).
 
 -define(RULE_QS_SCHEMA, [
-    {<<"enable">>, atom},
+    {<<"enable">>, boolean},
     {<<"from">>, binary},
     {<<"like_id">>, binary},
     {<<"like_from">>, binary},
@@ -395,7 +395,7 @@ only_global_qs_param() ->
             false when Namespace0 == ?global_ns -> all;
             _ -> Namespace0
         end,
-    case
+    try
         emqx_mgmt_api:node_query(
             node(),
             ?RULE_TAB,
@@ -412,6 +412,9 @@ only_global_qs_param() ->
             {500, #{code => <<"NODE_DOWN">>, message => Message}};
         Result ->
             {200, Result}
+    catch
+        throw:{bad_value_type, Reason} ->
+            {400, #{code => 'BAD_REQUEST', message => emqx_mgmt_api:format_bad_value_type(Reason)}}
     end;
 '/rules'(post, #{body := Params0} = Req) ->
     Namespace = get_namespace(Req),

@@ -392,6 +392,40 @@ t_cluster_invite_async(Config) ->
     ),
     ok.
 
+-doc "`force_leave` with a node that is not a cluster member returns 400 and does not create an atom.".
+t_force_leave_unknown_node(_TCConfig) ->
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    Unknown =
+        <<"unknown_", (binary:encode_hex(crypto:strong_rand_bytes(8)))/binary, Suffix/binary>>,
+    [_, Host] = binary:split(atom_to_binary(node()), <<"@">>),
+    FullName = <<Unknown/binary, "@", Host/binary>>,
+    ?assertError(badarg, binary_to_existing_atom(FullName)),
+    NotInCluster = <<"node_not_in_cluster">>,
+    NotMember = <<"not_a_member@", Host/binary>>,
+    _ = binary_to_atom(NotMember),
+    lists:foreach(
+        fun(Name) ->
+            ?assertMatch(
+                {400, #{<<"code">> := <<"BAD_REQUEST">>, <<"message">> := NotInCluster}},
+                force_leave(Name),
+                #{name => Name}
+            )
+        end,
+        [FullName, NotMember]
+    ),
+    ?assertError(badarg, binary_to_existing_atom(FullName)),
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Can't leave self">>}},
+        force_leave(atom_to_binary(node()))
+    ),
+    ok.
+
+force_leave(Node) ->
+    emqx_mgmt_api_test_util:simple_request(#{
+        method => delete,
+        url => emqx_mgmt_api_test_util:api_path(["cluster", Node, "force_leave"])
+    }).
+
 t_cluster_info(_TCConfig) ->
     ?assertMatch(
         {200, #{

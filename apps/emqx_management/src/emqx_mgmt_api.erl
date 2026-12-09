@@ -34,6 +34,7 @@
     parse_pager_params/1,
     parse_cont_pager_params/2,
     parse_qstring/2,
+    format_bad_value_type/1,
     init_query_result/0,
     init_query_state/5,
     reset_query_state/1,
@@ -60,7 +61,7 @@
 -type query_params() :: list() | map().
 
 -type query_schema() :: [
-    {Key :: binary(), Type :: atom | binary | integer | timestamp | ip | ip_port}
+    {Key :: binary(), Type :: atom | boolean | binary | integer | timestamp | ip | ip_port}
 ].
 
 -type query_to_match_spec_fun() :: fun((list(), list()) -> match_spec_and_filter()).
@@ -759,6 +760,14 @@ qs(K1, V1, K2, V2, Type) ->
     {Key, Op2, NV2} = qs(K2, V2, Type),
     {Key, Op1, NV1, Op2, NV2}.
 
+-doc """
+Return the HTTP 400 message for the reason of a `{bad_value_type, Reason}` throw.
+The message names the query parameter and does not repeat its value.
+""".
+-spec format_bad_value_type({binary(), term(), term()}) -> binary().
+format_bad_value_type({Key, _Type, _Value}) ->
+    <<"invalid value for query parameter: ", Key/binary>>.
+
 qs(K, Value0, Type) ->
     try
         qs(K, to_type(Value0, Type))
@@ -860,6 +869,8 @@ to_type(V, TargetType) ->
 
 to_type_(V, atom) ->
     to_atom(V);
+to_type_(V, boolean) ->
+    to_boolean(V);
 to_type_(V, integer) ->
     to_integer(V);
 to_type_(V, timestamp) ->
@@ -876,7 +887,14 @@ to_type_(V, _) ->
 to_atom(A) when is_atom(A) ->
     A;
 to_atom(B) when is_binary(B) ->
-    binary_to_atom(B, utf8).
+    binary_to_existing_atom(B, utf8).
+
+to_boolean(B) when is_boolean(B) ->
+    B;
+to_boolean(<<"true">>) ->
+    true;
+to_boolean(<<"false">>) ->
+    false.
 
 to_integer(I) when is_integer(I) ->
     I;
@@ -974,6 +992,35 @@ params2qs_test_() ->
         ?_assertThrow(
             {bad_value_type, {<<"ip_port">>, ip_port, <<"helloworld:abcd">>}},
             parse_qstring([{<<"ip_port">>, <<"helloworld:abcd">>}], QSchema)
+        )
+    ].
+
+params2qs_atom_test() ->
+    QSchema = [{<<"atom">>, atom}],
+    Unknown = iolist_to_binary(["no_such_atom_", integer_to_list(erlang:unique_integer([positive]))]),
+    AtomCount = erlang:system_info(atom_count),
+    ?assertThrow(
+        {bad_value_type, {<<"atom">>, atom, Unknown}},
+        parse_qstring([{<<"atom">>, Unknown}], QSchema)
+    ),
+    ?assertEqual(AtomCount, erlang:system_info(atom_count)),
+    ?assertThrow(
+        {bad_value_type, {<<"atom">>, atom, [<<"ok">>, <<"ok">>]}},
+        parse_qstring([{<<"atom">>, [<<"ok">>, <<"ok">>]}], QSchema)
+    ).
+
+params2qs_boolean_test_() ->
+    QSchema = [{<<"bool">>, boolean}],
+    Parse = fun(V) -> parse_qstring([{<<"bool">>, V}], QSchema) end,
+    [
+        ?_assertEqual({1, {[{bool, '=:=', true}], []}}, Parse(<<"true">>)),
+        ?_assertEqual({1, {[{bool, '=:=', false}], []}}, Parse(<<"false">>)),
+        ?_assertEqual({1, {[{bool, '=:=', true}], []}}, Parse(true)),
+        ?_assertThrow({bad_value_type, {<<"bool">>, boolean, <<"ok">>}}, Parse(<<"ok">>)),
+        ?_assertThrow({bad_value_type, {<<"bool">>, boolean, <<"TRUE">>}}, Parse(<<"TRUE">>)),
+        ?_assertThrow(
+            {bad_value_type, {<<"bool">>, boolean, [<<"true">>, <<"false">>]}},
+            Parse([<<"true">>, <<"false">>])
         )
     ].
 

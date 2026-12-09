@@ -1104,6 +1104,23 @@ t_listeners_authn(_) ->
     {404, _} = request(delete, "/gateways/stomp/listeners/not_exists"),
     ok.
 
+-doc """
+The authentication endpoints of a listener that is not configured return the same status as
+before and do not create an atom for the listener id.
+""".
+t_listeners_authn_unknown_listener(_) ->
+    init_gw("stomp"),
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    Name = <<"unknown_", (binary:encode_hex(crypto:strong_rand_bytes(8)))/binary, Suffix/binary>>,
+    Id = <<"stomp:tcp:", Name/binary>>,
+    ?assertError(badarg, binary_to_existing_atom(Id)),
+    Path = "/gateways/stomp/listeners/" ++ binary_to_list(Id) ++ "/authentication",
+    ?assertMatch({204, _}, request(get, Path)),
+    ?assertMatch({404, _}, request(get, Path ++ "/users")),
+    ?assertMatch({404, _}, request(get, Path ++ "/users/foo")),
+    ?assertError(badarg, binary_to_existing_atom(Id)),
+    ok.
+
 t_listeners_authn_redacts_secret(_) ->
     GwConf = #{
         name => <<"stomp">>,
@@ -1392,6 +1409,33 @@ t_clients(_) ->
     {200, NoClients2} = request(get, Path),
     ?assertMatch(#{data := []}, NoClients2),
     emqx_gateway_test_utils:sn_client_disconnect(ClientSocket),
+    ok.
+
+-doc """
+An unknown `conn_state` value returns 400 and does not create an atom,
+with and without the `node` filter.
+""".
+t_clients_unknown_conn_state(_) ->
+    init_gw("stomp"),
+    Path = "/gateways/stomp/clients",
+    Suffix = integer_to_binary(erlang:unique_integer([positive])),
+    Unknown =
+        <<"unknown_", (binary:encode_hex(crypto:strong_rand_bytes(8)))/binary, Suffix/binary>>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    Node = atom_to_binary(node()),
+    ?assertMatch(
+        {400, #{code := <<"BAD_REQUEST">>}}, request(get, Path, [{<<"conn_state">>, Unknown}])
+    ),
+    ?assertMatch(
+        {400, #{code := <<"BAD_REQUEST">>}},
+        request(get, Path, [{<<"node">>, Node}, {<<"conn_state">>, Unknown}])
+    ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    ?assertMatch({200, #{data := []}}, request(get, Path, [{<<"conn_state">>, <<"connected">>}])),
+    ?assertMatch(
+        {200, #{data := []}},
+        request(get, Path, [{<<"node">>, Node}, {<<"conn_state">>, <<"connected">>}])
+    ),
     ok.
 
 t_authn_fuzzy_search(_) ->

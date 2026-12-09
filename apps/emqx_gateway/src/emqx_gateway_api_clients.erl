@@ -12,6 +12,10 @@
 
 -behaviour(minirest_api).
 
+%% `qs2ms/3' builds the match-spec variables `$2'.. `$N' with `binary_to_atom/2';
+%% N is bounded by the number of query parameters.
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -import(hoconsc, [mk/2, ref/1, ref/2]).
 
 -import(
@@ -112,14 +116,7 @@ clients(get, #{
                     case emqx_utils:safe_to_existing_atom(Node0) of
                         {ok, Node1} ->
                             QStringWithoutNode = maps:without([<<"node">>], QString),
-                            emqx_mgmt_api:node_query(
-                                Node1,
-                                TabName,
-                                QStringWithoutNode,
-                                ?CLIENT_QSCHEMA,
-                                fun ?MODULE:qs2ms/2,
-                                fun ?MODULE:format_channel_info/2
-                            );
+                            node_query(Node1, TabName, QStringWithoutNode);
                         {error, _} ->
                             {error, Node0, {badrpc, <<"invalid node">>}}
                     end
@@ -127,6 +124,9 @@ clients(get, #{
         case Result of
             {error, page_limit_invalid} ->
                 {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
+            {error, invalid_query_string_param, Reason} ->
+                Message = emqx_mgmt_api:format_bad_value_type(Reason),
+                {400, #{code => ?BAD_REQUEST, message => Message}};
             {error, Node, Error} ->
                 Message = list_to_binary(
                     io_lib:format("bad rpc call ~p, Reason ~p", [Node, Error])
@@ -137,6 +137,21 @@ clients(get, #{
         end
     end,
     with_gateway(Name0, Fun).
+
+node_query(Node, TabName, QString) ->
+    try
+        emqx_mgmt_api:node_query(
+            Node,
+            TabName,
+            QString,
+            ?CLIENT_QSCHEMA,
+            fun ?MODULE:qs2ms/2,
+            fun ?MODULE:format_channel_info/2
+        )
+    catch
+        throw:{bad_value_type, Reason} ->
+            {error, invalid_query_string_param, Reason}
+    end.
 
 clients_insta(get, #{
     bindings := #{
