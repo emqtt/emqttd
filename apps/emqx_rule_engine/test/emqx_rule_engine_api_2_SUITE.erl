@@ -1371,6 +1371,88 @@ t_filter_by_source_and_action(_Config) ->
 
     ok.
 
+%% A repeated single-value query parameter uses its first value, as in the APIs that check
+%% their query parameters against the schema.
+t_repeated_enable_uses_first_value(_Config) ->
+    {201, #{<<"id">> := EnabledId}} = create_rule(#{<<"enable">> => true}),
+    {201, #{<<"id">> := DisabledId}} = create_rule(#{<<"enable">> => false}),
+    ?assertEqual(
+        {200, [EnabledId]},
+        list_rules_just_ids([{<<"enable">>, <<"true">>}, {<<"enable">>, <<"false">>}])
+    ),
+    ?assertEqual(
+        {200, [DisabledId]},
+        list_rules_just_ids([{<<"enable">>, <<"false">>}, {<<"enable">>, <<"true">>}])
+    ),
+    ok.
+
+t_repeated_pager_params_use_first_value(_Config) ->
+    lists:foreach(fun(_) -> {201, _} = create_rule() end, lists:seq(1, 3)),
+    {200, Single} = list_rules([{<<"page">>, <<"2">>}, {<<"limit">>, <<"1">>}]),
+    ?assertMatch(#{<<"meta">> := #{<<"page">> := 2, <<"limit">> := 1}, <<"data">> := [_]}, Single),
+    ?assertEqual(
+        {200, Single},
+        list_rules([
+            {<<"page">>, <<"2">>},
+            {<<"page">>, <<"1">>},
+            {<<"limit">>, <<"1">>},
+            {<<"limit">>, <<"3">>}
+        ])
+    ),
+    ok.
+
+t_repeated_filter_params_use_first_value(_Config) ->
+    {201, _} = create_rule(#{<<"id">> => <<"aaa">>, <<"sql">> => <<"select true from \"t/a\"">>}),
+    {201, _} = create_rule(#{<<"id">> => <<"bbb">>, <<"sql">> => <<"select true from \"t/b\"">>}),
+    ?assertEqual(
+        {200, [<<"aaa">>]},
+        list_rules_just_ids([{<<"like_id">>, <<"aa">>}, {<<"like_id">>, <<"bb">>}])
+    ),
+    ?assertEqual(
+        {200, [<<"bbb">>]},
+        list_rules_just_ids([{<<"from">>, <<"t/b">>}, {<<"from">>, <<"t/a">>}])
+    ),
+    ok.
+
+%% The first `ns' value is the namespace that is both authorized and queried.
+t_repeated_ns_uses_first_value(TCConfig0) when is_list(TCConfig0) ->
+    Node = node(),
+    {ok, APIKey} = erpc:call(Node, emqx_common_test_http, create_default_app, []),
+    TCConfig = [{node, Node}, {api_key, APIKey} | TCConfig0],
+    AuthHeaderGlobal = emqx_common_test_http:auth_header(APIKey),
+    NS1 = <<"ns1">>,
+    NS2 = <<"ns2">>,
+    AuthHeaderNS1 = ensure_namespaced_api_key(NS1, TCConfig),
+    AuthHeaderNS2 = ensure_namespaced_api_key(NS2, TCConfig),
+    {201, _} = create(rule_config(#{<<"id">> => <<"r1">>}), [
+        {auth_header, AuthHeaderNS1} | TCConfig
+    ]),
+    {201, _} = create(rule_config(#{<<"id">> => <<"r2">>}), [
+        {auth_header, AuthHeaderNS2} | TCConfig
+    ]),
+    ListNs = fun(AuthHeader, Namespaces) ->
+        emqx_bridge_v2_testlib:simple_request(#{
+            method => get,
+            url => emqx_mgmt_api_test_util:api_path(["rules"]),
+            auth_header => AuthHeader,
+            query_params => [{<<"ns">>, NS} || NS <- Namespaces]
+        })
+    end,
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"id">> := <<"r1">>}]}},
+        ListNs(AuthHeaderGlobal, [NS1, NS2])
+    ),
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"id">> := <<"r2">>}]}},
+        ListNs(AuthHeaderGlobal, [NS2, NS1])
+    ),
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"id">> := <<"r1">>}]}},
+        ListNs(AuthHeaderNS1, [NS1, NS2])
+    ),
+    ?assertMatch({403, _}, ListNs(AuthHeaderNS1, [NS2, NS1])),
+    ok.
+
 %% Checks that creating a rule with a `null' JSON value id is forbidden.
 t_create_rule_with_null_id(_Config) ->
     ?assertMatch(
