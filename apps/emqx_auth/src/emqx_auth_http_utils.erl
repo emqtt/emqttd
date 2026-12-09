@@ -442,11 +442,11 @@ validate_path(Path) ->
 %% from the start of the current segment, or -1 when the segment has another byte.
 has_dot_segment(<<>>, Dots) ->
     is_dot_segment(Dots);
-has_dot_segment(<<C, Rest/binary>>, Dots) when C =:= $/; C =:= $\\ ->
+has_dot_segment(<<C, Rest/binary>>, Dots) when C =:= $/ orelse C =:= $\\ ->
     is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
-has_dot_segment(<<"%2", C, Rest/binary>>, Dots) when C =:= $f; C =:= $F ->
+has_dot_segment(<<"%2", C, Rest/binary>>, Dots) when C =:= $f orelse C =:= $F ->
     is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
-has_dot_segment(<<"%5", C, Rest/binary>>, Dots) when C =:= $c; C =:= $C ->
+has_dot_segment(<<"%5", C, Rest/binary>>, Dots) when C =:= $c orelse C =:= $C ->
     is_dot_segment(Dots) orelse has_dot_segment(Rest, 0);
 has_dot_segment(<<".", Rest/binary>>, Dots) when Dots >= 0 ->
     has_dot_segment(Rest, Dots + 1);

@@ -151,7 +151,7 @@ schema("/configs") ->
         }
     };
 schema("/configs_reset/:rootname") ->
-    Paths = lists:map(fun({Path, _}) -> binary_to_atom(Path) end, config_list()),
+    Paths = lists:map(fun({Path, _}) -> binary_to_existing_atom(Path, utf8) end, config_list()),
     #{
         'operationId' => config_reset,
         post => #{
@@ -347,7 +347,7 @@ global administrator only.
 configs_get_content_type(Headers) ->
     find_suitable_accept(Headers, [<<"text/plain">>, <<"application/json">>]).
 
-find_suitable_accept(Headers, Preferences) when is_list(Preferences), length(Preferences) > 0 ->
+find_suitable_accept(Headers, [Preferred | _] = Preferences) when is_list(Preferences) ->
     AcceptVal = maps:get(<<"accept">>, Headers, <<"*/*">>),
     %% Multiple types, weighted with the quality value syntax:
     %% Accept: text/html, application/xhtml+xml, application/xml;q=0.9, image/webp, */*;q=0.8
@@ -360,12 +360,12 @@ find_suitable_accept(Headers, Preferences) when is_list(Preferences), length(Pre
     ),
     case lists:member(<<"*/*">>, Accepts) of
         true ->
-            {ok, lists:nth(1, Preferences)};
+            {ok, Preferred};
         false ->
             Found = lists:filter(fun(Accept) -> lists:member(Accept, Accepts) end, Preferences),
             case Found of
                 [] -> {error, no_suitable_accept};
-                _ -> {ok, lists:nth(1, Found)}
+                [First | _] -> {ok, First}
             end
     end.
 

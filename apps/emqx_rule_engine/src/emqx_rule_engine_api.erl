@@ -905,7 +905,7 @@ wrap(Xs) when is_list(Xs) -> Xs;
 wrap(X) -> [X].
 
 generate_match_spec(Namespace, Qs) ->
-    {MatchHead, Conds} = generate_match_spec(Qs, 2, {#{}, []}),
+    {MatchHead, Conds} = match_enable(Qs),
     NsSpec =
         case Namespace of
             all -> '_';
@@ -913,19 +913,12 @@ generate_match_spec(Namespace, Qs) ->
         end,
     [{{?KEY(NsSpec, '_'), MatchHead}, Conds, ['$_']}].
 
-generate_match_spec([], _, {MatchHead, Conds}) ->
-    {MatchHead, lists:reverse(Conds)};
-generate_match_spec([Qs | Rest], N, {MatchHead, Conds}) ->
-    Holder = list_to_atom([$$ | integer_to_list(N)]),
-    NMatchHead = emqx_mgmt_util:merge_maps(MatchHead, ms(element(1, Qs), Holder)),
-    NConds = put_conds(Qs, Holder, Conds),
-    generate_match_spec(Rest, N + 1, {NMatchHead, NConds}).
-
-put_conds({_, Op, V}, Holder, Conds) ->
-    [{Op, Holder, V} | Conds].
-
-ms(enable, X) ->
-    #{enable => X}.
+%% Only the enable filter is handled by ETS. The other filters run in run_fuzzy_match/2.
+match_enable([]) ->
+    {#{}, []};
+match_enable(Filters) ->
+    Conditions = lists:map(fun({enable, Op, Value}) -> {Op, '$2', Value} end, Filters),
+    {#{enable => '$2'}, Conditions}.
 
 fuzzy_match_fun([]) ->
     undefined;
@@ -939,7 +932,7 @@ run_fuzzy_match(E = {?KEY(_, Id), _}, [{id, like, Pattern} | Fuzzy]) ->
 run_fuzzy_match(E = {_, #{description := Desc}}, [{description, like, Pattern} | Fuzzy]) ->
     binary:match(Desc, Pattern) /= nomatch andalso run_fuzzy_match(E, Fuzzy);
 run_fuzzy_match(E = {_, #{from := Topics}}, [{from, '=:=', Pattern} | Fuzzy]) ->
-    lists:member(Pattern, Topics) /= false andalso run_fuzzy_match(E, Fuzzy);
+    lists:member(Pattern, Topics) andalso run_fuzzy_match(E, Fuzzy);
 run_fuzzy_match(E = {_, #{from := Topics}}, [{from, match, Pattern} | Fuzzy]) ->
     lists:any(fun(For) -> emqx_topic:match(For, Pattern) end, Topics) andalso
         run_fuzzy_match(E, Fuzzy);
