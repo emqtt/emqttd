@@ -398,13 +398,13 @@ get_config(Key) ->
     get_config_namespaced(?global_ns, Key).
 
 get_config_namespaced(Namespace) ->
-    AllConf = fill_defaults(get_raw_config(Namespace, [], #{})),
+    AllConf = fill_defaults(Namespace, get_raw_config(Namespace, [], #{})),
     drop_hidden_roots(AllConf).
 
 get_config_namespaced(Namespace, Key) ->
     case get_raw_config(Namespace, [Key], undefined) of
         undefined -> {error, "key_not_found"};
-        Value -> fill_defaults(#{Key => Value})
+        Value -> fill_defaults(Namespace, #{Key => Value})
     end.
 
 get_raw_config(Namespace, KeyPath, Default) when is_binary(Namespace) ->
@@ -447,7 +447,10 @@ read_hocon_file(Path) ->
 load_config(Namespace, Bin, Opts) when is_binary(Bin) ->
     case hocon:binary(Bin) of
         {ok, RawConf} ->
-            load_config_from_raw(Namespace, RawConf, Opts);
+            maybe
+                ok ?= check_api_policy(Namespace, RawConf, Opts),
+                load_config_from_raw(Namespace, RawConf, Opts)
+            end;
         %% Type is scan_error, parse_error...
         %% Reason may be an atom, a binary or a string.
         {error, {Type, Meta = #{reason := Reason}}} ->
@@ -458,6 +461,11 @@ load_config(Namespace, Bin, Opts) when is_binary(Bin) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+check_api_policy(?global_ns, #{<<"rule_engine">> := RuleEngine}, #{source := api}) ->
+    emqx_rule_engine_config:check_api_policy(RuleEngine);
+check_api_policy(_, _, _) ->
+    ok.
 
 load_config_from_raw(Namespace, RawConf0, Opts) ->
     case Namespace of
@@ -637,6 +645,17 @@ update_config_cluster(?CONNECTORS_CONF_ROOT_BIN = Key, Value, Namespace, #{mode 
     check_cluster_res(
         Namespace, Key, emqx_conf:update([Key], {async_start, Value}, UpdateOpts), Value, Opts
     );
+update_config_cluster(
+    <<"rule_engine">> = Key, NewConf, Namespace, #{source := api, mode := Mode} = Opts
+) ->
+    Value =
+        case Mode of
+            merge -> merge_conf(Namespace, Key, NewConf);
+            replace -> NewConf
+        end,
+    Update = emqx_rule_engine_config:with_current_policy(Namespace, Value),
+    UpdateOpts = with_namespace(?OPTIONS, Namespace),
+    check_cluster_res(Namespace, Key, emqx_conf:update([Key], Update, UpdateOpts), NewConf, Opts);
 update_config_cluster(Key, NewConf, Namespace, #{mode := merge} = Opts) ->
     UpdateOpts = with_namespace(?OPTIONS, Namespace),
     Merged = merge_conf(Namespace, Key, NewConf),
@@ -720,10 +739,12 @@ suggest_msg(_, _) ->
 
 check_loaded_config(Conf0, Namespace, Opts) ->
     maybe
+        ok ?= emqx_config:check_config_scope(Namespace, Conf0),
         {ok, Conf1} ?= check_keys_is_not_readonly(Conf0, Opts),
         {ok, Conf2} ?= check_cluster_keys(Conf1, Opts),
         check_config_for_mode(Conf2, Namespace, Opts)
     else
+        {error, #{path := Path, reason := Reason}} -> {error, [{Path, Reason}]};
         Error -> Error
     end.
 
@@ -743,8 +764,8 @@ check_config_for_mode(Conf0, Namespace, #{mode := merge}) ->
         ok ?= check_config_schema(ToCheck),
         {ok, Conf}
     end;
-check_config_for_mode(Conf0, _Namespace, _Opts) ->
-    Conf = emqx_config:fill_defaults(Conf0),
+check_config_for_mode(Conf0, Namespace, _Opts) ->
+    Conf = emqx_config:fill_defaults_for_namespace(Namespace, Conf0),
     maybe
         ok ?= check_config_schema(Conf),
         {ok, Conf}
@@ -937,7 +958,10 @@ do_merge_conf(_OldConf, NewConf) ->
     NewConf.
 
 fill_defaults(Conf) ->
-    Conf1 = emqx_config:fill_defaults(Conf),
+    fill_defaults(?global_ns, Conf).
+
+fill_defaults(Namespace, Conf) ->
+    Conf1 = emqx_config:fill_defaults_for_namespace(Namespace, Conf),
     filter_cluster_conf(Conf1).
 
 -define(ALL_STRATEGY, [<<"manual">>, <<"static">>, <<"dns">>, <<"etcd">>, <<"k8s">>]).

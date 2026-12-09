@@ -146,6 +146,23 @@ end_per_testcase(TC, Config) when
 end_per_testcase(_TestCase, Config) ->
     cleanup(Config).
 
+t_rule_engine_policy_import(_Config) ->
+    Path = [rule_engine, ssrf],
+    {ok, _} = emqx_conf:update(Path, #{<<"enable">> => true}, #{}),
+    {ok, #{filename := File}} = emqx_mgmt_data_backup:export(),
+    {ok, _} = emqx_conf:update(Path, #{<<"enable">> => false}, #{}),
+    Expected = {ok, #{db_errors => #{}, config_errors => #{}}},
+    Reports = emqx_cth_log_capture:capture(warning, fun() ->
+        ?assertEqual(Expected, emqx_mgmt_data_backup:maybe_copy_and_import(node(), basename(File)))
+    end),
+    ?assertMatch(
+        [#{namespace := ?global_ns}],
+        [R || #{msg := "backup_import_kept_rule_engine_ssrf"} = R <- Reports]
+    ),
+    ?assertMatch(#{enable := false}, emqx:get_config(Path)),
+    ?assertEqual(Expected, emqx_mgmt_data_backup:import_local(File)),
+    ?assertMatch(#{enable := true}, emqx:get_config(Path)).
+
 t_empty_export_import(_Config) ->
     ExpRawConf = emqx:get_raw_config([]),
     {ok, #{filename := FileName}} = emqx_mgmt_data_backup:export(),
@@ -825,6 +842,7 @@ t_namespaced_import_skips_global_roots(Config) ->
     ),
     NsConf = <<
         "listeners.tcp.ns_escalation { bind = \"127.0.0.1:21884\" }\n"
+        "rule_engine.ignore_sys_message = false\n"
         "rule_engine.rules.ns_rule { sql = \"SELECT * FROM \\\"t/#\\\"\", actions = [] }\n"
     >>,
     ok = erl_tar:create(
@@ -839,19 +857,20 @@ t_namespaced_import_skips_global_roots(Config) ->
     ?assertEqual(undefined, emqx:get_raw_config(ListenerPath, undefined)),
     ?check_trace(
         begin
-            ImportRes = emqx_mgmt_data_backup:import_local(
-                BackupFileName, #{namespace => Namespace}
-            ),
-            ?assertEqual(
-                undefined,
-                emqx:get_raw_config(ListenerPath, undefined),
-                #{import => ImportRes}
-            ),
-            ?assertEqual({ok, #{db_errors => #{}, config_errors => #{}}}, ImportRes),
+            Reports = emqx_cth_log_capture:capture(warning, fun() ->
+                ?assertEqual(
+                    {ok, #{db_errors => #{}, config_errors => #{}}},
+                    emqx_mgmt_data_backup:import_local(BackupFileName, #{namespace => Namespace})
+                )
+            end),
             ?assertMatch(
-                #{<<"rule_engine">> := #{<<"rules">> := #{<<"ns_rule">> := _}}},
-                emqx_config:get_all_roots_from_namespace(Namespace)
-            )
+                [#{namespace := Namespace, fields := [<<"ignore_sys_message">>]}],
+                [R || #{msg := "backup_import_skipped_global_rule_engine_settings"} = R <- Reports]
+            ),
+            ?assertEqual(undefined, emqx:get_raw_config(ListenerPath, undefined)),
+            #{<<"rule_engine">> := Engine} = emqx_config:get_all_roots_from_namespace(Namespace),
+            ?assertEqual([<<"rules">>], maps:keys(Engine)),
+            ?assertMatch(#{<<"rules">> := #{<<"ns_rule">> := _}}, Engine)
         end,
         fun(Trace) ->
             ?assertMatch(

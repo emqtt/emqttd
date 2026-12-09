@@ -27,7 +27,9 @@
     drop_invalid_certs/1,
     ssl_file_conf_keypaths/0,
     pem_dir/1,
-    is_managed_ssl_file/1
+    is_managed_ssl_file/1,
+    validate_certs_pem/1,
+    validate_key_pem/2
 ]).
 
 -export([
@@ -492,6 +494,41 @@ is_pem(MaybePem) ->
     end
 ).
 -define(catching(BODY), ?catching(BODY, error)).
+-doc """
+Checks that `PEM` holds one or more X.509 certificates and nothing else, such
+as the content of a `certfile` or a `cacertfile`. Each certificate must decode.
+""".
+-spec validate_certs_pem(binary()) -> ok | {error, #{reason := atom(), type => atom()}}.
+validate_certs_pem(PEM) ->
+    case ?catching(public_key:pem_decode(PEM)) of
+        {ok, []} ->
+            {error, #{reason => no_certificate_found}};
+        {ok, Entries} ->
+            validate_cert_entries(Entries);
+        error ->
+            {error, #{reason => failed_to_parse_certfile}}
+    end.
+
+validate_cert_entries([]) ->
+    ok;
+validate_cert_entries([{'Certificate', DER, not_encrypted} | Rest]) ->
+    case ?catching(public_key:pkix_decode_cert(DER, otp)) of
+        {ok, _} -> validate_cert_entries(Rest);
+        error -> {error, #{reason => failed_to_decode_certificate}}
+    end;
+validate_cert_entries([{Type, _DER, _EncryptionData} | _]) ->
+    {error, #{reason => not_a_certificate, type => Type}}.
+
+-doc """
+Checks that `PEM` holds exactly one private key, and that the key decodes. An
+encrypted key is decrypted with `Password`. These are the checks that a
+`keyfile` in a TLS configuration gets. A binary password is converted to a
+string, as a managed bundle's `key_password` file is converted for `ssl`.
+""".
+-spec validate_key_pem(binary(), undefined | binary()) -> ok | {error, #{reason := atom()}}.
+validate_key_pem(PEM, Password) ->
+    do_validate_keyfile(PEM, ensure_str(Password)).
+
 try_validate_pem(PEM, keyfile, Password) ->
     do_validate_keyfile(PEM, Password);
 try_validate_pem(PEM, _, _Password) ->
