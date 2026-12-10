@@ -115,6 +115,7 @@ groups() ->
         ]},
         {connect_packet_limit, [], [
             t_transport_refuses_oversized_connect,
+            t_oversized_connect_shutdown_cause,
             t_publish_larger_than_max_packet_size_keeps_session,
             t_packet_size_raised_after_connect,
             t_pipelined_publish_larger_than_connect_limit,
@@ -1370,6 +1371,64 @@ t_transport_refuses_oversized_connect(Config) ->
         ?assertEqual(CountBefore + 1, listener_shutdown_count(Config, connect_packet_too_large)), 5
     ),
     ?assertMatch({ok, _}, connect_with_username(transport(Config), <<"u">>)).
+
+t_oversized_connect_shutdown_cause(Config) ->
+    ConnectPath = [mqtt, max_connect_packet_size],
+    PacketPath = [mqtt, max_packet_size],
+    OldConnectLimit = emqx_config:get_zone_conf(default, ConnectPath),
+    OldPacketLimit = emqx_config:get_zone_conf(default, PacketPath),
+    Connect = emqx_frame:serialize(
+        ?CONNECT_PACKET(#mqtt_packet_connect{
+            clientid = <<"packet-size-limit">>, username = binary:copy(<<"u">>, 2048)
+        })
+    ),
+    try
+        lists:foreach(
+            fun({ConnectLimit, PacketLimit, Expected, Unchanged}) ->
+                Limit = min(ConnectLimit, PacketLimit),
+                ?assert(iolist_size(Connect) > Limit),
+                ok = emqx_config:put_zone_conf(default, ConnectPath, ConnectLimit),
+                ok = emqx_config:put_zone_conf(default, PacketPath, PacketLimit),
+                assert_oversized_connect_shutdown(
+                    Config, Connect, Expected, Unchanged, Limit
+                )
+            end,
+            [
+                {1024, 4096, connect_packet_too_large, frame_too_large},
+                {1024, 1024, connect_packet_too_large, frame_too_large},
+                {4096, 1024, frame_too_large, connect_packet_too_large}
+            ]
+        )
+    after
+        emqx_config:put_zone_conf(default, ConnectPath, OldConnectLimit),
+        emqx_config:put_zone_conf(default, PacketPath, OldPacketLimit)
+    end.
+
+assert_oversized_connect_shutdown(Config, Connect, Expected, Unchanged, Limit) ->
+    CountBefore = listener_shutdown_count(Config, Expected),
+    OtherBefore = listener_shutdown_count(Config, Unchanged),
+    {ok, {ok, #{reason := {shutdown, Reason}}}} = ?wait_async_action(
+        begin
+            Socket = raw_connect(Config),
+            try
+                ok = raw_send(Socket, Connect),
+                ok = wait_socket_closed(Socket)
+            after
+                raw_close(Socket)
+            end
+        end,
+        #{?snk_kind := terminate, reason := {shutdown, #{limit := _}}},
+        5000
+    ),
+    ?assertMatch(#{cause := Expected, limit := Limit}, Reason),
+    case ?config(connect_refusal, Config) of
+        {transport, TransportError} ->
+            ?assertMatch(#{transport_error := TransportError}, Reason);
+        parser ->
+            ?assertNot(is_map_key(transport_error, Reason), Reason)
+    end,
+    ?WAIT(?assertEqual(CountBefore + 1, listener_shutdown_count(Config, Expected)), 5),
+    ?assertEqual(OtherBefore, listener_shutdown_count(Config, Unchanged)).
 
 -doc """
 Once the client is connected the limit goes back to `mqtt.max_packet_size`: a

@@ -1245,7 +1245,7 @@ handle_sock_error(Reason, State) ->
 activate_socket_for_connect(
     #state{parser = {frame, _}, transport = Transport, socket = Socket, zone = Zone} = State
 ) ->
-    {Limit, MaxSize} = connect_packet_size_limits(Zone),
+    {_Cause, Limit, MaxSize} = connect_packet_size_limits(Zone),
     Active =
         case Limit < MaxSize of
             true -> 1;
@@ -1265,7 +1265,7 @@ raise_packet_size_limit(#state{
     parser = {frame, _}, transport = Transport, socket = Socket, zone = Zone
 }) ->
     case connect_packet_size_limits(Zone) of
-        {Limit, MaxSize} when Limit < MaxSize ->
+        {_Cause, Limit, MaxSize} when Limit < MaxSize ->
             _ = Transport:setopts(Socket, [
                 {packet_size, emqx_frame:transport_packet_size(MaxSize)}
             ]),
@@ -1276,11 +1276,15 @@ raise_packet_size_limit(#state{
 raise_packet_size_limit(_State) ->
     ok.
 
-%% `{ConnectLimit, MaxSize}', with the CONNECT limit never above `MaxSize'.
+%% `{Cause, InitialLimit, MaxSize}'. When the limits are equal, prefer the
+%% CONNECT limit, as the stream parser checks it first for a CONNECT packet.
 connect_packet_size_limits(Zone) ->
+    MaxConnectSize = emqx_config:get_zone_conf(Zone, [mqtt, max_connect_packet_size]),
     MaxSize = emqx_config:get_zone_conf(Zone, [mqtt, max_packet_size]),
-    Limit = min(MaxSize, emqx_config:get_zone_conf(Zone, [mqtt, max_connect_packet_size])),
-    {Limit, MaxSize}.
+    case MaxConnectSize =< MaxSize of
+        true -> {connect_packet_too_large, MaxConnectSize, MaxSize};
+        false -> {frame_too_large, MaxSize, MaxSize}
+    end.
 
 active_n(#state{gc_tracker = {ActiveN, _, _}}) ->
     ActiveN.
@@ -1290,16 +1294,14 @@ Recognise a frame the transport refused for being over `packet_size'.
 
 The whole-frame transports reject an oversized packet before the parser sees a
 byte of it. `gen_tcp' reports `emsgsize'; `ssl' reports `{invalid_packet,
-Data}', carrying the client's bytes. Report both the way the stream parser
-reports the same packet, so the shutdown counter and the reply to the client do
-not depend on the transport, and the client's bytes stay out of the log and the
-exit reason.
+Data}', carrying the client's bytes. Convert both to a frame error and keep
+only the transport error tag. Do not include the client's bytes in the log or
+the exit reason.
 
-Before CONNECT, `packet_size' follows `max_connect_packet_size', and the error is
-`connect_packet_too_large'. Only the error tag is kept: whether the refused
-frame really was a CONNECT is not knowable here, and neither is it in the
-stream parser's case. After CONNECT, `packet_size' follows `max_packet_size',
-and the error is `frame_too_large'.
+Before CONNECT, report the smaller of `max_connect_packet_size' and
+`max_packet_size'. The error is `connect_packet_too_large' if the CONNECT
+limit is smaller or equal, and `frame_too_large' otherwise. After CONNECT,
+report `max_packet_size' and `frame_too_large'.
 
 After DISCONNECT the error is left to the socket error path, which closes the
 connection.
@@ -1313,8 +1315,8 @@ transport_too_large_error(
         disconnected ->
             false;
         idle ->
-            Limit = emqx_config:get_zone_conf(Zone, [mqtt, max_connect_packet_size]),
-            {true, transport_frame_error(connect_packet_too_large, Limit, Reason)};
+            {Cause, Limit, _MaxSize} = connect_packet_size_limits(Zone),
+            {true, transport_frame_error(Cause, Limit, Reason)};
         _Connected ->
             Limit = emqx_config:get_zone_conf(Zone, [mqtt, max_packet_size]),
             {true, transport_frame_error(frame_too_large, Limit, Reason)}
