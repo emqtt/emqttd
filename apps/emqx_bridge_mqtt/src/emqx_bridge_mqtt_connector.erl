@@ -1058,13 +1058,13 @@ is_expected_to_have_workers(_ConnState) ->
 
 %% Azure Event Grid (and other brokers) requires SNI to be set when connecting.  We copy
 %% it from `server` if unset and TLS is enabled.
-maybe_set_sni(#{ssl := #{enable := true} = SSLOpts0} = ConnConfig0) when
-    not is_map_key(server_name_indication, SSLOpts0)
+maybe_set_sni(#{ssl := #{enable := true} = SslOpts0} = ConnConfig0) when
+    not is_map_key(server_name_indication, SslOpts0)
 ->
     #{server := Server} = ConnConfig0,
     #{hostname := Hostname} = emqx_schema:parse_server(Server, emqx_schema:mqtt_host_opts()),
-    SSLOpts = SSLOpts0#{server_name_indication => Hostname},
-    ConnConfig0#{ssl := SSLOpts};
+    SslOpts = SslOpts0#{server_name_indication => Hostname},
+    ConnConfig0#{ssl := SslOpts};
 maybe_set_sni(ConnConfig) ->
     ConnConfig.
 
