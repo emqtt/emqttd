@@ -276,14 +276,15 @@ t_tm_non_observe_notification_timeout_preserves_token_owner(_) ->
 t_tm_cancel_state_timer_manual(_) ->
     TM0 = emqx_coap_tm:new(),
     MsgId = 77,
+    InboundKey = {in, undefined, MsgId},
     Machine = #state_machine{
         seq_id = 1,
-        id = {in, MsgId},
+        id = InboundKey,
         state = idle,
         timers = #{state_timer => make_ref()},
         transport = emqx_coap_transport:new()
     },
-    TM1 = TM0#{seq_id := 2, 1 => Machine, {in, MsgId} => 1},
+    TM1 = TM0#{seq_id := 2, 1 => Machine, InboundKey => 1},
     Msg = #coap_message{type = con, method = get, id = MsgId},
     Result = emqx_coap_tm:handle_request(Msg, TM1),
     TM2 = maps:get(tm, Result, TM1),

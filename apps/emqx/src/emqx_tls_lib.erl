@@ -35,7 +35,8 @@
 -export([
     to_server_opts/2,
     to_client_opts/1,
-    to_client_opts/2
+    to_client_opts/2,
+    to_emqtt_client_opts/2
 ]).
 
 %% ssl:tls_version/0 is not exported.
@@ -807,6 +808,63 @@ to_client_opts(Type, Opts = #{enable := true}) ->
     ensure_valid_options(TLSClientOpts);
 to_client_opts(_Type, #{}) ->
     [].
+
+-doc """
+Converts hocon-checked TLS client options (a map) to the option list that the
+`emqtt' client takes. `Namespace' is the namespace of the resource that owns the
+options.
+
+Unlike `to_client_opts/1', the configured options are passed on as they are. So
+`emqtt' and `ssl' apply their own defaults, for example for cipher suites, and a
+configured file that does not exist makes the connection fail. Only these
+options change:
+
+* A `managed_certs' reference is replaced with the files of the bundle. A
+  resource in a namespace can only use a bundle of its own namespace.
+* `middlebox_comp_mode' is left out when TLS 1.3 is not enabled, because `ssl'
+  accepts it only together with TLS 1.3.
+""".
+-spec to_emqtt_client_opts(emqx_config:maybe_namespace(), map()) ->
+    {ok, [ssl:tls_client_option()]} | {error, map()}.
+to_emqtt_client_opts(Namespace, #{enable := true} = Opts0) ->
+    Opts = drop_middlebox_comp_mode_without_tls13(maps:without([enable, managed_certs], Opts0)),
+    case conf_get_opt(managed_certs, Opts0) of
+        undefined ->
+            {ok, maps:to_list(Opts)};
+        Ref ->
+            maybe
+                {ok, CertOpts} ?= resolve_owned_managed_certs(Namespace, Ref),
+                OtherOpts = maps:without([cacertfile, certfile, keyfile, password], Opts),
+                {ok, CertOpts ++ maps:to_list(OtherOpts)}
+            end
+    end;
+to_emqtt_client_opts(_Namespace, #{}) ->
+    {ok, []}.
+
+resolve_owned_managed_certs(OwnerNamespace, Ref) ->
+    Namespace = conf_get_opt(namespace, Ref, ?global_ns),
+    case OwnerNamespace =:= ?global_ns orelse Namespace =:= OwnerNamespace of
+        true ->
+            try
+                {ok, resolve_managed_certs(Ref, #{})}
+            catch
+                throw:Reason -> {error, Reason}
+            end;
+        false ->
+            {error, #{
+                error => <<"managed_certs_bundle_not_allowed">>,
+                namespace => OwnerNamespace,
+                bundle => conf_get_opt(bundle_name, Ref)
+            }}
+    end.
+
+drop_middlebox_comp_mode_without_tls13(#{versions := Versions} = Opts) when is_list(Versions) ->
+    case lists:member('tlsv1.3', Versions) of
+        true -> Opts;
+        false -> maps:remove(middlebox_comp_mode, Opts)
+    end;
+drop_middlebox_comp_mode_without_tls13(Opts) ->
+    Opts.
 
 resolve_managed_certs(undefined, Opts) ->
     Password = conf_get_password(password, Opts),

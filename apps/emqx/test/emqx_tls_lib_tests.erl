@@ -6,6 +6,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/emqx_managed_certs.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
 
 -export([do_setup_ssl_files/1]).
 
@@ -17,6 +18,78 @@
 -define(ns, <<"some_ns">>).
 -define(bundle, <<"some_bundle">>).
 -define(bundle2, <<"some_bundle2">>).
+
+emqtt_default_ciphers_allow_chacha20_test() ->
+    ?assertEqual(ok, handshake_with_emqtt_opts(#{}, tls12_peer("ECDHE-RSA-CHACHA20-POLY1305"))).
+
+emqtt_default_ciphers_reject_static_rsa_test() ->
+    ?assertMatch(
+        {error, {tls_alert, {insufficient_security, _}}},
+        handshake_with_emqtt_opts(#{}, tls12_peer("AES128-GCM-SHA256"))
+    ).
+
+emqtt_explicit_static_rsa_cipher_test() ->
+    Client = #{<<"ciphers">> => [<<"AES128-GCM-SHA256">>]},
+    ?assertEqual(ok, handshake_with_emqtt_opts(Client, tls12_peer("AES128-GCM-SHA256"))).
+
+emqtt_explicit_ciphers_exclude_tls13_test() ->
+    ?assertMatch(
+        {error, {tls_alert, {insufficient_security, _}}},
+        handshake_with_emqtt_opts(
+            #{<<"ciphers">> => [<<"ECDHE-RSA-AES128-GCM-SHA256">>]}, [{versions, ['tlsv1.3']}]
+        )
+    ).
+
+emqtt_missing_client_certfile_test() ->
+    Certfile = emqx_common_test_helpers:app_path(emqx, "etc/certs/no-such-client-cert.pem"),
+    Keyfile = emqx_common_test_helpers:app_path(emqx, "etc/certs/client-key.pem"),
+    ?assertMatch(
+        {error, {options, {certfile, _, {error, enoent}}}},
+        handshake_with_emqtt_opts(
+            #{<<"certfile">> => bin(Certfile), <<"keyfile">> => bin(Keyfile)},
+            [{verify, verify_peer}, {fail_if_no_peer_cert, false}]
+        )
+    ).
+
+emqtt_missing_bundle_returns_error_test() ->
+    Opts = #{enable => true, managed_certs => #{bundle_name => <<"absent_emqtt_test_bundle">>}},
+    ?assertMatch(
+        {error, #{error := <<"failed_to_resolve_managed_certs">>}},
+        emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts)
+    ).
+
+tls12_peer(Cipher) ->
+    [{versions, ['tlsv1.2']}, {ciphers, [Cipher]}].
+
+handshake_with_emqtt_opts(Client, Peer) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    Schema = #{roots => [{ssl, hoconsc:ref(emqx_schema, "ssl_client_opts")}]},
+    Raw = Client#{<<"enable">> => true, <<"verify">> => <<"verify_none">>},
+    #{ssl := Checked} = hocon_tconf:check_plain(Schema, #{<<"ssl">> => Raw}, #{atom_key => true}),
+    {ok, ClientOpts} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Checked),
+    Dir = emqx_common_test_helpers:app_path(emqx, "etc/certs"),
+    {ok, Listen} = ssl:listen(0, [
+        {ip, {127, 0, 0, 1}},
+        {certfile, filename:join(Dir, "cert.pem")},
+        {keyfile, filename:join(Dir, "key.pem")},
+        {cacertfile, filename:join(Dir, "cacert.pem")}
+        | Peer
+    ]),
+    try
+        {ok, {IP, Port}} = ssl:sockname(Listen),
+        spawn_link(fun() ->
+            maybe
+                {ok, Socket} ?= ssl:transport_accept(Listen, 3000),
+                ssl:handshake(Socket, 3000)
+            end
+        end),
+        case ssl:connect(IP, Port, ClientOpts, 3000) of
+            {ok, ClientSocket} -> ssl:close(ClientSocket);
+            {error, _} = Error -> Error
+        end
+    after
+        ssl:close(Listen)
+    end.
 
 ensure_tls13_ciphers_added_test() ->
     Ciphers = emqx_tls_lib:integral_ciphers(['tlsv1.3'], [?TLS_12_CIPHER]),

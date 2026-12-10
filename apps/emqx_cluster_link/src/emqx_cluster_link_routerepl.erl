@@ -590,8 +590,13 @@ local_cluster() ->
 %% MQTT Client
 
 start_client(Actor, ClientMarker, Link) ->
+    maybe
+        {ok, Options} ?= emqx_cluster_link_config:mk_emqtt_options(Link),
+        do_start_client(Actor, ClientMarker, Link, Options)
+    end.
+
+do_start_client(Actor, ClientMarker, Link, Options0) ->
     TargetCluster = maps:get(name, Link),
-    Options0 = emqx_cluster_link_config:mk_emqtt_options(Link),
     Options = refine_client_options(ClientMarker, self(), Options0),
     Spec = child_spec_client(Options),
     case supervisor:start_child(?REF(?NAME(TargetCluster, Actor)), Spec) of

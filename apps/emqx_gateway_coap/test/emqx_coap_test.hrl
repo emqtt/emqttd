@@ -12,7 +12,8 @@
     connection_required,
     conn_state,
     token,
-    blockwise
+    blockwise,
+    source = undefined
 }).
 
 -record(transport, {
