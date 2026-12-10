@@ -28,7 +28,8 @@
 initialize(_Opts) ->
     emqx_coap_frame:initial_parse_state(#{}).
 
-find_or_create(CId, Transport, Peer, Opts) ->
+find_or_create(ProxyCId, Transport, Peer, Opts) ->
+    CId = logical_connection_id(ProxyCId),
     case emqx_gateway_cm_registry:lookup_channels(coap, CId) of
         [Pid] ->
             {ok, Pid};
@@ -43,9 +44,10 @@ get_connection_id(_Transport, Peer, State, Data) ->
             case Msg of
                 #coap_message{} ->
                     {CId, NBoundCId} = choose_cid(Msg, BoundCId, Peer),
-                    {ok, CId, Packets, merge_state(NState, NBoundCId)};
+                    {ok, proxy_connection_id(CId, Peer), Packets, merge_state(NState, NBoundCId)};
                 _ ->
-                    {ok, route_cid(BoundCId, Peer), Packets, merge_state(NState, BoundCId)}
+                    CId = route_cid(BoundCId, Peer),
+                    {ok, proxy_connection_id(CId, Peer), Packets, merge_state(NState, BoundCId)}
             end;
         _Error ->
             invalid
@@ -53,6 +55,19 @@ get_connection_id(_Transport, Peer, State, Data) ->
 
 peer_id(Peer) ->
     {peer, Peer}.
+
+proxy_connection_id({peer, _} = CId, _Peer) ->
+    CId;
+proxy_connection_id(CId, Peer) ->
+    %% esockd_udp_proxy_db:attach/2 stops the proxy already registered with the
+    %% same ID.  Scope candidates by peer until the gateway connection validates
+    %% the token and switches its persistent downlink socket.
+    {coap_udp_proxy, Peer, CId}.
+
+logical_connection_id({coap_udp_proxy, _Peer, CId}) ->
+    CId;
+logical_connection_id(CId) ->
+    CId.
 
 split_state(#{parse_state := ParseState, cid := BoundCId}) ->
     {ParseState, BoundCId};
@@ -91,6 +106,11 @@ normalize_clientid(ClientId) when is_list(ClientId) ->
 normalize_clientid(_Other) ->
     undefined.
 
+%% A UDP source stays with the first client ID it names for as long as its
+%% proxy lives. esockd attaches the proxy to the channel of the ID returned
+%% here and watches that channel, and the channel checks the request only
+%% afterwards. So a later request that names another client ID must not move
+%% the proxy: it goes to the bound channel, which refuses it.
 select_cid(undefined, undefined, Peer) ->
     {peer_id(Peer), undefined};
 select_cid(undefined, BoundCId, _Peer) ->
@@ -103,8 +123,12 @@ select_cid(_ReqClientId, BoundCId, _Peer) ->
 dispatch(Pid, _State, Packet) ->
     erlang:send(Pid, Packet).
 
+%% The proxy calls this from its own process, so `self()` is the proxy ID
+%% that the connection holds in its socket. The connection ignores the close
+%% of a proxy that is not its current downlink.
 close(Pid, _State) ->
-    erlang:send(Pid, udp_proxy_closed).
+    erlang:send(Pid, {udp_proxy_closed, self()}),
+    ok.
 
 parse_incoming(<<>>, Packets, State) ->
     {Packets, State};
