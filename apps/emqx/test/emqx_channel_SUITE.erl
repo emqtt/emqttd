@@ -244,6 +244,55 @@ t_handle_in_extended_reauthentication(_) ->
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
     end.
 
+-doc "Re-authentication uses the session username and reports a provider mismatch.".
+t_enhanced_auth_username(_) ->
+    mock_cm_open_session(),
+    SessionUsername = <<"certificate-user">>,
+    Props = #{'Authentication-Method' => <<"method">>},
+    {ok, Agent} = emqx_utils_agent:start_link({stop, {ok, #{}}}),
+    ok = emqx_hooks:add(
+        'client.authenticate', {?MODULE, authenticate_continue, [self(), Agent]}, ?HP_HIGHEST
+    ),
+    try
+        Channel = channel(clientinfo(#{username => SessionUsername}), #{conn_state => idle}),
+        Pkt = (connpkt(Props))#mqtt_packet_connect{
+            proto_ver = ?MQTT_PROTO_V5, username = <<"connect-user">>
+        },
+        {continue, _, Channel1} = emqx_channel:handle_in(?CONNECT_PACKET(Pkt), Channel),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        Reauth = ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Props),
+        ?assertMatch(
+            {ok, [{event, {set_namespace, global}}, {outgoing, ?AUTH_PACKET(?RC_SUCCESS)}], _},
+            emqx_channel:handle_in(Reauth, Channel1)
+        ),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        ok = emqx_utils_agent:set(Agent, {stop, {continue, #{}}}),
+        {ok,
+            [
+                {event, {set_namespace, global}},
+                {outgoing, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION)}
+            ],
+            Channel2} = emqx_channel:handle_in(
+            Reauth, Channel1
+        ),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        ok = emqx_utils_agent:set(Agent, {stop, {error, enhanced_auth_username_mismatch}}),
+        Reports = emqx_cth_log_capture:capture(debug, fun() ->
+            ?assertMatch(
+                {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}],
+                    _},
+                emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
+            )
+        end),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        ?assertMatch(
+            [#{reason := enhanced_auth_username_mismatch, auth_method := <<"method">>}],
+            [Report || #{msg := authentication_failure} = Report <- Reports]
+        )
+    after
+        ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
+    end.
+
 t_handle_in_unexpected_packet(_) ->
     Channel = emqx_channel:set_field(conn_state, idle, channel()),
     Packet = ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR),
