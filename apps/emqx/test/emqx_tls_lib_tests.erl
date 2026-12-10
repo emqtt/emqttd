@@ -129,13 +129,17 @@ handshake_with_emqtt_opts(Client, Peer) ->
     Raw = Client#{<<"enable">> => true, <<"verify">> => <<"verify_none">>},
     #{ssl := Checked} = hocon_tconf:check_plain(Schema, #{<<"ssl">> => Raw}, #{atom_key => true}),
     {ok, ClientOpts} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Checked),
-    {ok, Listen} = ssl:listen(0, [
-        {ip, {127, 0, 0, 1}},
-        {certfile, emqx_common_test_helpers:test_cert("cert.pem")},
-        {keyfile, emqx_common_test_helpers:test_cert("key.pem")},
-        {cacertfile, emqx_common_test_helpers:test_cert("cacert.pem")}
-        | Peer
-    ]),
+    Certs = emqx_common_test_helpers:mock_server_certs(
+        emqx_common_test_helpers:ensure_test_certs(), "localhost"
+    ),
+    try
+        handshake_with_emqtt_opts(ClientOpts, Peer, Certs)
+    after
+        file:del_dir_r(filename:dirname(maps:get(certfile, Certs)))
+    end.
+
+handshake_with_emqtt_opts(ClientOpts, Peer, Certs) ->
+    {ok, Listen} = ssl:listen(0, [{ip, {127, 0, 0, 1}} | maps:to_list(Certs) ++ Peer]),
     try
         {ok, {IP, Port}} = ssl:sockname(Listen),
         spawn_link(fun() ->

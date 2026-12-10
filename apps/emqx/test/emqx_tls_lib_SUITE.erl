@@ -46,6 +46,24 @@ t_emqtt_trusted_certs(_TCConfig) ->
     ?assertEqual([], GetCA(VerifyPeer#{verify => verify_none})),
     ?assertEqual(["other.pem"], GetCA(VerifyPeer#{cacertfile => "other.pem"})).
 
+-doc "MQTT clients translate the configured hostname check into SSL options.".
+t_emqtt_hostname_check(_TCConfig) ->
+    lists:foreach(
+        fun({Verify, Policy}) ->
+            Opts = #{enable => true, verify => Verify, hostname_check => Policy},
+            {ok, TLS} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+            ?assertNot(proplists:is_defined(hostname_check, TLS)),
+            ?assertEqual(
+                emqx_tls_lib:hostname_check_opts(Opts), proplists:lookup_all(verify_fun, TLS)
+            )
+        end,
+        [
+            {verify_peer, san_or_common_name},
+            {verify_peer, san_only},
+            {verify_none, san_or_common_name}
+        ]
+    ).
+
 -doc "The system_default CA setting resolves to the same trust anchors for MQTT and other TLS clients.".
 t_emqtt_system_default_ca(_TCConfig) ->
     Opts = #{enable => true, verify => verify_peer, cacertfile => <<"system_default">>},
