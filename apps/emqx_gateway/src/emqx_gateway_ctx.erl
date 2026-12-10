@@ -56,6 +56,7 @@
 %% Authentication circle
 
 %% @doc Authenticate whether the client has access to the Broker.
+%% The returned client info does not contain the password.
 -spec authenticate(context(), emqx_types:clientinfo()) ->
     {ok, emqx_types:clientinfo()}
     | {error, any()}.
@@ -201,7 +202,7 @@ eval_mountpoint(ClientInfo = #{mountpoint := MountPoint}) ->
 
 handle_auth_result(GwName, ClientInfo, AuthResult0) ->
     AuthResult = maybe_drop_clientid_override(GwName, ClientInfo, AuthResult0),
-    ClientInfo1 = merge_auth_result(ClientInfo, AuthResult),
+    ClientInfo1 = merge_auth_result(maps:remove(password, ClientInfo), AuthResult),
     ClientInfo2 = #{mountpoint := MountPoint} = eval_mountpoint(ClientInfo1),
     case emqx_mountpoint:check(MountPoint) of
         ok ->

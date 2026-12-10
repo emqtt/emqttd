@@ -278,7 +278,7 @@ enrich_conninfo(
         conn_props => #{},
         receive_maximum => 0,
         no_responders => maps:get(no_responders, ConnParams, 0),
-        conn_params => ConnParams
+        conn_params => maps:without(?CONNECT_CREDENTIAL_KEYS, ConnParams)
     },
     {ok, Channel#channel{conninfo = NConnInfo}}.
 

@@ -625,6 +625,21 @@ t_case01_auth(_) ->
 
     ok = gen_tcp:close(Socket).
 
+-doc "The channel info does not contain the authentication code.".
+t_case01_authcode_not_in_chan_info(_) ->
+    ClientId = <<"000123456789">>,
+    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, ?PORT, [binary, {active, false}]),
+    try
+        {ok, AuthCode} = client_regi_procedure(Socket),
+        ok = client_auth_procedure(Socket, AuthCode),
+        Info = ?retry(
+            100, 20, #{clientinfo := _} = emqx_gateway_cm:get_chan_info(jt808, ClientId)
+        ),
+        ?assertNot(maps:is_key(authcode, Info))
+    after
+        gen_tcp:close(Socket)
+    end.
+
 t_case01_update_not_restart_listener(_) ->
     {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, ?PORT, [binary, {active, false}]),
     {ok, AuthCode} = client_regi_procedure(Socket),

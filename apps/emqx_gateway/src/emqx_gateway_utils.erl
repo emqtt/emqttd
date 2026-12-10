@@ -57,6 +57,10 @@ Utility functions for EMQX gateway.
 
 -export([stringfy/1, reason_name/1, reason_text/1]).
 
+-export([
+    parse_failure_log_fields/3
+]).
+
 %% Common Envs
 -export([
     active_n/1,
@@ -635,3 +639,18 @@ add_max_connections(A, B) when is_integer(A) andalso is_integer(B) ->
 
 random_clientid(GwName) when is_atom(GwName) ->
     iolist_to_binary([atom_to_list(GwName), "-", emqx_utils:gen_id()]).
+
+-doc """
+Return the log fields for a frame parse failure.
+
+The fields give the input size, and the reason and the stacktrace reduced to
+their shape by `emqx_utils_scrub`. They do not include the input bytes or the
+parser state.
+""".
+-spec parse_failure_log_fields(iodata(), term(), list()) -> map().
+parse_failure_log_fields(Data, Reason, Stacktrace) ->
+    #{
+        input_size => iolist_size(Data),
+        reason => emqx_utils_scrub:term(Reason),
+        stacktrace => emqx_utils_scrub:stacktrace(Stacktrace)
+    }.

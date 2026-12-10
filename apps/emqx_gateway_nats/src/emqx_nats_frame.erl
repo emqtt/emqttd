@@ -302,16 +302,11 @@ format(#nats_frame{operation = Op, message = Message}) ->
 
 redact_nats_connect(Message) when is_map(Message) ->
     maps:map(
-        fun
-            (K, _) when
-                K =:= <<"pass">>;
-                K =:= <<"auth_token">>;
-                K =:= <<"jwt">>;
-                K =:= <<"nkey">>
-            ->
-                <<"******">>;
-            (_, V) ->
-                V
+        fun(K, V) ->
+            case lists:member(K, ?CONNECT_CREDENTIAL_KEYS) of
+                true -> <<"******">>;
+                false -> V
+            end
         end,
         Message
     );
