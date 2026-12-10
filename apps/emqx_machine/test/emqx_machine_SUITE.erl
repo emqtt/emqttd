@@ -59,6 +59,9 @@ app_specs() ->
         {emqx_license, "license { key = \"default\" }"}
     ].
 
+init_per_testcase(t_crash_report_filter, Config) ->
+    _ = logger:remove_primary_filter(emqx_crash_report),
+    Config;
 init_per_testcase(t_open_ports_check = TestCase, Config) ->
     AppSpecs = [emqx],
     Cluster = [
@@ -75,12 +78,31 @@ init_per_testcase(_TestCase, Config) ->
     application:set_env(emqx_machine, applications, ?APPS),
     Config.
 
+end_per_testcase(t_crash_report_filter, _Config) ->
+    _ = logger:remove_primary_filter(emqx_crash_report),
+    ok;
 end_per_testcase(t_open_ports_check, Config) ->
     Nodes = ?config(nodes, Config),
     ok = emqx_cth_cluster:stop(Nodes),
     ok;
 end_per_testcase(_TestCase, _Config) ->
     ok.
+
+-doc """
+The VM setup done by `emqx_machine:start/0` adds the primary logger filter that
+reduces the pending messages and the process dictionary in a crash report. A
+second call keeps it.
+""".
+t_crash_report_filter(_Config) ->
+    Filters = fun() ->
+        #{filters := All} = logger:get_primary_config(),
+        [Filter || {emqx_crash_report, Filter} <- All]
+    end,
+    ?assertEqual([], Filters()),
+    ok = emqx_machine:setup_vm(),
+    ?assertEqual([{fun emqx_utils_scrub:crash_report_filter/2, []}], Filters()),
+    ok = emqx_machine:setup_vm(),
+    ?assertEqual([{fun emqx_utils_scrub:crash_report_filter/2, []}], Filters()).
 
 t_shutdown_reboot(Config) ->
     [Node] = emqx_cth_cluster:start(

@@ -28,7 +28,7 @@
 -export([mria_lb_custom_info/0, mria_lb_custom_info_check/1]).
 
 -ifdef(TEST).
--export([create_plan/0]).
+-export([create_plan/0, setup_vm/0]).
 -endif.
 
 -include_lib("kernel/include/inet.hrl").
@@ -81,6 +81,7 @@ setup_vm() ->
     os:set_signal(sighup, ignore),
     %% default is handle
     os:set_signal(sigterm, handle),
+    ok = add_crash_report_filter(),
     ok = set_backtrace_depth().
 
 %% Set up classy and mria. Return the closure of started apps.
@@ -204,6 +205,18 @@ set_backtrace_depth() ->
     {ok, Depth} = application:get_env(emqx_machine, backtrace_depth),
     _ = erlang:system_flag(backtrace_depth, Depth),
     ok.
+
+-define(CRASH_REPORT_FILTER, emqx_crash_report).
+
+%% The crash report of a process holds its pending messages and its process
+%% dictionary, and both can hold client data. This filter reduces them, for
+%% every process of the node and for every log handler.
+add_crash_report_filter() ->
+    Filter = {fun emqx_utils_scrub:crash_report_filter/2, []},
+    case logger:add_primary_filter(?CRASH_REPORT_FILTER, Filter) of
+        ok -> ok;
+        {error, {already_exist, ?CRASH_REPORT_FILTER}} -> ok
+    end.
 
 %% TODO: remove in the future
 -spec is_ready() -> boolean().
