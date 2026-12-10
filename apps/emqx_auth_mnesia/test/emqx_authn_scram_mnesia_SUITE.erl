@@ -35,10 +35,15 @@ groups() ->
     emqx_common_test_helpers:groups_with_matrix(?MODULE).
 
 init_per_suite(Config) ->
+    MqttConfig = """
+    mqtt.client_attrs_init = [{expression = "user_property.ns", set_as_attr = tns}]
+    mqtt.peer_cert_as_username = cn
+    listeners.ssl.default.ssl_options.verify = verify_peer
+    """,
     Apps = emqx_cth_suite:start(
         [
-            emqx,
-            {emqx_conf, "mqtt.client_attrs_init = [{expression = username, set_as_attr = tns}]"},
+            {emqx, MqttConfig},
+            {emqx_conf, MqttConfig},
             emqx_auth,
             emqx_auth_mnesia,
             emqx_management,
@@ -135,6 +140,7 @@ t_authenticate(TCConfig) ->
     ConnectPacket = ?CONNECT_PACKET(
         maybe_add_ns_connect_packet(
             #mqtt_packet_connect{
+                username = Username,
                 proto_ver = ?MQTT_PROTO_V5,
                 properties = #{
                     'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -197,6 +203,7 @@ t_authenticate(TCConfig) ->
     ConnectPacket2 = ?CONNECT_PACKET(
         add_ns_connect_packet(
             #mqtt_packet_connect{
+                username = Username,
                 proto_ver = ?MQTT_PROTO_V5,
                 properties = #{
                     'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -225,6 +232,39 @@ t_authenticate(TCConfig) ->
 
     ok.
 
+-doc "A valid credential with a different CONNECT username produces one authentication failure.".
+t_authenticate_username_mismatch(TCConfig) ->
+    init_auth(<<"scram-user">>, <<"password">>, sha512, TCConfig),
+    Callbacks = emqx_authn_test_lib:scram_client_callbacks(<<"scram-user">>, <<"password">>),
+    emqx_authn_test_lib:assert_authn_username_mismatch(<<"scram:built_in_database">>, Callbacks).
+
+-doc "The SCRAM identity must match the certificate CN even when CONNECT supplies a different username.".
+t_peer_cert_as_username(TCConfig) ->
+    CertName = <<"Client">>,
+    Other = <<"other-user">>,
+    Password = <<"password">>,
+    {ok, _} = init_auth(CertName, Password, sha512, TCConfig),
+    {ok, [#{state := State}]} = emqx_authn_chains:list_authenticators(?GLOBAL),
+    {ok, _} = emqx_authn_scram_mnesia:add_user(#{user_id => Other, password => Password}, State),
+    Connect = fun(ScramName, Opts) ->
+        {ok, Client} = emqtt:start_link(Opts#{
+            proto_ver => v5,
+            port => 8883,
+            ssl => true,
+            ssl_opts => emqx_common_test_helpers:client_mtls(),
+            custom_auth_callbacks => emqx_authn_test_lib:scram_client_callbacks(ScramName, Password)
+        }),
+        unlink(Client),
+        try
+            emqtt:connect(Client)
+        after
+            catch emqtt:stop(Client)
+        end
+    end,
+    ?assertMatch({ok, _}, Connect(CertName, #{})),
+    ?assertMatch({ok, _}, Connect(CertName, #{username => Other})),
+    ?assertMatch({error, {not_authorized, _}}, Connect(Other, #{username => Other})).
+
 t_authenticate_bad_props() ->
     [{matrix, true}].
 t_authenticate_bad_props(matrix) ->
@@ -241,6 +281,7 @@ t_authenticate_bad_props(TCConfig) ->
     ConnectPacket = ?CONNECT_PACKET(
         maybe_add_ns_connect_packet(
             #mqtt_packet_connect{
+                username = Username,
                 proto_ver = ?MQTT_PROTO_V5,
                 properties = #{
                     'Authentication-Method' => <<"SCRAM-SHA-512">>
@@ -272,6 +313,7 @@ t_authenticate_bad_username(TCConfig) ->
     ConnectPacket = ?CONNECT_PACKET(
         maybe_add_ns_connect_packet(
             #mqtt_packet_connect{
+                username = <<"badusername">>,
                 proto_ver = ?MQTT_PROTO_V5,
                 properties = #{
                     'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -304,6 +346,7 @@ t_authenticate_bad_password(TCConfig) ->
     ConnectPacket = ?CONNECT_PACKET(
         maybe_add_ns_connect_packet(
             #mqtt_packet_connect{
+                username = Username,
                 proto_ver = ?MQTT_PROTO_V5,
                 properties = #{
                     'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -495,6 +538,7 @@ t_update_user_keys(TCConfig) ->
     ConnectPacket = ?CONNECT_PACKET(
         maybe_add_ns_connect_packet(
             #mqtt_packet_connect{
+                username = Username,
                 proto_ver = ?MQTT_PROTO_V5,
                 properties = #{
                     'Authentication-Method' => <<"SCRAM-SHA-512">>,
@@ -625,7 +669,7 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
     Config = config(),
     {ok, State} = emqx_authn_scram_mnesia:create(<<"id">>, Config),
 
-    Username = <<"u">>,
+    Username = <<"u,=">>,
     Password = <<"p">>,
 
     UserInfo0 = UserInfo#{
@@ -635,11 +679,12 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
 
     {ok, _} = emqx_authn_scram_mnesia:add_user(UserInfo0, State),
 
-    ClientFirstMessage = sasl_auth_scram:client_first_message(Username),
+    ClientFirstMessage = sasl_auth_scram:client_first_message(<<"u=2C=3D">>),
 
     {continue, ServerFirstMessage, ServerCache} =
         emqx_authn_scram_mnesia:authenticate(
             #{
+                username => Username,
                 auth_method => <<"SCRAM-SHA-512">>,
                 auth_data => ClientFirstMessage,
                 auth_cache => #{}
@@ -657,21 +702,26 @@ test_is_superuser(UserInfo, ExpectedIsSuperuser) ->
             }
         ),
 
-    {ok, UserInfo1, ServerFinalMessage} =
-        emqx_authn_scram_mnesia:authenticate(
-            #{
-                auth_method => <<"SCRAM-SHA-512">>,
-                auth_data => ClientFinalMessage,
-                auth_cache => ServerCache
-            },
-            State
-        ),
+    FinalCredential = #{
+        auth_method => <<"SCRAM-SHA-512">>,
+        auth_data => ClientFinalMessage,
+        auth_cache => ServerCache
+    },
+    Mismatch = {error, enhanced_auth_username_mismatch},
+    ?assertEqual(Mismatch, emqx_authn_scram_mnesia:authenticate(FinalCredential, State)),
+    ?assertEqual(
+        Mismatch,
+        emqx_authn_scram_mnesia:authenticate(FinalCredential#{username => <<>>}, State)
+    ),
+    {ok, UserInfo1, ServerFinalMessage} = emqx_authn_scram_mnesia:authenticate(
+        FinalCredential#{username => Username}, State
+    ),
 
     ok = sasl_auth_scram:check_server_final_message(
         ServerFinalMessage, ClientCache#{algorithm => sha512}
     ),
 
-    ?assertMatch(#{is_superuser := ExpectedIsSuperuser}, UserInfo1),
+    ?assertEqual(#{is_superuser => ExpectedIsSuperuser}, UserInfo1),
 
     ok = emqx_authn_scram_mnesia:destroy(State).
 
@@ -755,14 +805,16 @@ maybe_add_ns_connect_packet(ConnectPacket, TCConfig) ->
             add_ns_connect_packet(ConnectPacket, Namespace)
     end.
 
-add_ns_connect_packet(ConnectPacket, Namespace) ->
-    ConnectPacket#mqtt_packet_connect{username = Namespace}.
+add_ns_connect_packet(#mqtt_packet_connect{properties = Props} = ConnectPacket, Namespace) ->
+    ConnectPacket#mqtt_packet_connect{
+        properties = Props#{'User-Property' => [{<<"ns">>, Namespace}]}
+    }.
 
 add_ns_clientinfo(ClientInfo, Namespace) when is_binary(Namespace) ->
     ClientInfo#{client_attrs => #{?CLIENT_ATTR_NAME_TNS => Namespace}}.
 
 ns(TCConfig) ->
-    ?config(ns, TCConfig).
+    proplists:get_value(ns, TCConfig, ?global_ns).
 
 get_authenticator_status() ->
     AuthenticatorId = <<"scram:built_in_database">>,

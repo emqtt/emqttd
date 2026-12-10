@@ -7,6 +7,7 @@
 -include_lib("esockd/include/esockd.hrl").
 
 -export([
+    with_tls12_chacha20_listener/2,
     reload_listener_with_ppv2/1,
     reload_listener_with_ppv2/2,
     reload_listener_without_ppv2/1
@@ -26,6 +27,24 @@
 %%--------------------------------------------------------------------
 %% APIs
 %%--------------------------------------------------------------------
+
+with_tls12_chacha20_listener(Name, Fun) ->
+    Port = emqx_common_test_helpers:select_free_port(ssl),
+    Path = [listeners, ssl, Name],
+    SSL = emqx:get_raw_config([listeners, ssl, default, <<"ssl_options">>]),
+    Conf = #{
+        <<"bind">> => iolist_to_binary(["127.0.0.1:", integer_to_list(Port)]),
+        <<"ssl_options">> => SSL#{
+            <<"versions">> => [<<"tlsv1.2">>],
+            <<"ciphers">> => [<<"ECDHE-RSA-CHACHA20-POLY1305">>]
+        }
+    },
+    {ok, _} = emqx:update_config(Path, {create, Conf}),
+    try
+        Fun(Port)
+    after
+        {ok, _} = emqx_conf:tombstone(Path, #{override_to => cluster})
+    end.
 
 reload_listener_with_ppv2(Path = [listeners, _Type, _Name]) ->
     reload_listener_with_ppv2(Path, <<>>).

@@ -190,21 +190,25 @@ resource_type() ->
     cluster_link_mqtt.
 
 on_start(ResourceId, #{name := ClusterName, pool_size := PoolSize} = ClusterConf) ->
-    PoolName = ResourceId,
+    maybe
+        {ok, ClientOpts} ?= emqx_cluster_link_config:mk_emqtt_options(ClusterConf),
+        start_pool(ResourceId, ClusterName, PoolSize, ClientOpts)
+    end.
+
+start_pool(PoolName, ClusterName, PoolSize, ClientOpts) ->
     %% The health check probes these clients, so they are not configured with
     %% `emqtt''s own keepalive, which would be a second liveness mechanism with its
     %% own timing.  A keepalive imposed by the peer's `Server-Keep-Alive' still
     %% applies.
-    ClientOpts = (emqx_cluster_link_config:mk_emqtt_options(ClusterConf))#{keepalive => 0},
     Options = [
         {name, PoolName},
         {pool_size, PoolSize},
         {pool_type, hash},
         {auto_reconnect, ?AUTO_RECONNECT_INTERVAL_S},
         {target_cluster, ClusterName},
-        {client_opts, ClientOpts}
+        {client_opts, ClientOpts#{keepalive => 0}}
     ],
-    ok = emqx_resource:allocate_resource(ResourceId, ?MODULE, pool_name, PoolName),
+    ok = emqx_resource:allocate_resource(PoolName, ?MODULE, pool_name, PoolName),
     case emqx_resource_pool:start(PoolName, ?MODULE, Options) of
         ok ->
             LocalCluster = emqx_cluster_link_config:cluster(),
@@ -214,8 +218,10 @@ on_start(ResourceId, #{name := ClusterName, pool_size := PoolSize} = ClusterConf
     end.
 
 on_stop(ResourceId, _State) ->
-    #{pool_name := PoolName} = emqx_resource:get_allocated_resources(ResourceId),
-    emqx_resource_pool:stop(PoolName).
+    case emqx_resource:get_allocated_resources(ResourceId) of
+        #{pool_name := PoolName} -> emqx_resource_pool:stop(PoolName);
+        #{} -> ok
+    end.
 
 on_query(
     _ResourceId,
