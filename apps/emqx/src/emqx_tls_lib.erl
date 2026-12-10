@@ -857,6 +857,7 @@ options change:
 
 * A `managed_certs' reference is replaced with the files of the bundle. A
   resource in a namespace can only use a bundle of its own namespace.
+* CA options follow the node trust settings, including an explicit `system_default'.
 * `middlebox_comp_mode' is left out when TLS 1.3 is not enabled, because `ssl'
   accepts it only together with TLS 1.3.
 """.
@@ -866,16 +867,28 @@ to_emqtt_client_opts(Namespace, #{enable := true} = Opts0) ->
     Opts = drop_middlebox_comp_mode_without_tls13(maps:without([enable, managed_certs], Opts0)),
     case conf_get_opt(managed_certs, Opts0) of
         undefined ->
-            {ok, maps:to_list(Opts)};
+            {ok, emqtt_trust_opts(maps:to_list(Opts))};
         Ref ->
             maybe
                 {ok, CertOpts} ?= resolve_owned_managed_certs(Namespace, Ref),
                 OtherOpts = maps:without([cacertfile, certfile, keyfile, password], Opts),
-                {ok, CertOpts ++ maps:to_list(OtherOpts)}
+                {ok, emqtt_trust_opts(CertOpts ++ maps:to_list(OtherOpts))}
             end
     end;
 to_emqtt_client_opts(_Namespace, #{}) ->
     {ok, []}.
+
+emqtt_trust_opts(Opts) ->
+    case is_system_default(proplists:get_value(cacertfile, Opts)) of
+        true ->
+            Rest = lists:keydelete(cacertfile, 1, Opts),
+            case system_default_ca_opt() of
+                {cacertfile, undefined} -> Rest;
+                CA -> [CA | Rest]
+            end;
+        false ->
+            ensure_trusted_certs(proplists:get_value(verify, Opts), Opts)
+    end.
 
 resolve_owned_managed_certs(OwnerNamespace, Ref) ->
     Namespace = conf_get_opt(namespace, Ref, ?global_ns),
