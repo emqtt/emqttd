@@ -1377,36 +1377,43 @@ t_oversized_connect_shutdown_cause(Config) ->
     PacketPath = [mqtt, max_packet_size],
     OldConnectLimit = emqx_config:get_zone_conf(default, ConnectPath),
     OldPacketLimit = emqx_config:get_zone_conf(default, PacketPath),
-    Connect = emqx_frame:serialize(
-        ?CONNECT_PACKET(#mqtt_packet_connect{
-            clientid = <<"packet-size-limit">>, username = binary:copy(<<"u">>, 2048)
-        })
-    ),
     try
         lists:foreach(
-            fun({ConnectLimit, PacketLimit, Expected, Unchanged}) ->
+            fun({ConnectLimit, PacketLimit}) ->
                 Limit = min(ConnectLimit, PacketLimit),
-                ?assert(iolist_size(Connect) > Limit),
                 ok = emqx_config:put_zone_conf(default, ConnectPath, ConnectLimit),
                 ok = emqx_config:put_zone_conf(default, PacketPath, PacketLimit),
-                assert_oversized_connect_shutdown(
-                    Config, Connect, Expected, Unchanged, Limit
+                assert_connect_at_packet_limit(Config, Limit),
+                %% With a three-byte fixed header, Limit + 1 reaches the parser
+                %% even on a frame listener. Larger packets hit the transport fence.
+                lists:foreach(
+                    fun(Size) ->
+                        assert_oversized_connect_shutdown(
+                            Config, connect_frame_of_size(Size), Limit
+                        )
+                    end,
+                    lists:usort([Limit + 1, Limit + 2, max(ConnectLimit, PacketLimit) + 2])
                 )
             end,
-            [
-                {1024, 4096, connect_packet_too_large, frame_too_large},
-                {1024, 1024, connect_packet_too_large, frame_too_large},
-                {4096, 1024, frame_too_large, connect_packet_too_large}
-            ]
+            [{1024, 4096}, {1024, 1024}, {4096, 1024}]
         )
     after
         emqx_config:put_zone_conf(default, ConnectPath, OldConnectLimit),
         emqx_config:put_zone_conf(default, PacketPath, OldPacketLimit)
     end.
 
-assert_oversized_connect_shutdown(Config, Connect, Expected, Unchanged, Limit) ->
-    CountBefore = listener_shutdown_count(Config, Expected),
-    OtherBefore = listener_shutdown_count(Config, Unchanged),
+assert_connect_at_packet_limit(Config, Limit) ->
+    Socket = raw_connect(Config),
+    try
+        ok = raw_send(Socket, connect_frame_of_size(Limit)),
+        ?assertMatch([?CONNACK_PACKET(?RC_SUCCESS)], recv_packets(Socket, 1))
+    after
+        raw_close(Socket)
+    end.
+
+assert_oversized_connect_shutdown(Config, Connect, Limit) ->
+    CountBefore = listener_shutdown_count(Config, connect_packet_too_large),
+    OtherBefore = listener_shutdown_count(Config, frame_too_large),
     {ok, {ok, #{reason := {shutdown, Reason}}}} = ?wait_async_action(
         begin
             Socket = raw_connect(Config),
@@ -1420,15 +1427,28 @@ assert_oversized_connect_shutdown(Config, Connect, Expected, Unchanged, Limit) -
         #{?snk_kind := terminate, reason := {shutdown, #{limit := _}}},
         5000
     ),
-    ?assertMatch(#{cause := Expected, limit := Limit}, Reason),
-    case ?config(connect_refusal, Config) of
-        {transport, TransportError} ->
+    ?assertMatch(#{cause := connect_packet_too_large, limit := Limit}, Reason),
+    case {?config(connect_refusal, Config), iolist_size(Connect) > Limit + 1} of
+        {{transport, TransportError}, true} ->
             ?assertMatch(#{transport_error := TransportError}, Reason);
-        parser ->
+        _ ->
             ?assertNot(is_map_key(transport_error, Reason), Reason)
     end,
-    ?WAIT(?assertEqual(CountBefore + 1, listener_shutdown_count(Config, Expected)), 5),
-    ?assertEqual(OtherBefore, listener_shutdown_count(Config, Unchanged)).
+    ?WAIT(
+        ?assertEqual(CountBefore + 1, listener_shutdown_count(Config, connect_packet_too_large)), 5
+    ),
+    ?assertEqual(OtherBefore, listener_shutdown_count(Config, frame_too_large)).
+
+%% Use a sample with a two-byte Remaining Length, as in all sizes tested here.
+connect_frame_of_size(Size) when Size >= 1024, Size =< 4098 ->
+    Connect = #mqtt_packet_connect{clientid = <<"packet-size-limit">>},
+    Sample = emqx_frame:serialize(
+        ?CONNECT_PACKET(Connect#mqtt_packet_connect{username = binary:copy(<<"u">>, 128)})
+    ),
+    Username = binary:copy(<<"u">>, Size - iolist_size(Sample) + 128),
+    Frame = emqx_frame:serialize(?CONNECT_PACKET(Connect#mqtt_packet_connect{username = Username})),
+    ?assertEqual(Size, iolist_size(Frame)),
+    Frame.
 
 -doc """
 Once the client is connected the limit goes back to `mqtt.max_packet_size`: a
