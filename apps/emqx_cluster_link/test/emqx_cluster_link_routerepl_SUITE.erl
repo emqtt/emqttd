@@ -27,10 +27,11 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
+    TLSConfig = emqx_common_test_helpers:listener_test_certs("listeners.ssl.default"),
     Apps = emqx_cth_suite:start(
         [
-            emqx,
-            emqx_conf,
+            {emqx, TLSConfig},
+            {emqx_conf, TLSConfig},
             {emqx_cluster_link, #{override_env => [{routerepl_actor_reconnect_timeout, 1000}]}}
         ],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
@@ -154,7 +155,7 @@ managed certificate bundle.
 t_managed_certs('init', Config) ->
     Config;
 t_managed_certs('end', _Config) ->
-    ok = emqx_managed_certs:clean_certs_dir(),
+    ok = emqx_managed_certs:delete_bundle(?global_ns, <<"listener_ca">>),
     snabbkaffe:stop().
 
 t_managed_certs(_Config) ->

@@ -52,7 +52,7 @@ init_per_group(Profile, Config) when Profile =:= legacy; Profile =:= hardened ->
     mqtt.client_attrs_init = [{expression = "user_property.ns", set_as_attr = tns}]
     mqtt.peer_cert_as_username = cn
     listeners.ssl.default.ssl_options.verify = verify_peer
-    """,
+    """ ++ "\n" ++ emqx_common_test_helpers:listener_test_certs("listeners.ssl.default"),
     Apps = emqx_cth_suite:start(
         [
             {emqx_conf, emqx_authn_test_lib:emqx_appspec(#{config => MqttConfig})},

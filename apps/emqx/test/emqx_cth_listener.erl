@@ -14,7 +14,10 @@ with_tls12_chacha20_listener(Name, Fun) ->
         <<"bind">> => iolist_to_binary(["127.0.0.1:", integer_to_list(Port)]),
         <<"ssl_options">> => SSL#{
             <<"versions">> => [<<"tlsv1.2">>],
-            <<"ciphers">> => [<<"ECDHE-RSA-CHACHA20-POLY1305">>]
+            <<"ciphers">> => [
+                <<"ECDHE-ECDSA-CHACHA20-POLY1305">>,
+                <<"ECDHE-RSA-CHACHA20-POLY1305">>
+            ]
         }
     },
     {ok, _} = emqx:update_config(Path, {create, Conf}),

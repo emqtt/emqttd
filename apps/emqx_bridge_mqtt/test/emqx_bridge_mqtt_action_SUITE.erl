@@ -138,9 +138,13 @@ init_per_group(Profile, TCConfig) when Profile =:= legacy; Profile =:= hardened 
     ok = emqx_common_test_helpers:set_security_profile(Profile),
     [{security_profile, Profile} | TCConfig];
 init_per_group(?local, TCConfig) ->
+    Conf = emqx_cth_suite:merge_appspec(
+        #{config => emqx_cth_suite:emqx_config_authn(true)},
+        #{config => emqx_common_test_helpers:listener_test_certs("listeners.ssl.default")}
+    ),
     Apps = emqx_cth_suite:start(
         [
-            {emqx_conf, #{config => emqx_cth_suite:emqx_config_authn(true)}},
+            {emqx_conf, Conf},
             emqx_connector,
             emqx_bridge_mqtt,
             {emqx_bridge, #{
@@ -2425,7 +2429,7 @@ t_managed_certs(TCConfig) ->
         #{?FILE_KIND_CA => CAFile, ?FILE_KIND_CHAIN => CertFile, ?FILE_KIND_KEY => KeyFile}
     ),
     ok = emqx_managed_certs:add_managed_files(?global_ns, BundleName, Files),
-    on_exit(fun emqx_managed_certs:clean_certs_dir/0),
+    on_exit(fun() -> emqx_managed_certs:delete_bundle(?global_ns, BundleName) end),
     SslPort = integer_to_binary(get_ssl_mqtt_port()),
     {201, _} = create_connector_api(TCConfig, #{
         <<"server">> => <<"mqtts://127.0.0.1:", SslPort/binary>>,
@@ -2576,7 +2580,12 @@ t_managed_certs_namespace(TCConfig) when is_list(TCConfig) ->
     ok = emqx_managed_certs:add_managed_files(Namespace, Bundle, Files),
     ok = emqx_managed_certs:add_managed_files(?global_ns, Bundle, Files),
     ok = emqx_managed_certs:add_managed_files(<<"other_namespace">>, Bundle, Files),
-    on_exit(fun emqx_managed_certs:clean_certs_dir/0),
+    on_exit(fun() ->
+        lists:foreach(
+            fun(NS) -> ok = emqx_managed_certs:delete_bundle(NS, Bundle) end,
+            [Namespace, ?global_ns, <<"other_namespace">>]
+        )
+    end),
     SslPort = integer_to_binary(get_ssl_mqtt_port()),
     MkOverrides = fun(Ref) ->
         #{
