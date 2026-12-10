@@ -1995,14 +1995,16 @@ t_bad_topic(TCConfig) ->
     ),
     ok.
 
-%% Verifies the backoff and retry behavior when we receive a 502 or 503 error back.
+%% Verifies the backoff and retry behavior when we receive a 429, 500, 502, 503 or 504
+%% error back.
 t_backoff_retry() ->
     [{matrix, true}].
 t_backoff_retry(matrix) ->
     [[?mocked_gcp]];
 t_backoff_retry(TCConfig) ->
+    StatusCodes = [429, 500, 502, 503, 504],
     ?check_trace(
-        #{timetrap => 10_000},
+        #{timetrap => length(StatusCodes) * 5_000},
         begin
             {201, #{<<"status">> := <<"connected">>}} = create_connector_api(TCConfig, #{
                 <<"resource_opts">> => #{
@@ -2026,20 +2028,21 @@ t_backoff_retry(TCConfig) ->
             ),
             C = start_client(),
 
-            ok = emqx_bridge_http_connector_test_server:set_handler(fixed_status_handler(502, 2)),
-            {{ok, _}, {ok, _}} =
-                ?wait_async_action(
-                    emqtt:publish(C, RuleTopic, <<"{}">>, [{qos, 1}]),
-                    #{?snk_kind := retry_succeeded}
-                ),
-
-            ok = emqx_bridge_http_connector_test_server:set_handler(fixed_status_handler(503, 2)),
-            {{ok, _}, {ok, _}} =
-                ?wait_async_action(
-                    emqtt:publish(C, RuleTopic, <<"{}">>, [{qos, 1}]),
-                    #{?snk_kind := retry_succeeded}
-                ),
-
+            lists:foreach(
+                fun(StatusCode) ->
+                    ct:pal("status code: ~b", [StatusCode]),
+                    ok = emqx_bridge_http_connector_test_server:set_handler(
+                        fixed_status_handler(StatusCode, 2)
+                    ),
+                    {{ok, _}, {ok, _}} =
+                        ?wait_async_action(
+                            emqtt:publish(C, RuleTopic, <<"{}">>, [{qos, 1}]),
+                            #{?snk_kind := retry_succeeded}
+                        ),
+                    ok
+                end,
+                StatusCodes
+            ),
             ok
         end,
         []

@@ -490,8 +490,11 @@ handle_result(
     QueryMode,
     ConnResId
 ) when
+    StatusCode =:= 429;
+    StatusCode =:= 500;
     StatusCode =:= 502;
-    StatusCode =:= 503
+    StatusCode =:= 503;
+    StatusCode =:= 504
 ->
     ?tp(info, "gcp_pubsub_backoff_error_response", #{
         query_mode => QueryMode,
