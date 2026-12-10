@@ -953,12 +953,126 @@ rpc_compress_level_range_test() ->
         gen_rpc_env("rpc.compress_level = -1\n")
     ).
 
+rpc_compress_threshold_test_() ->
+    Threshold = fun(Extra) ->
+        proplists:get_value(compression_threshold, gen_rpc_env(Extra))
+    end,
+    WithEnv = fun(Level, Val, Fun) ->
+        OldPrefix = os:getenv("HOCON_ENV_OVERRIDE_PREFIX"),
+        os:putenv("HOCON_ENV_OVERRIDE_PREFIX", "EMQX_"),
+        os:putenv("EMQX_RPC__COMPRESS_LEVEL", Level),
+        os:putenv("EMQX_RPC__COMPRESS_THRESHOLD", Val),
+        try
+            Fun()
+        after
+            os:unsetenv("EMQX_RPC__COMPRESS_LEVEL"),
+            os:unsetenv("EMQX_RPC__COMPRESS_THRESHOLD"),
+            case OldPrefix of
+                false -> os:unsetenv("HOCON_ENV_OVERRIDE_PREFIX");
+                Prefix -> os:putenv("HOCON_ENV_OVERRIDE_PREFIX", Prefix)
+            end
+        end
+    end,
+    [
+        {"zero integer is accepted", ?_assertEqual(0, Threshold("rpc.compress_threshold = 0"))},
+        {"zero string is accepted",
+            ?_assertEqual(
+                0,
+                Threshold("""
+                rpc.compress_threshold = "0"
+                """)
+            )},
+        {"zero with byte unit is accepted",
+            ?_assertEqual(0, Threshold("rpc.compress_threshold = 0B"))},
+        {"zero with KB unit is accepted",
+            ?_assertEqual(0, Threshold("rpc.compress_threshold = 0KB"))},
+        {"positive integer byte count is accepted",
+            ?_assertEqual(512, Threshold("rpc.compress_threshold = 512"))},
+        {"supported byte-size units are accepted", fun() ->
+            ?assertEqual(512, Threshold("rpc.compress_threshold = 512B")),
+            ?assertEqual(2048, Threshold("rpc.compress_threshold = 2KB")),
+            ?assertEqual(1048576, Threshold("rpc.compress_threshold = 1MB")),
+            ?assertEqual(1073741824, Threshold("rpc.compress_threshold = 1GB"))
+        end},
+        {"negative integer is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [
+                    #{
+                        kind := validation_error,
+                        path := "rpc.compress_threshold",
+                        reason := #{minimum := 0}
+                    }
+                ]},
+                gen_rpc_env("rpc.compress_threshold = -1")
+            )},
+        {"large negative integer is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [
+                    #{
+                        kind := validation_error,
+                        path := "rpc.compress_threshold",
+                        reason := #{minimum := 0}
+                    }
+                ]},
+                gen_rpc_env("rpc.compress_threshold = -1024")
+            )},
+        {"quoted negative integer string is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [
+                    #{
+                        kind := validation_error,
+                        path := "rpc.compress_threshold",
+                        reason := #{minimum := 0}
+                    }
+                ]},
+                gen_rpc_env("""
+                rpc.compress_threshold = "-1"
+                """)
+            )},
+        {"negative bytesize unit is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [#{kind := validation_error, path := "rpc.compress_threshold"}]},
+                gen_rpc_env("""
+                rpc.compress_threshold = "-1KB"
+                """)
+            )},
+        {"env override rejects negative integer", fun() ->
+            WithEnv("1", "-1", fun() ->
+                ?assertThrow(
+                    {emqx_conf_schema, [
+                        #{
+                            kind := validation_error,
+                            path := "rpc.compress_threshold",
+                            reason := #{minimum := 0}
+                        }
+                    ]},
+                    gen_rpc_env("", #{apply_override_envs => true})
+                )
+            end)
+        end},
+        {"env override accepts zero and unit values", fun() ->
+            WithEnv("1", "0", fun() ->
+                GenRpcEnv = gen_rpc_env("", #{apply_override_envs => true}),
+                ?assertEqual(1, proplists:get_value(compress, GenRpcEnv)),
+                ?assertEqual(0, proplists:get_value(compression_threshold, GenRpcEnv))
+            end),
+            WithEnv("1", "2KB", fun() ->
+                GenRpcEnv = gen_rpc_env("", #{apply_override_envs => true}),
+                ?assertEqual(1, proplists:get_value(compress, GenRpcEnv)),
+                ?assertEqual(2048, proplists:get_value(compression_threshold, GenRpcEnv))
+            end)
+        end}
+    ].
+
 gen_rpc_env(Extra) ->
+    gen_rpc_env(Extra, #{}).
+
+gen_rpc_env(Extra, Opts) ->
     ensure_acl_conf(),
     BaseConf = to_bin(?BASE_CONF, ["emqx1@127.0.0.1"]),
     Conf = <<BaseConf/binary, "\n", (list_to_binary(Extra))/binary>>,
     {ok, ConfMap} = hocon:binary(Conf, #{format => richmap}),
-    ConfList = hocon_tconf:generate(emqx_conf_schema, ConfMap),
+    ConfList = hocon_tconf:generate(emqx_conf_schema, ConfMap, Opts),
     proplists:get_value(gen_rpc, ConfList).
 
 node_role_conf(Role0) ->

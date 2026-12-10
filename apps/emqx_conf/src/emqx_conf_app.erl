@@ -43,7 +43,7 @@ wait_for_tables() ->
     end.
 
 start(_StartType, _StartArgs) ->
-    ensure_allowed_namespaced_root_keys(),
+    configure_namespace_scope(),
     try
         ok = init_conf()
     catch
@@ -140,7 +140,8 @@ sync_data_from_node() ->
 %% Internal functions
 %% ------------------------------------------------------------------------------
 
-ensure_allowed_namespaced_root_keys() ->
+configure_namespace_scope() ->
+    ok = emqx_config:set_namespaced_writable_fields(#{rule_engine => [rules]}),
     emqx_config:add_allowed_namespaced_config_root([
         <<"actions">>,
         <<"connectors">>,

@@ -294,6 +294,14 @@ upload_file_global(BundleName, Kind, Contents) ->
         body => Body
     }).
 
+upload_files_global(BundleName, Files) ->
+    URL = emqx_mgmt_api_test_util:api_path(["certs", "global", "name", BundleName]),
+    simple_request(#{
+        method => post,
+        url => URL,
+        body => Files
+    }).
+
 upload_file_ns(Ns, BundleName, Kind, Contents) ->
     URL = emqx_mgmt_api_test_util:api_path(["certs", "ns", Ns, "name", BundleName]),
     Body = #{Kind => Contents},
@@ -1155,6 +1163,97 @@ t_smoke_multipart(TCConfig) when is_list(TCConfig) ->
     ok.
 
 -doc """
+Verifies that the upload API checks the content of the `ca`, `chain`, `key` and `acc_key`
+files, rejects a request with any invalid file before it writes a file, and does not send
+the file content back in the error message.
+""".
+t_upload_validation() ->
+    [{matrix, true}].
+t_upload_validation(matrix) ->
+    [[?local]];
+t_upload_validation(TCConfig) when is_list(TCConfig) ->
+    #{cert_key := CertKeyRoot, cert_pem := CA} = gen_cert(#{key => ec, issuer => root}),
+    #{cert_pem := Cert, key_pem := Key} = gen_cert(#{key => ec, issuer => CertKeyRoot}),
+    #{key_pem := Key2} = gen_cert(#{key => ec, issuer => CertKeyRoot}),
+    Password = <<"secretP@ss">>,
+    #{key_pem := EncKey} = gen_cert(#{key => ec, issuer => CertKeyRoot, password => Password}),
+    BadCert = public_key:pem_encode([{'Certificate', <<"not a certificate">>, not_encrypted}]),
+    BadKey = public_key:pem_encode([{'ECPrivateKey', <<"not a key">>, not_encrypted}]),
+    Bundle1 = <<"bundle1">>,
+
+    BadCerts = [
+        <<"not PEM">>,
+        <<>>,
+        Key,
+        BadCert,
+        <<CA/binary, BadCert/binary>>,
+        <<Cert/binary, Key/binary>>
+    ],
+    lists:foreach(
+        fun(Contents) ->
+            assert_upload_rejected(Bundle1, ?FILE_KIND_CA, Contents),
+            assert_upload_rejected(Bundle1, ?FILE_KIND_CHAIN, Contents)
+        end,
+        BadCerts
+    ),
+    BadKeys = [
+        <<"not PEM">>,
+        <<>>,
+        Cert,
+        BadKey,
+        <<Key/binary, Key2/binary>>,
+        <<Key/binary, Cert/binary>>
+    ],
+    lists:foreach(
+        fun(Contents) ->
+            assert_upload_rejected(Bundle1, ?FILE_KIND_KEY, Contents),
+            assert_upload_rejected(Bundle1, ?FILE_KIND_ACC_KEY, Contents)
+        end,
+        BadKeys
+    ),
+    %% The bundle holds no password for the account key.
+    assert_upload_rejected(Bundle1, ?FILE_KIND_ACC_KEY, EncKey),
+    %% A password in the same request is used to check an encrypted key.
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Invalid `key` file: ", _/binary>>}},
+        upload_files_global(Bundle1, #{
+            ?FILE_KIND_KEY => EncKey, ?FILE_KIND_KEY_PASSWORD => <<"wrong">>
+        })
+    ),
+    %% One invalid file fails the whole request.
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Invalid `key` file: ", _/binary>>}},
+        upload_files_global(Bundle1, #{?FILE_KIND_CA => CA, ?FILE_KIND_KEY => Cert})
+    ),
+    ?assertMatch(
+        {400, #{<<"message">> := <<"Invalid `key` file: ", _/binary>>}},
+        upload_file_ns(<<"ns1">>, Bundle1, ?FILE_KIND_KEY, Cert)
+    ),
+    ?assertMatch({404, _}, list_files_global(Bundle1)),
+    ?assertMatch({404, _}, list_files_ns(<<"ns1">>, Bundle1)),
+
+    ?assertMatch(
+        {204, _},
+        upload_files_global(Bundle1, #{
+            ?FILE_KIND_CA => <<CA/binary, CA/binary>>,
+            ?FILE_KIND_CHAIN => <<Cert/binary, CA/binary>>,
+            ?FILE_KIND_KEY => EncKey,
+            ?FILE_KIND_KEY_PASSWORD => Password
+        })
+    ),
+    ?assertMatch({204, _}, upload_file_global(<<"bundle2">>, ?FILE_KIND_ACC_KEY, Key2)),
+    assert_same_bundles(?global_ns, TCConfig),
+    ok.
+
+assert_upload_rejected(Bundle, Kind, Contents) ->
+    {400, #{<<"message">> := Msg}} = upload_file_global(Bundle, Kind, Contents),
+    KindBin = atom_to_binary(Kind),
+    ?assertMatch({_, _}, binary:match(Msg, <<"`", KindBin/binary, "`">>), Msg),
+    ?assertEqual(nomatch, binary:match(Msg, <<"-----BEGIN">>), Msg),
+    ?assertEqual(nomatch, binary:match(Msg, <<"not PEM">>), Msg),
+    ok.
+
+-doc """
 Smoke tests that verify that a namespaced admin can operate on managed bundles in its own
 namespace, but not others.
 """.
@@ -1349,8 +1448,9 @@ t_list_trusted_certs(TCConfig) when is_list(TCConfig) ->
 
 -doc """
 Verifies that a `ca` file entry which is not a valid X.509 certificate is listed with its
-fingerprint only, and that this fingerprint deletes the entry. The file upload API does not
-check the content of a `ca` file, so such an entry can be in a bundle.
+fingerprint only, and that this fingerprint deletes the entry. The file upload API rejects
+such a file, but a bundle stored before that check can still hold one, so the test stores
+it through `emqx_managed_certs` directly.
 """.
 t_list_trusted_certs_malformed_entry() ->
     [{matrix, true}].
@@ -1361,9 +1461,11 @@ t_list_trusted_certs_malformed_entry(TCConfig) when is_list(TCConfig) ->
     BadDer = <<"not a certificate">>,
     BadPEM = public_key:pem_encode([{'Certificate', BadDer, not_encrypted}]),
     Bundle1 = <<"bundle1">>,
-    ?assertMatch(
-        {204, _},
-        upload_file_global(Bundle1, ?FILE_KIND_CA, <<BadPEM/binary, CA1/binary>>)
+    ?assertEqual(
+        ok,
+        emqx_managed_certs:add_managed_files(?global_ns, Bundle1, #{
+            ?FILE_KIND_CA => <<BadPEM/binary, CA1/binary>>
+        })
     ),
     BadFingerprint = binary:encode_hex(crypto:hash(sha256, BadDer)),
     {200, [BadEntry, #{<<"fingerprint">> := _, <<"subject">> := _}]} =

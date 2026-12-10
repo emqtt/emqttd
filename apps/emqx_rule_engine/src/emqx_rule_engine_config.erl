@@ -11,6 +11,8 @@
     create_or_update_rule/3,
     delete_rule/2,
     list_raw_rules/1,
+    check_api_policy/1,
+    with_current_policy/2,
     get_raw_rule/2,
     get_limit_selects_in_namespace/0
 ]).
@@ -66,6 +68,22 @@ get_raw_rule(Namespace, Id) ->
 get_limit_selects_in_namespace() ->
     emqx_config:get([rule_engine, limit_selects_in_namespace], true).
 
+check_api_policy(#{<<"ssrf">> := Policy}) ->
+    Current = emqx_utils_maps:binary_key_map(emqx:get_config([rule_engine, ssrf])),
+    case is_map(Policy) andalso maps:with(maps:keys(Policy), Current) =:= Policy of
+        true -> ok;
+        false -> {error, <<"Change rule_engine.ssrf in the configuration file or with the CLI">>}
+    end;
+check_api_policy(_) ->
+    ok.
+
+%% The cluster replays the raw request on each node.
+with_current_policy(?global_ns, RuleEngine) ->
+    Policy = emqx:get_raw_config([?ROOT_KEY, ssrf], #{}),
+    RuleEngine#{<<"ssrf">> => Policy};
+with_current_policy(Namespace, RuleEngine) when is_binary(Namespace) ->
+    maps:remove(<<"ssrf">>, RuleEngine).
+
 %%------------------------------------------------------------------------------
 %% `emqx_config_backup' API
 %%------------------------------------------------------------------------------
@@ -73,7 +91,12 @@ get_limit_selects_in_namespace() ->
 import_config(Namespace, #{?ROOT_KEY_BIN := RuleEngineConf}) ->
     NewRules = maps:get(<<"rules">>, RuleEngineConf, #{}),
     OldRules = get_raw_config(Namespace, ?KEY_PATH, #{}),
-    RuleEngineConf1 = RuleEngineConf#{<<"rules">> => maps:merge(OldRules, NewRules)},
+    Update = RuleEngineConf#{<<"rules">> => maps:merge(OldRules, NewRules)},
+    RuleEngineConf1 =
+        case Update of
+            #{<<"ssrf">> := _} -> Update;
+            _ -> with_current_policy(Namespace, Update)
+        end,
     UpdateRes = emqx_conf:update(
         [?ROOT_KEY],
         RuleEngineConf1,
@@ -94,6 +117,11 @@ import_config(_Namespace, _RawConf) ->
 %% `emqx_config_handler' API
 %%------------------------------------------------------------------------------
 
+%% Cluster requests from peers may omit the policy. Local replacements use the file defaults.
+pre_config_update([?ROOT_KEY], New, #{<<"ssrf">> := Policy}, #{namespace := ?global_ns, kind := _}) when
+    is_map(New), not is_map_key(<<"ssrf">>, New)
+->
+    {ok, New#{<<"ssrf">> => Policy}};
 pre_config_update(_KeyPath, UpdateReq, _Old, _ExtraContext) ->
     {ok, UpdateReq}.
 

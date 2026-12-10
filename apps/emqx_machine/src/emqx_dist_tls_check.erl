@@ -133,7 +133,17 @@ cmd_line_opts(_Role, _) ->
 role_opt(Role, Opt) ->
     case string:prefix(Opt, atom_to_list(Role) ++ "_") of
         nomatch -> skip;
-        Key -> {ok, list_to_atom(Key)}
+        Key -> {ok, existing_atom_or_string(Key)}
+    end.
+
+%% The keys and values this check compares are atom literals in this module, so
+%% they always exist. A string that is not an existing atom cannot equal one of
+%% them, and it stays a string: no atom is created from a command-line argument.
+existing_atom_or_string(String) ->
+    try
+        list_to_existing_atom(String)
+    catch
+        error:badarg -> String
     end.
 
 dist_tls_unverified(Problems) ->
