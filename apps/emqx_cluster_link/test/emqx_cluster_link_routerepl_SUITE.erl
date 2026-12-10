@@ -760,7 +760,8 @@ mk_self_link(TargetCluster, Topics) ->
     }.
 
 mk_self_tls_link(TargetCluster, BundleName) ->
-    {_Host, Port} = emqx_config:get([listeners, ssl, default, bind]),
+    Bind = emqx_config:get([listeners, ssl, default, bind]),
+    Port = emqx_common_test_helpers:listener_port(Bind),
     RawSsl = #{
         <<"enable">> => true,
         <<"verify">> => <<"verify_peer">>,
