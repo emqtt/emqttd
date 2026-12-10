@@ -483,7 +483,7 @@ process_msg([Msg | More], State) ->
                 #{
                     exception => Exception,
                     context => Context,
-                    stacktrace => emqx_gateway_utils:stacktrace_without_args(Stack)
+                    stacktrace => emqx_utils_scrub:stacktrace(Stack)
                 },
                 State}
     end.

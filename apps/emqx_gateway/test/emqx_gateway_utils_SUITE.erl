@@ -102,31 +102,28 @@ t_connection_config_protects_authentication(_Config) ->
     ).
 
 -doc """
-The parse failure log fields give the input size, replace each binary in the
-reason with its size, and drop the call arguments from the stacktrace.
+The parse failure log fields give the input size, and the reason and the
+stacktrace without the input bytes or the parser state.
 """.
 t_parse_failure_log_fields(_Config) ->
     Data = <<"secret-input">>,
     Reason = {bad_value, [<<"secret">>, #{k => <<"v">>}], 1},
     Stacktrace = [
-        {mod, parse, [Data, #{state => Data}], [{line, 1}]},
-        {mod, other, 2, [{line, 2}]},
-        {fun lists:reverse/1, [Data], []}
+        {mod, parse, [Data, #{state => Data}], [{file, "mod.erl"}, {line, 1}]},
+        {mod, other, 2, [{line, 2}]}
     ],
     Fields = emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stacktrace),
     ?assertEqual(
         #{
             input_size => byte_size(Data),
-            reason => {bad_value, [{binary, 6}, #{k => {binary, 1}}], 1},
+            reason => {bad_value, [<<"...(6 bytes)">>, #{k => <<"...(1 bytes)">>}], 1},
             stacktrace => [
-                {mod, parse, 2, [{line, 1}]},
-                {mod, other, 2, [{line, 2}]},
-                {fun lists:reverse/1, 1, []}
+                {mod, parse, [<<"...(12 bytes)">>, #{state => <<"...(12 bytes)">>}], [
+                    {file, "mod.erl"}, {line, 1}
+                ]},
+                {mod, other, 2, [{line, 2}]}
             ]
         },
         Fields
     ),
-    ?assertEqual(
-        [{binary, 1} | {binary, 2}],
-        emqx_gateway_utils:redact_binaries([<<"a">> | <<"bc">>])
-    ).
+    ?assertEqual(nomatch, binary:match(term_to_binary(Fields), <<"secret">>)).
