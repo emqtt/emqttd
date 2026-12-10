@@ -224,8 +224,8 @@ t_update_conf(_Conf) ->
         },
         emqx:get_config(?LISTENERS)
     ),
-    ?assertError(not_found, current_conns(<<"tcp:default">>, {{0, 0, 0, 0}, 1883})),
-    ?assertError(not_found, current_conns(<<"ssl:default">>, {{0, 0, 0, 0}, 8883})),
+    ?assertEqual([BindTcp], esockd_addresses('tcp:default')),
+    ?assertEqual([BindSsl], esockd_addresses('ssl:default')),
 
     ?assertEqual(0, current_conns(<<"tcp:default">>, BindTcp)),
     ?assertEqual(0, current_conns(<<"ssl:default">>, BindSsl)),
@@ -491,8 +491,8 @@ t_update_empty_ssl_options_conf(_Conf) ->
         },
         emqx:get_config(?LISTENERS)
     ),
-    ?assertError(not_found, current_conns(<<"tcp:default">>, {{0, 0, 0, 0}, 1883})),
-    ?assertError(not_found, current_conns(<<"ssl:default">>, {{0, 0, 0, 0}, 8883})),
+    ?assertEqual([BindTcp], esockd_addresses('tcp:default')),
+    ?assertEqual([BindSsl], esockd_addresses('ssl:default')),
 
     ?assertEqual(0, current_conns(<<"tcp:default">>, BindTcp)),
     ?assertEqual(0, current_conns(<<"ssl:default">>, BindSsl)),
@@ -750,6 +750,10 @@ emqtt_connect(Opts) ->
 
 format_bind(Bind) ->
     iolist_to_binary(emqx_listeners:format_bind(Bind)).
+
+%% The addresses esockd runs a listener on.
+esockd_addresses(ListenerId) ->
+    [ListenOn || {{Id, ListenOn}, _Pid} <- esockd:listeners(), Id =:= ListenerId].
 
 %% Schema defaults are static bare ports; the profile is applied at
 %% listener start, and the keyed accessors translate binds the same way.

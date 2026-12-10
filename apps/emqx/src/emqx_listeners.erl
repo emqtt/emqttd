@@ -229,13 +229,17 @@ is_running(quic, ListenerId, _Conf) ->
             false
     end.
 
+%% current_conns/2, max_conns/2 and shutdown_count/2 look up a running TCP or
+%% SSL listener by the address it runs on, as listen_on/2 does. The `Bind'
+%% argument matters only for a listener that is not running, and then esockd
+%% raises `not_found'.
 current_conns(Id, ListenOn) ->
     {ok, #{type := Type, name := Name}} = parse_listener_id(Id),
     current_conns(Type, Name, ListenOn).
 
 current_conns(Type, Name, Bind) when Type == tcp; Type == ssl ->
-    ListenOn = emqx_default_address:listen_on(mqtt, Bind),
-    esockd:get_current_connections({listener_id(Type, Name), ListenOn});
+    Id = listener_id(Type, Name),
+    esockd:get_current_connections({Id, listen_on(Id, Bind)});
 current_conns(Type, Name, _ListenOn) when Type =:= ws; Type =:= wss ->
     maps:get(all_connections, ranch:info(listener_id(Type, Name)));
 current_conns(quic, Name, _ListenOn) ->
@@ -249,8 +253,8 @@ max_conns(Id, ListenOn) ->
     max_conns(Type, Name, ListenOn).
 
 max_conns(Type, Name, Bind) when Type == tcp; Type == ssl ->
-    ListenOn = emqx_default_address:listen_on(mqtt, Bind),
-    esockd:get_max_connections({listener_id(Type, Name), ListenOn});
+    Id = listener_id(Type, Name),
+    esockd:get_max_connections({Id, listen_on(Id, Bind)});
 max_conns(Type, Name, _ListenOn) when Type =:= ws; Type =:= wss ->
     maps:get(max_connections, ranch:info(listener_id(Type, Name)));
 max_conns(_, _, _) ->
@@ -261,8 +265,8 @@ shutdown_count(Id, ListenOn) ->
     shutdown_count(Type, Name, ListenOn).
 
 shutdown_count(Type, Name, Bind) when Type == tcp; Type == ssl ->
-    ListenOn = emqx_default_address:listen_on(mqtt, Bind),
-    esockd:get_shutdown_count({listener_id(Type, Name), ListenOn});
+    Id = listener_id(Type, Name),
+    esockd:get_shutdown_count({Id, listen_on(Id, Bind)});
 shutdown_count(Type, _Name, _ListenOn) when Type =:= ws; Type =:= wss ->
     [];
 shutdown_count(_, _, _) ->
@@ -318,7 +322,8 @@ esockd_listener_ref(Id) ->
         {ok, #{type := Type, name := Name}} ?= parse_listener_id_safe(Id),
         ok ?= check_esockd_listener_type(Type),
         #{bind := Bind} ?= emqx_config:get([listeners, Type, Name], {error, not_found}),
-        {ok, {listener_id(Type, Name), emqx_default_address:listen_on(mqtt, Bind)}}
+        ListenerId = listener_id(Type, Name),
+        {ok, {ListenerId, listen_on(ListenerId, Bind)}}
     end.
 
 check_esockd_listener_type(tcp) -> ok;
