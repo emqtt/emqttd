@@ -883,7 +883,9 @@ create_dry_run_helper(Namespace, ConfRootKey, BridgeV2Type, ConnectorRawConf, Br
                     end
             end
         end,
-    emqx_connector_resource:create_dry_run(ConnectorType, ConnectorRawConf, OnReadyCallback).
+    emqx_connector_resource:create_dry_run(
+        Namespace, ConnectorType, ConnectorRawConf, OnReadyCallback
+    ).
 
 get_metrics(Namespace, ConfRootKey, Type, Name) ->
     ChanResId = lookup_chan_id_in_conf(Namespace, ConfRootKey, Type, Name),
@@ -1335,7 +1337,7 @@ get_basic_usage_info() ->
                     NumBridges = maps:get(num_bridges, Acc),
                     CountByType0 = maps:get(count_by_type, Acc),
                     CountByType = maps:update_with(
-                        binary_to_atom(BridgeType, utf8),
+                        binary_to_existing_atom(BridgeType, utf8),
                         fun(X) -> X + 1 end,
                         1,
                         CountByType0

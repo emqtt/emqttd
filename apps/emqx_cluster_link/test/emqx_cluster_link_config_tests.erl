@@ -27,26 +27,26 @@ with_cluster_name(Tests) ->
 mk_emqtt_options_test_() ->
     with_cluster_name([
         ?_assertMatch(
-            #{hosts := [{"h1", 1883}]},
+            {ok, #{hosts := [{"h1", 1883}]}},
             emqx_cluster_link_config:mk_emqtt_options(link_conf(<<"h1">>))
         ),
         ?_assertMatch(
-            #{hosts := [{"h1", 1883}, {"h2", 1884}, {"h3", 1885}]},
+            {ok, #{hosts := [{"h1", 1883}, {"h2", 1884}, {"h3", 1885}]}},
             emqx_cluster_link_config:mk_emqtt_options(link_conf(<<"h1:1883,h2:1884,h3:1885">>))
         )
     ]).
 
 prefer_host_test_() ->
     with_cluster_name(fun() ->
-        Opts = emqx_cluster_link_config:mk_emqtt_options(link_conf(<<"h1:1883,h2:1884,h3:1885">>)),
+        {ok, Opts} = emqx_cluster_link_config:mk_emqtt_options(
+            link_conf(<<"h1:1883,h2:1884,h3:1885">>)
+        ),
         Preferred = fun(N) ->
             #{hosts := Hosts} = emqx_cluster_link_config:prefer_host(N, Opts),
             Hosts
         end,
-        [
-            ?_assertEqual([{"h1", 1883}, {"h2", 1884}, {"h3", 1885}], Preferred(1)),
-            ?_assertEqual([{"h2", 1884}, {"h3", 1885}, {"h1", 1883}], Preferred(2)),
-            ?_assertEqual([{"h3", 1885}, {"h1", 1883}, {"h2", 1884}], Preferred(3)),
-            ?_assertEqual([{"h1", 1883}, {"h2", 1884}, {"h3", 1885}], Preferred(4))
-        ]
+        ?assertEqual([{"h1", 1883}, {"h2", 1884}, {"h3", 1885}], Preferred(1)),
+        ?assertEqual([{"h2", 1884}, {"h3", 1885}, {"h1", 1883}], Preferred(2)),
+        ?assertEqual([{"h3", 1885}, {"h1", 1883}, {"h2", 1884}], Preferred(3)),
+        ?assertEqual([{"h1", 1883}, {"h2", 1884}, {"h3", 1885}], Preferred(4))
     end).

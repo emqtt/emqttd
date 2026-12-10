@@ -14,21 +14,21 @@
 -export([
     new/0,
     handle_request/2,
+    handle_request/3,
     handle_response/2,
     handle_out/2,
     handle_out/3,
     abort_context/2,
     set_reply/2,
+    set_reply/3,
     timeout/2,
     discard_observe_notifications/2
 ]).
 
--export_type([manager/0, event_result/1]).
+-export_type([manager/0, event_result/1, source/0]).
 
 -include("emqx_coap.hrl").
 -include_lib("emqx/include/logger.hrl").
-
--type direction() :: in | out.
 
 -record(state_machine, {
     seq_id :: seq_id(),
@@ -44,8 +44,13 @@
 -type state_machine() :: #state_machine{}.
 
 -type message_id() :: 0..?MAX_MESSAGE_ID.
+%% The endpoint that sent a request. A request is a duplicate of an earlier
+%% one only when both have the same message ID and the same source
+%% (RFC 7252, section 4.5). A caller that has identified the sender by other
+%% means can give a source that does not depend on the address.
+-type source() :: term().
 -type token_key() :: {token, token()}.
--type state_machine_key() :: {direction(), message_id()}.
+-type state_machine_key() :: {in, source(), message_id()} | {out, message_id()}.
 -type seq_id() :: pos_integer().
 -type manager_key() :: token_key() | state_machine_key() | seq_id().
 
@@ -91,8 +96,12 @@ new() ->
         next_msg_id => rand:uniform(?MAX_MESSAGE_ID)
     }.
 
-handle_request(#coap_message{id = MsgId} = Msg, TM) ->
-    Id = {in, MsgId},
+%% For a connection that receives from one source only.
+handle_request(Msg, TM) ->
+    handle_request(undefined, Msg, TM).
+
+handle_request(Source, #coap_message{id = MsgId} = Msg, TM) ->
+    Id = {in, Source, MsgId},
     case find_machine(Id, TM) of
         undefined ->
             {Machine, TM2} = new_in_machine(Id, TM),
@@ -158,8 +167,12 @@ abort_context(Ctx, TM) ->
     ],
     lists:foldl(fun delete_machine/2, TM, SeqIds).
 
-set_reply(#coap_message{id = MsgId} = Msg, TM) ->
-    Id = {in, MsgId},
+set_reply(Msg, TM) ->
+    set_reply(undefined, Msg, TM).
+
+-spec set_reply(source(), coap_message(), manager()) -> manager().
+set_reply(Source, #coap_message{id = MsgId} = Msg, TM) ->
+    Id = {in, Source, MsgId},
     case find_machine(Id, TM) of
         undefined ->
             TM;
@@ -364,10 +377,10 @@ delete_machine(Id, Manager) ->
     end.
 
 -spec find_machine(manager_key(), manager()) -> state_machine() | undefined.
-find_machine({_, _} = Id, Manager) ->
-    find_machine_by_seqid(maps:get(Id, Manager, undefined), Manager);
-find_machine(SeqId, Manager) ->
-    find_machine_by_seqid(SeqId, Manager).
+find_machine(SeqId, Manager) when is_integer(SeqId) ->
+    find_machine_by_seqid(SeqId, Manager);
+find_machine(Id, Manager) ->
+    find_machine_by_seqid(maps:get(Id, Manager, undefined), Manager).
 
 -spec find_machine_by_seqid(seq_id() | undefined, manager()) ->
     state_machine() | undefined.

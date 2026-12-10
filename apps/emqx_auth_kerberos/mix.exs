@@ -5,7 +5,7 @@ defmodule EMQXAuthKerberos.MixProject do
   def project do
     [
       app: :emqx_auth_kerberos,
-      version: "6.3.0",
+      version: "6.3.1",
       build_path: "../../_build",
       erlc_options: UMP.erlc_options(),
       erlc_paths: UMP.erlc_paths(),
