@@ -746,8 +746,8 @@ process_connect(?CONNECT_PACKET(ConnPkt) = Packet, Channel0) ->
             [
                 fun overload_protection/2,
                 fun enrich_conninfo/2,
-                fun run_conn_hooks/2,
                 fun check_connect/2,
+                fun run_conn_hooks/2,
                 fun enrich_client/2,
                 %% `set_log_meta' should happen after `enrich_client'
                 %% because client ID assign and override.
@@ -2182,7 +2182,7 @@ handle_info_deliver(Delivers, Replies, Channel0) ->
     end.
 
 %%--------------------------------------------------------------------
-%% Discarded outgoing PUBLISH
+%% Discarded outgoing packet
 %%--------------------------------------------------------------------
 
 -doc """
@@ -2191,11 +2191,20 @@ it exceeds the client's Maximum Packet Size.
 
 The channel is not reachable at the drop site, so a QoS 1 or QoS 2 PUBLISH is
 completed later, when the message sent here reaches `handle_info/2`.
+
+The client cannot continue without a CONNACK or AUTH packet. For these, this
+function throws `{emqx_channel, close_discarded, Reason}`. The connection
+process catches it where it handles the reply, and closes the connection
+before it sends any other packet.
 """.
 -spec notify_discarded(emqx_types:packet()) -> ok.
 notify_discarded(?PUBLISH_PACKET(QoS, PacketId)) when QoS =:= ?QOS_1; QoS =:= ?QOS_2 ->
     _ = erlang:send(self(), {?MODULE, publish_discarded, QoS, PacketId}),
     ok;
+notify_discarded(?PACKET(?CONNACK)) ->
+    throw({?MODULE, close_discarded, connack_too_large});
+notify_discarded(?PACKET(?AUTH)) ->
+    throw({?MODULE, close_discarded, auth_too_large});
 notify_discarded(_Packet) ->
     ok.
 

@@ -574,6 +574,9 @@ process_msg(Msg, State) ->
         {stop, Reason, NState} ->
             {stop, Reason, NState}
     catch
+        %% See emqx_channel:notify_discarded/1.
+        throw:{emqx_channel, close_discarded, Reason} ->
+            process_msg({close, Reason}, State);
         exit:normal ->
             {stop, normal, State};
         exit:shutdown ->
@@ -595,6 +598,9 @@ process_msg(Msg, [Next | Rest], State) ->
         {stop, Reason, NState} ->
             {stop, Reason, NState}
     catch
+        %% See emqx_channel:notify_discarded/1.
+        throw:{emqx_channel, close_discarded, Reason} ->
+            process_msg({close, Reason}, [Next | Rest], State);
         exit:normal ->
             {stop, normal, State};
         exit:shutdown ->
@@ -1290,12 +1296,16 @@ with_channel_result(Result, State) ->
             shutdown(Reason, State#state{channel = NChannel});
         {shutdown, Reason, Packet, NChannel} ->
             NState = State#state{channel = NChannel},
-            case handle_outgoing(Packet, NState) of
+            try handle_outgoing(Packet, NState) of
                 {ok, NState2} ->
                     shutdown(Reason, NState2);
                 {ok, {sock_error, _}, NState2} ->
                     %% Ignore send errors during shutdown to avoid crashing.
                     shutdown(Reason, NState2)
+            catch
+                %% See emqx_channel:notify_discarded/1.
+                throw:{emqx_channel, close_discarded, _} ->
+                    shutdown(Reason, NState)
             end;
         {tarpit, Reason, Delay, NChannel} ->
             enter_tarpit(Reason, Delay, State#state{channel = NChannel})
@@ -1312,6 +1322,8 @@ enter_tarpit(Reason, Delay, State) ->
 %%--------------------------------------------------------------------
 %% Handle outgoing packets
 
+handle_outgoing(_Packets, State = #state{sockstate = closed}) ->
+    {ok, State};
 handle_outgoing(Packets, State = #state{channel = _Channel}) ->
     Res = do_handle_outgoing(Packets, State),
     _ = ?EXT_TRACE_OUTGOING_STOP(

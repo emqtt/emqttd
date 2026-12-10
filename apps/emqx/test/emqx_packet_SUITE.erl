@@ -210,6 +210,75 @@ t_check_publish(_) ->
         ?PUBLISH_PACKET(1, <<"topic">>, 1, #{'Response-Topic' => <<"+/+">>}, <<"payload">>)
     ).
 
+-doc """
+PUBLISH property values outside the MQTT 5.0 value range are rejected,
+also when the same properties map has a valid property,
+and also when the topic name is empty and a Topic Alias is set.
+The Payload Format Indicator is the exception: any value is allowed.
+""".
+t_check_publish_prop_values(_) ->
+    Pub = fun(Topic, Props) -> ?PUBLISH_PACKET(?QOS_1, Topic, 1, Props, <<"payload">>) end,
+    ok = emqx_packet:check(Pub(<<"t">>, #{'Payload-Format-Indicator' => 0})),
+    ok = emqx_packet:check(Pub(<<"t">>, #{'Payload-Format-Indicator' => 1})),
+    ok = emqx_packet:check(Pub(<<>>, #{'Topic-Alias' => 1, 'Payload-Format-Indicator' => 1})),
+    %% Other Payload Format Indicator values are allowed on purpose.
+    ok = emqx_packet:check(Pub(<<"t">>, #{'Payload-Format-Indicator' => 2})),
+    ok = emqx_packet:check(Pub(<<"t">>, #{'Payload-Format-Indicator' => 255})),
+    %% A valid property must not hide an invalid one.
+    {error, ?RC_PROTOCOL_ERROR} = emqx_packet:check(
+        Pub(<<"t">>, #{'Payload-Format-Indicator' => 1, 'Response-Topic' => <<"r/#">>})
+    ),
+    %% An empty topic name with a Topic Alias still checks the other properties.
+    {error, ?RC_PROTOCOL_ERROR} = emqx_packet:check(
+        Pub(<<>>, #{'Topic-Alias' => 1, 'Subscription-Identifier' => 1})
+    ),
+    {error, ?RC_PROTOCOL_ERROR} = emqx_packet:check(
+        Pub(<<>>, #{'Topic-Alias' => 1, 'Response-Topic' => <<"r/#">>})
+    ).
+
+-doc """
+CONNECT property values outside the MQTT 5.0 value range are rejected,
+also when the same properties map has a valid property.
+""".
+t_check_connect_prop_values(_) ->
+    Opts = #{max_clientid_len => 64},
+    Check = fun(Props) ->
+        emqx_packet:check(#mqtt_packet_connect{clientid = <<"c">>, properties = Props}, Opts)
+    end,
+    ok = Check(#{'Maximum-Packet-Size' => 1}),
+    ok = Check(#{'Receive-Maximum' => 1, 'Request-Response-Information' => 1}),
+    {error, ?RC_PROTOCOL_ERROR} = Check(#{'Maximum-Packet-Size' => 0}),
+    {error, ?RC_PROTOCOL_ERROR} = Check(#{'Receive-Maximum' => 10, 'Maximum-Packet-Size' => 0}),
+    {error, ?RC_PROTOCOL_ERROR} =
+        Check(#{'Request-Response-Information' => 1, 'Request-Problem-Information' => 2}),
+    {error, ?RC_PROTOCOL_ERROR} =
+        Check(#{'Request-Problem-Information' => 1, 'Request-Response-Information' => 2}).
+
+-doc """
+Will property values outside the MQTT 5.0 value range are rejected,
+except the Payload Format Indicator, which allows any value.
+""".
+t_check_will_prop_values(_) ->
+    Opts = #{max_clientid_len => 64},
+    Check = fun(WillProps) ->
+        emqx_packet:check(
+            #mqtt_packet_connect{
+                clientid = <<"c">>,
+                will_flag = true,
+                will_topic = <<"will">>,
+                will_props = WillProps
+            },
+            Opts
+        )
+    end,
+    ok = Check(#{}),
+    ok = Check(#{'Payload-Format-Indicator' => 1, 'Response-Topic' => <<"r">>}),
+    %% Other Payload Format Indicator values are allowed on purpose.
+    ok = Check(#{'Payload-Format-Indicator' => 2}),
+    {error, ?RC_PROTOCOL_ERROR} = Check(#{'Response-Topic' => <<"r/+">>}),
+    {error, ?RC_PROTOCOL_ERROR} =
+        Check(#{'Payload-Format-Indicator' => 1, 'Response-Topic' => <<"r/+">>}).
+
 t_check_subscribe(_) ->
     ok = emqx_packet:check(
         ?SUBSCRIBE_PACKET(

@@ -813,7 +813,13 @@ with_channel(Fun, Args, {FrameAcc, State = #state{channel = Channel, sockstate =
             order_shutdown(Reason, FrameAcc, State#state{channel = NChannel});
         {shutdown, Reason, Packet, NChannel} ->
             NState = State#state{channel = NChannel},
-            Frames = handle_outgoing(Packet, NState),
+            Frames =
+                try
+                    handle_outgoing(Packet, NState)
+                catch
+                    %% See emqx_channel:notify_discarded/1.
+                    throw:{emqx_channel, close_discarded, _} -> []
+                end,
             order_shutdown(Reason, [Frames | FrameAcc], NState);
         {tarpit, Reason, Delay, NChannel} ->
             enter_tarpit(Reason, Delay, FrameAcc, State#state{channel = NChannel})
@@ -822,14 +828,11 @@ with_channel(_Fun, _Args, {FrameAcc, State = #state{sockstate = _NotRunning}}) -
     {FrameAcc, State}.
 
 handle_replies([{connack, Packet} | Rest], FrameAcc, State) ->
-    Frames = handle_outgoing(Packet, State),
-    handle_replies(Rest, [Frames | FrameAcc], State);
+    handle_outgoing_reply(Packet, Rest, FrameAcc, State);
 handle_replies([{outgoing, Packets} | Rest], FrameAcc, State) ->
-    Frames = handle_outgoing(Packets, State),
-    handle_replies(Rest, [Frames | FrameAcc], State);
+    handle_outgoing_reply(Packets, Rest, FrameAcc, State);
 handle_replies([Packet = #mqtt_packet{} | Rest], FrameAcc, State) ->
-    Frames = handle_outgoing(Packet, State),
-    handle_replies(Rest, [Frames | FrameAcc], State);
+    handle_outgoing_reply(Packet, Rest, FrameAcc, State);
 handle_replies([{close, Reason} | Rest], FrameAcc, State) ->
     ?TRACE("SOCKET", "socket_force_closed", #{reason => Reason}),
     Frame = handle_close(Reason),
@@ -856,6 +859,17 @@ enter_tarpit(Reason, Delay, FrameAcc, State = #state{hibernate_timer = Hibernate
     {[Commands | FrameAcc], State#state{
         sockstate = tarpit, hibernate_timer = undefined, hibernate_after = infinity
     }}.
+
+handle_outgoing_reply(Packets, Rest, FrameAcc, State) ->
+    try handle_outgoing(Packets, State) of
+        Frames -> handle_replies(Rest, [Frames | FrameAcc], State)
+    catch
+        %% See emqx_channel:notify_discarded/1. Close as for a `{close, _}'
+        %% reply and drop the remaining replies. Cowboy closes the transport
+        %% after the close frame, so nothing is sent after it.
+        throw:{emqx_channel, close_discarded, Reason} ->
+            handle_replies([{close, Reason}], FrameAcc, State)
+    end.
 
 order_shutdown(Reason, FrameAcc, State) ->
     {[{shutdown, Reason} | FrameAcc], State#state{sockstate = shutdown}}.

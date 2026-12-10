@@ -249,8 +249,8 @@ check(#mqtt_packet{variable = #mqtt_packet_unsubscribe{} = UnsubPkt}) ->
 %% A Topic Alias of 0 is not permitted.
 check(#mqtt_packet_publish{topic_name = <<>>, properties = #{'Topic-Alias' := 0}}) ->
     {error, ?RC_PROTOCOL_ERROR};
-check(#mqtt_packet_publish{topic_name = <<>>, properties = #{'Topic-Alias' := _Alias}}) ->
-    ok;
+check(#mqtt_packet_publish{topic_name = <<>>, properties = #{'Topic-Alias' := _Alias} = Props}) ->
+    check_pub_props(Props);
 check(#mqtt_packet_publish{topic_name = <<>>, properties = #{}}) ->
     {error, ?RC_PROTOCOL_ERROR};
 check(#mqtt_packet_publish{topic_name = TopicName, properties = Props}) ->
@@ -329,19 +329,47 @@ check_subscribe(_Properties, TopicFilters, Opts) ->
             {error, ?RC_TOPIC_FILTER_INVALID}
     end.
 
-check_pub_props(#{'Topic-Alias' := 0}) ->
+check_pub_props(Props) ->
+    check_props(fun check_pub_prop/2, Props).
+
+check_pub_prop('Topic-Alias', 0) ->
     {error, ?RC_TOPIC_ALIAS_INVALID};
-check_pub_props(#{'Subscription-Identifier' := _}) ->
+check_pub_prop('Subscription-Identifier', _) ->
     {error, ?RC_PROTOCOL_ERROR};
-check_pub_props(#{'Response-Topic' := ResponseTopic}) ->
+check_pub_prop('Payload-Format-Indicator', _) ->
+    %% Any value is allowed on purpose. MQTT 5.0 defines only 0 and 1, but
+    %% EMQX has always passed the value to subscribers unchanged, and
+    %% publishers and subscribers may depend on other values.
+    ok;
+check_pub_prop('Response-Topic', ResponseTopic) ->
+    check_response_topic(ResponseTopic);
+check_pub_prop(_Name, _Val) ->
+    ok.
+
+check_response_topic(ResponseTopic) ->
     try emqx_topic:validate(name, ResponseTopic) of
         true -> ok
     catch
         error:_Error ->
             {error, ?RC_PROTOCOL_ERROR}
-    end;
-check_pub_props(_Props) ->
-    ok.
+    end.
+
+%% Run `CheckFun(Name, Value)` on each property in the map.
+%% Return the first error, or `ok` when every property passes.
+check_props(_CheckFun, undefined) ->
+    ok;
+check_props(_CheckFun, Props) when map_size(Props) =:= 0 ->
+    ok;
+check_props(CheckFun, Props) when is_map(Props) ->
+    check_props_iter(CheckFun, maps:next(maps:iterator(Props))).
+
+check_props_iter(_CheckFun, none) ->
+    ok;
+check_props_iter(CheckFun, {Name, Val, Iter}) ->
+    case CheckFun(Name, Val) of
+        ok -> check_props_iter(CheckFun, maps:next(Iter));
+        {error, _} = Error -> Error
+    end.
 
 check_proto_ver(
     #mqtt_packet_connect{
@@ -395,23 +423,18 @@ check_client_id(
         false -> {error, ?RC_CLIENT_IDENTIFIER_NOT_VALID}
     end.
 
-check_conn_props(#mqtt_packet_connect{properties = undefined}, _Opts) ->
-    ok;
-check_conn_props(#mqtt_packet_connect{properties = #{'Receive-Maximum' := 0}}, _Opts) ->
+check_conn_props(#mqtt_packet_connect{properties = Props}, _Opts) ->
+    check_props(fun check_conn_prop/2, Props).
+
+check_conn_prop('Receive-Maximum', 0) ->
     {error, ?RC_PROTOCOL_ERROR};
-check_conn_props(
-    #mqtt_packet_connect{properties = #{'Request-Response-Information' := ReqRespInfo}}, _Opts
-) when
-    ReqRespInfo =/= 0, ReqRespInfo =/= 1
-->
+check_conn_prop('Maximum-Packet-Size', 0) ->
     {error, ?RC_PROTOCOL_ERROR};
-check_conn_props(
-    #mqtt_packet_connect{properties = #{'Request-Problem-Information' := ReqProInfo}}, _Opts
-) when
-    ReqProInfo =/= 0, ReqProInfo =/= 1
-->
+check_conn_prop('Request-Response-Information', Val) when Val =/= 0, Val =/= 1 ->
     {error, ?RC_PROTOCOL_ERROR};
-check_conn_props(_ConnPkt, _Opts) ->
+check_conn_prop('Request-Problem-Information', Val) when Val =/= 0, Val =/= 1 ->
+    {error, ?RC_PROTOCOL_ERROR};
+check_conn_prop(_Name, _Val) ->
     ok.
 
 check_will_msg(#mqtt_packet_connect{will_flag = false}, _Caps) ->
@@ -426,13 +449,21 @@ check_will_msg(
     _Opts = #{max_qos_allowed := MaxQoS}
 ) when WillQoS > MaxQoS ->
     {error, ?RC_QOS_NOT_SUPPORTED};
-check_will_msg(#mqtt_packet_connect{will_topic = WillTopic}, _Opts) ->
+check_will_msg(#mqtt_packet_connect{will_topic = WillTopic, will_props = WillProps}, _Opts) ->
     try emqx_topic:validate(name, WillTopic) of
-        true -> ok
+        true -> check_props(fun check_will_prop/2, WillProps)
     catch
         error:_Error ->
             {error, ?RC_TOPIC_NAME_INVALID}
     end.
+
+check_will_prop('Payload-Format-Indicator', _) ->
+    %% Any value is allowed on purpose, as in check_pub_prop/2.
+    ok;
+check_will_prop('Response-Topic', ResponseTopic) ->
+    check_response_topic(ResponseTopic);
+check_will_prop(_Name, _Val) ->
+    ok.
 
 run_checks([], _Packet, _Options) ->
     ok;
@@ -742,7 +773,7 @@ format_payload(Payload, PayloadFormatOpts) when is_map(PayloadFormatOpts) ->
     Type = maps:get(payload_encode, PayloadFormatOpts),
     Limit = maps:get(truncate_above, PayloadFormatOpts, ?MAX_PAYLOAD_FORMAT_SIZE),
     TruncateTo = maps:get(truncate_to, PayloadFormatOpts, ?TRUNCATED_PAYLOAD_SIZE),
-    PayloadSize = size(Payload),
+    PayloadSize = byte_size(Payload),
     case PayloadSize =< Limit of
         true ->
             format_truncated_payload(Type, Payload, PayloadSize);
@@ -750,7 +781,7 @@ format_payload(Payload, PayloadFormatOpts) when is_map(PayloadFormatOpts) ->
             format_truncated_payload(Type, Payload, TruncateTo)
     end.
 
-format_truncated_payload(Type0, Payload, TruncateTo) when size(Payload) > TruncateTo ->
+format_truncated_payload(Type0, Payload, TruncateTo) when byte_size(Payload) > TruncateTo ->
     {Type, Part, TruncatedBytes} = truncate_payload(Type0, TruncateTo, Payload),
     case TruncatedBytes > 0 of
         true ->
@@ -778,7 +809,7 @@ do_format_payload(hex, Bytes) ->
     binary:encode_hex(Bytes).
 
 is_utf8(Bytes) ->
-    case emqx_utils_fmt:trim_utf8(size(Bytes), Bytes) of
+    case emqx_utils_fmt:trim_utf8(byte_size(Bytes), Bytes) of
         {ok, 0} ->
             true;
         _ ->
@@ -787,16 +818,16 @@ is_utf8(Bytes) ->
 
 truncate_payload(hex, Limit, Payload) ->
     <<Part:Limit/binary, Rest/binary>> = Payload,
-    {hex, Part, size(Rest)};
+    {hex, Part, byte_size(Rest)};
 truncate_payload(text, Limit, Payload) ->
     case emqx_utils_fmt:find_complete_utf8_len(Limit, Payload) of
         {ok, Len} ->
             <<Part:Len/binary, Rest/binary>> = Payload,
-            {text, Part, size(Rest)};
+            {text, Part, byte_size(Rest)};
         error ->
             %% not a valid utf8 string, force hex
             <<Part:Limit/binary, Rest/binary>> = Payload,
-            {hex, Part, size(Rest)}
+            {hex, Part, byte_size(Rest)}
     end.
 
 -doc """
