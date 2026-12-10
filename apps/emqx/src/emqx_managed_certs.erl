@@ -15,7 +15,8 @@
     delete_ca_cert/3,
     install_files/3,
     find_references/2,
-    ensure_private_file_modes/0
+    ensure_private_file_modes/0,
+    validate_bundle_name/1
 ]).
 
 %% RPC targets (v1)
@@ -74,6 +75,27 @@
 %%------------------------------------------------------------------------------
 %% API
 %%------------------------------------------------------------------------------
+
+-doc """
+Checks that `Name` is a valid bundle name: 1 to 254 bytes, starting with a letter or
+a digit, and holding only letters, digits, `_` and `-`. The REST API checks the name
+of a bundle with this function, and the configuration schema checks each bundle
+reference with it.
+""".
+-spec validate_bundle_name(term()) -> ok | {error, binary()}.
+validate_bundle_name(Name) when is_binary(Name), Name =/= <<>>, byte_size(Name) < 255 ->
+    case re:run(Name, <<"^[0-9a-zA-Z][-0-9a-zA-Z_]*$">>, [{capture, none}]) of
+        match ->
+            ok;
+        nomatch ->
+            {error, <<
+                "Invalid bundle name. The name must begin with a letter or number "
+                "(0-9, a-z, A-Z) and can only include underscores and hyphens as "
+                "non-initial characters."
+            >>}
+    end;
+validate_bundle_name(_Name) ->
+    {error, <<"Invalid bundle name. The name must be 1 to 254 bytes long.">>}.
 
 -spec list_managed_files(maybe_namespace(), bundle_name()) ->
     {ok, #{file_kind() => managed_file()}} | {error, file:posix()}.

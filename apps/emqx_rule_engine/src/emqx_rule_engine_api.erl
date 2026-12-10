@@ -35,7 +35,7 @@
 ]).
 
 %% minirest filter callback
--export([filter/2]).
+-export([filter/2, rules_filter/2]).
 
 %% query callback
 -export([run_fuzzy_match/2, format_rule_info_resp/2]).
@@ -195,7 +195,7 @@ rule_metrics_schema() ->
 schema("/rules") ->
     #{
         'operationId' => '/rules',
-        filter => fun ?MODULE:filter/2,
+        filter => fun ?MODULE:rules_filter/2,
         get => #{
             tags => [<<"rules">>],
             description => ?DESC("api1"),
@@ -216,9 +216,13 @@ schema("/rules") ->
                 {match_from,
                     mk(binary(), #{desc => ?DESC("api1_match_from"), in => query, required => false})},
                 {action,
-                    mk(hoconsc:array(binary()), #{in => query, desc => ?DESC("api1_qs_action")})},
+                    mk(hoconsc:array(binary()), #{
+                        in => query, desc => ?DESC("api1_qs_action"), required => false
+                    })},
                 {source,
-                    mk(hoconsc:array(binary()), #{in => query, desc => ?DESC("api1_qs_source")})},
+                    mk(hoconsc:array(binary()), #{
+                        in => query, desc => ?DESC("api1_qs_source"), required => false
+                    })},
                 ref(emqx_dashboard_swagger, page),
                 ref(emqx_dashboard_swagger, limit)
             ],
@@ -1035,3 +1039,15 @@ filter(Req0, Meta) ->
         {ok, Req1} ?= resolve_namespace(Req0, Meta),
         validate_managed_namespace(Req1, Meta)
     end.
+
+%% This API checks only the content type, so the query string of `GET /rules' is checked
+%% here against the route schema. The check converts the values and keeps the first value
+%% of a repeated single-value parameter. The namespace is resolved after the check, so
+%% the namespace that is authorized is also the namespace that is queried.
+rules_filter(Req0, #{method := get} = Meta) ->
+    maybe
+        {ok, Req1} ?= emqx_dashboard_swagger:filter_check_request(Req0, Meta),
+        filter(Req1, Meta)
+    end;
+rules_filter(Req, Meta) ->
+    filter(Req, Meta).
