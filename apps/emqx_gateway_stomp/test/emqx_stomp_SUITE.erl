@@ -256,6 +256,52 @@ t_auth_passcode_with_colon(_) ->
     end.
 
 -doc """
+After a successful CONNECT, the channel does not keep the passcode: it is not
+in the channel info, the channel info table or the connection process state.
+""".
+t_password_not_kept_after_auth(_) ->
+    Login = <<"user-password-not-kept">>,
+    Passcode = <<"passcode-not-kept">>,
+    with_connection(fun(Sock) ->
+        ok = send_connection_frame(Sock, Login, Passcode, <<"0,0">>),
+        ?assertMatch({ok, #stomp_frame{command = <<"CONNECTED">>}}, recv_a_frame(Sock)),
+        {{ClientId, Pid}, Info} = ?retry(100, 20, find_chan_info_by_username(Login)),
+        ?assertMatch(#{clientinfo := #{clientid := ClientId, username := Login}}, Info),
+        ?assertNot(maps:is_key(password, maps:get(clientinfo, Info))),
+        ?assertNot(term_contains(Info, Passcode)),
+        ?assertNot(term_contains(sys:get_state(Pid), Passcode))
+    end).
+
+-doc """
+A frame parse failure logs the input size, not the input bytes or the parser
+state.
+""".
+t_parse_failure_log_has_no_raw_data(_) ->
+    Passcode = <<"passcode-not-logged">>,
+    %% max_headers is 10, so this CONNECT fails to parse.
+    TooManyHeaders = [{<<"h", (integer_to_binary(I))/binary>>, <<"v">>} || I <- lists:seq(1, 10)],
+    Connect = serialize(
+        <<"CONNECT">>,
+        [
+            {<<"accept-version">>, ?STOMP_VER},
+            {<<"login">>, <<"guest">>},
+            {<<"passcode">>, Passcode}
+            | TooManyHeaders
+        ]
+    ),
+    Reports = emqx_cth_log_capture:capture(error, fun() ->
+        with_connection(fun(Sock) ->
+            ok = gen_tcp:send(Sock, Connect),
+            ?assertMatch({error, closed}, gen_tcp:recv(Sock, 0, 5000))
+        end)
+    end),
+    [Report] = [R || R = #{msg := "parse_frame_failed"} <- Reports],
+    ?assertMatch(#{input_size := Size} when Size > 0, Report),
+    ?assertNot(maps:is_key(input_bytes, Report)),
+    ?assertNot(maps:is_key(at_state, Report)),
+    ?assertNot(term_contains(Report, Passcode)).
+
+-doc """
 A destination containing a colon works end to end: SUBSCRIBE and SEND carry it
 escaped as `\c` per STOMP 1.2, the broker decodes it, and the MESSAGE frame
 returns it escaped on the wire and decoded after parsing.
@@ -1816,3 +1862,16 @@ wait_for_license_sessions(Count) ->
             ?assertEqual(Count, emqx_license_resources:cached_connection_count())
         end
     ).
+
+find_chan_info_by_username(Username) ->
+    Tab = emqx_gateway_cm:tabname(info, stomp),
+    [Found] = [
+        {Chan, Info}
+     || {Chan, #{clientinfo := #{username := U}} = Info, _Stats} <- ets:tab2list(Tab),
+        U =:= Username
+    ],
+    Found.
+
+term_contains(Term, Needle) ->
+    Rendered = unicode:characters_to_binary(io_lib:format("~0p", [Term])),
+    binary:match(Rendered, Needle) =/= nomatch.

@@ -100,3 +100,33 @@ t_connection_config_protects_authentication(_Config) ->
     #{update := [_]} = emqx_gateway_utils_conf:diff_rt_listener_configs(
         RtConfigs, ChangedRtConfigs
     ).
+
+-doc """
+The parse failure log fields give the input size, replace each binary in the
+reason with its size, and drop the call arguments from the stacktrace.
+""".
+t_parse_failure_log_fields(_Config) ->
+    Data = <<"secret-input">>,
+    Reason = {bad_value, [<<"secret">>, #{k => <<"v">>}], 1},
+    Stacktrace = [
+        {mod, parse, [Data, #{state => Data}], [{line, 1}]},
+        {mod, other, 2, [{line, 2}]},
+        {fun lists:reverse/1, [Data], []}
+    ],
+    Fields = emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stacktrace),
+    ?assertEqual(
+        #{
+            input_size => byte_size(Data),
+            reason => {bad_value, [{binary, 6}, #{k => {binary, 1}}], 1},
+            stacktrace => [
+                {mod, parse, 2, [{line, 1}]},
+                {mod, other, 2, [{line, 2}]},
+                {fun lists:reverse/1, 1, []}
+            ]
+        },
+        Fields
+    ),
+    ?assertEqual(
+        [{binary, 1} | {binary, 2}],
+        emqx_gateway_utils:redact_binaries([<<"a">> | <<"bc">>])
+    ).

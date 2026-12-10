@@ -113,7 +113,6 @@ resume_clientinfo(NewClientInfo, OldClientInfo) ->
     %% association.
     PreservedKeys = [
         username,
-        password,
         auth_result,
         auth_expire_at,
         is_superuser,

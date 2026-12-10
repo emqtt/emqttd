@@ -57,6 +57,12 @@ Utility functions for EMQX gateway.
 
 -export([stringfy/1, reason_name/1, reason_text/1]).
 
+-export([
+    parse_failure_log_fields/3,
+    redact_binaries/1,
+    stacktrace_without_args/1
+]).
+
 %% Common Envs
 -export([
     active_n/1,
@@ -635,3 +641,57 @@ add_max_connections(A, B) when is_integer(A) andalso is_integer(B) ->
 
 random_clientid(GwName) when is_atom(GwName) ->
     iolist_to_binary([atom_to_list(GwName), "-", emqx_utils:gen_id()]).
+
+-doc """
+Return the log fields for a frame parse failure.
+
+The fields give the input size, the reason with each binary replaced by its
+size, and the stacktrace without call arguments. They do not include the
+input bytes or the parser state.
+""".
+-spec parse_failure_log_fields(iodata(), term(), list()) -> map().
+parse_failure_log_fields(Data, Reason, Stacktrace) ->
+    #{
+        input_size => iolist_size(Data),
+        reason => redact_binaries(Reason),
+        stacktrace => stacktrace_without_args(Stacktrace)
+    }.
+
+-doc """
+Replace each binary in a term with `{binary, Size}`.
+""".
+-spec redact_binaries(term()) -> term().
+redact_binaries(Bin) when is_binary(Bin) ->
+    {binary, byte_size(Bin)};
+redact_binaries(List) when is_list(List) ->
+    redact_list(List);
+redact_binaries(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple(redact_list(tuple_to_list(Tuple)));
+redact_binaries(Map) when is_map(Map) ->
+    maps:from_list([{redact_binaries(K), redact_binaries(V)} || {K, V} <- maps:to_list(Map)]);
+redact_binaries(Term) ->
+    Term.
+
+%% Also handles an improper list.
+redact_list([H | T]) ->
+    [redact_binaries(H) | redact_list(T)];
+redact_list([]) ->
+    [];
+redact_list(Tail) ->
+    redact_binaries(Tail).
+
+-doc """
+Replace the argument list of each stacktrace frame with its length.
+""".
+-spec stacktrace_without_args(list()) -> list().
+stacktrace_without_args(Stacktrace) when is_list(Stacktrace) ->
+    lists:map(fun frame_without_args/1, Stacktrace);
+stacktrace_without_args(Other) ->
+    Other.
+
+frame_without_args({M, F, Args, Loc}) when is_list(Args) ->
+    {M, F, length(Args), Loc};
+frame_without_args({Fun, Args, Loc}) when is_list(Args) ->
+    {Fun, length(Args), Loc};
+frame_without_args(Frame) ->
+    Frame.

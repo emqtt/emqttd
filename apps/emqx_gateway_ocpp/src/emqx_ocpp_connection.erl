@@ -435,7 +435,7 @@ websocket_init([_Req, _Opts, State]) ->
 websocket_handle({text, Data}, State) when is_list(Data) ->
     websocket_handle({text, iolist_to_binary(Data)}, State);
 websocket_handle({text, Data}, State) ->
-    ?SLOG(debug, #{msg => "raw_bin_received", bin => Data}),
+    ?SLOG(debug, #{msg => "raw_bin_received", size => iolist_size(Data)}),
     ok = inc_recv_stats(1, iolist_size(Data)),
     NState = ensure_stats_timer(State),
     return(parse_incoming(Data, NState));
@@ -620,11 +620,8 @@ parse_incoming(Data, State = #state{parse_state = ParseState}) ->
         error:Reason:Stk ->
             ?SLOG(
                 error,
-                #{
-                    msg => "parse_failed",
-                    data => Data,
-                    reason => Reason,
-                    stacktrace => Stk
+                (emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stk))#{
+                    msg => "parse_failed"
                 }
             ),
             FrameError = {frame_error, Reason},
@@ -706,7 +703,7 @@ serialize_and_inc_stats_fun(#state{serialize = Serialize}) ->
                 ok = inc_outgoing_stats({error, message_too_large}),
                 <<>>;
             Data ->
-                ?SLOG(debug, #{msg => "raw_bin_sent", bin => Data}),
+                ?SLOG(debug, #{msg => "raw_bin_sent", size => iolist_size(Data)}),
                 ok = inc_outgoing_stats(Packet),
                 Data
         end
