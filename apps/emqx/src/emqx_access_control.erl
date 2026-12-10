@@ -84,6 +84,7 @@ end).
         Result =:= server_busy orelse
         Result =:= banned orelse
         Result =:= bad_authentication_method orelse
+        Result =:= enhanced_auth_username_mismatch orelse
         Result =:= quota_exceeded)
 ).
 

@@ -595,6 +595,7 @@ handle_call(#call_update_config_v0{since = Since, options = Options}, _From, S0)
     case handle_update_config_v0(S0, Since, Options) of
         S = #s{} ->
             commit_metadata(S),
+            ok = notify_new_generation(S),
             {reply, ok, S};
         Error = {error, _} ->
             {reply, Error, S0}
@@ -603,6 +604,7 @@ handle_call(#call_add_generation{since = Since, prototype = MaybePrototype}, _Fr
     case handle_add_generation(S0, Since, MaybePrototype) of
         S = #s{} ->
             commit_metadata(S),
+            ok = notify_new_generation(S),
             {reply, ok, S};
         Error = {error, _} ->
             {reply, Error, S0}
@@ -916,6 +918,15 @@ new_generation(ShardId, DB, CFRefs, Schema0, MaybePrototype, Shard0, Since, Crea
 -spec next_generation_id(gen_id()) -> gen_id().
 next_generation_id(GenId) ->
     GenId + 1.
+
+%% Sessions can look for the streams of the new generation while it is
+%% opened, before `commit_metadata' makes it visible. A topic that
+%% matches a wildcard copied from the previous generation makes no new
+%% LTS operation when it is written, so nothing notifies these sessions
+%% again. Make every subscriber look for new streams once more.
+-spec notify_new_generation(server_state()) -> ok.
+notify_new_generation(#s{shard_id = {DB, _Shard}}) ->
+    emqx_ds_new_streams:set_dirty(DB).
 
 %% @doc Commit current state of the server to both rocksdb and the persistent term
 -spec commit_metadata(server_state()) -> ok.

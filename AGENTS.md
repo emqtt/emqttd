@@ -56,6 +56,8 @@ in the PR body.
   from an earlier one or the reverse.
 - A new test must **fail before your change and pass after it**. Run it both ways and say so. A
   test that passes on the unfixed tree proves nothing.
+- Give each independent behavior its own named Common Test case so it can run and fail on its own.
+  Keep assertions together when they verify steps of the same scenario.
 - A suite that reports 0 failures can still have skipped every case. Check the skip count.
 - Do not paste a command's expected output as if you had run it.
 - After you push, compare the pushed diff with the PR description. Check that the diff has no

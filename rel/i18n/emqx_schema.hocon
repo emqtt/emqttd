@@ -57,6 +57,8 @@ base_listener_max_connections.label:
 
 mqtt_peer_cert_as_username.desc:
 """Use the CN, DN field in the peer certificate or the entire certificate content as Username. Only works for the TLS connection.
+When this setting supplies a username, the client's SCRAM username or canonical Kerberos username must match it during authentication and re-authentication.
+For example, with <code>cn</code> and a certificate CN of <code>alice</code>, authenticate as <code>alice</code>. The MQTT CONNECT username can be omitted or different.
 Supported configurations are the following:
 - <code>cn</code>: CN field of the certificate
 - <code>dn</code>: DN field of the certificate
