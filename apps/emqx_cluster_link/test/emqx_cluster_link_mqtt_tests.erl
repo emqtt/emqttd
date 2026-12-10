@@ -6,6 +6,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
+-include_lib("emqx_resource/include/emqx_resource.hrl").
 
 -define(MOD, emqx_cluster_link_mqtt).
 
@@ -137,6 +138,12 @@ successful_async_results_test() ->
 %%--------------------------------------------------------------------
 %% Pool errors
 %%--------------------------------------------------------------------
+
+stop_before_pool_allocation_test() ->
+    ok = emqx_utils_ets:new(?RESOURCE_ALLOCATION_TAB, [bag, public]),
+    ResourceId = ?MOD:resource_id(<<"partial_start_test">>),
+    ?assertNot(emqx_resource:has_allocated_resources(ResourceId)),
+    ?assertEqual(ok, emqx_resource:call_stop(ResourceId, ?MOD, undefined)).
 
 %% A query sent while the pool does not exist (e.g. the resource is being
 %% restarted) must be retried, not acknowledged and dropped.

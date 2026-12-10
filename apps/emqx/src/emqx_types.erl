@@ -209,6 +209,7 @@
     | server_busy
     | banned
     | bad_authentication_method
+    | enhanced_auth_username_mismatch
     | quota_exceeded.
 
 -type packet_type() :: ?RESERVED..?AUTH.
