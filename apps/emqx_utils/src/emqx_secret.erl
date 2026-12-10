@@ -20,7 +20,7 @@
 -module(emqx_secret).
 
 %% API:
--export([wrap/1, wrap_load/1, unwrap/1, term/1]).
+-export([wrap/1, wrap_load/1, unwrap/1, term/1, term_safe/1]).
 
 -export_type([t/1]).
 
@@ -62,10 +62,20 @@ unwrap(Term) ->
 %% @doc Inspect the term wrapped in a secret closure.
 -spec term(t(_)) -> _Term.
 term(Wrap) when is_function(Wrap, 0) ->
+    case term_safe(Wrap) of
+        {ok, Term} ->
+            Term;
+        {error, unknown_module} ->
+            error(badarg, [Wrap])
+    end.
+
+%% @doc Inspect the term wrapped in a secret closure, without raising.
+-spec term_safe(t(T) | fun(() -> T)) -> {ok, T} | {error, unknown_module}.
+term_safe(Wrap) ->
     case erlang:fun_info(Wrap, module) of
         {module, ?MODULE} ->
             {env, Env} = erlang:fun_info(Wrap, env),
-            lists:last(Env);
+            {ok, lists:last(Env)};
         _ ->
-            error(badarg, [Wrap])
+            {error, unknown_module}
     end.

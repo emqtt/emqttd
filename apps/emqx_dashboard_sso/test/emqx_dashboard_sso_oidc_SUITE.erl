@@ -696,6 +696,33 @@ t_kanidm_cache_control_max_age_zero(TCConfig) ->
     ?assertMatch([_ | _], supervisor:which_children(emqx_dashboard_sso_oidc_sup)),
     ok.
 
+-doc """
+Checks that we return a clean 4xx error without stacktraces when attempting to login while
+the configured secret is a file reference to an inexistent file.
+""".
+t_missing_secret_file(TCConfig) ->
+    start_apps(?FUNCTION_NAME, TCConfig),
+    Node = node(),
+    {ok, {Port, _Pid}} = emqx_utils_http_test_server:start_link(random, "/[...]"),
+    on_exit(fun() -> ok = emqx_utils_http_test_server:stop() end),
+    ok = emqx_utils_http_test_server:set_handler(fun oidc_content_type_handler/2),
+
+    Issuer = host(Port) ++ ?OIDC_PATH_PREFIX,
+    ProviderParams0 = oidc_provider_params_local_mock(Issuer),
+    ProviderParams = ProviderParams0#{~"secret" := ~"file:///tmp/i/dont/exist"},
+
+    ?assertMatch({200, _}, create_backend(Node, ProviderParams, #{})),
+    ?assertMatch(
+        {401, _Headers, #{
+            ~"reason" := #{
+                ~"msg" := ~"failed_to_read_secret_file",
+                ~"reason" := ~"No such file or directory"
+            }
+        }},
+        login_sso(Node, #{})
+    ),
+    ok.
+
 oidc_content_type_handler(
     #{method := <<"GET">>, path := <<?OIDC_PATH_PREFIX, "/.well-known/openid-configuration">>} =
         Req0,

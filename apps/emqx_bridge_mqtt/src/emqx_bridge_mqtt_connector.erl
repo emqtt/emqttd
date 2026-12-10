@@ -142,6 +142,7 @@ do_on_start(ConnResId, #{server := Server} = Conf) ->
         connector => ConnResId,
         config => emqx_utils:redact(Conf)
     }),
+    check_password(Conf),
     maybe_warn_bridge_mode_v5(ConnResId, Conf),
     TopicToHandlerIndex = emqx_topic_index:new(),
     ok = emqx_resource:allocate_resource(
@@ -793,7 +794,7 @@ connect(Options) ->
     AvailableClientidInfo = proplists:get_value(?available_clientid_info, Options),
     EmqttClientOpts = mk_emqtt_client_opts(Name, WorkerId, AvailableClientidInfo, ClientOpts),
     ?tp("mqtt_emqtt_client_about_to_start", #{opts => EmqttClientOpts}),
-    case emqtt:start_link(EmqttClientOpts) of
+    case start_emqtt(EmqttClientOpts) of
         {ok, Pid} ->
             connect(Pid, Name);
         {error, Reason} = Error ->
@@ -805,6 +806,12 @@ connect(Options) ->
                 reason => Reason
             }),
             Error
+    end.
+
+start_emqtt(EmqttClientOpts) ->
+    maybe
+        ok ?= check_password_safe(EmqttClientOpts),
+        emqtt:start_link(EmqttClientOpts)
     end.
 
 mk_emqtt_client_opts(
@@ -1020,4 +1027,21 @@ ets_delete(Tid) ->
         _ ->
             ets:delete(Tid),
             ok
+    end.
+
+%% validate early that file-backed secrets are accessible.
+check_password(#{password := Password}) ->
+    _ = emqx_secret:unwrap(Password),
+    ok;
+check_password(#{}) ->
+    ok.
+
+%% for the race condition when a client needs to be restarted, and someone deleted the
+%% file backing the password.
+check_password_safe(EmqttClientOpts) ->
+    try
+        check_password(EmqttClientOpts)
+    catch
+        throw:#{msg := failed_to_read_secret_file} = Details ->
+            {error, Details}
     end.
