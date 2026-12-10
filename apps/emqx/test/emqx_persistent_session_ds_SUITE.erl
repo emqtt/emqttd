@@ -728,6 +728,88 @@ t_replay_deleted_generation(_Config) ->
         []
     ).
 
+-doc """
+Verify that a connected durable session receives new messages after the
+broker adds a generation, when the topic matches a wildcard that the LTS
+trie learned in the previous generation. The new generation copies the
+learned wildcard, so a publish to such a topic makes no new LTS operation.
+""".
+t_new_generation_learned_wildcard(init, Config) ->
+    start_local(?FUNCTION_NAME, Config).
+t_new_generation_learned_wildcard(_Config) ->
+    NTopics = 30,
+    ?check_trace(
+        #{timetrap => 30_000},
+        begin
+            Sub = start_client(#{clientid => mk_clientid(?FUNCTION_NAME, sub)}),
+            {ok, _} = emqtt:connect(Sub),
+            {ok, _, _} = emqtt:subscribe(Sub, cmd_topic(1), ?QOS_1),
+            %% This session makes the broker keep the messages of every
+            %% "d/+/cmd" topic:
+            Wild = start_client(#{clientid => mk_clientid(?FUNCTION_NAME, wild)}),
+            {ok, _} = emqtt:connect(Wild),
+            {ok, _, _} = emqtt:subscribe(Wild, <<"d/+/cmd">>, ?QOS_1),
+            Pub = start_client(#{clientid => mk_clientid(?FUNCTION_NAME, pub)}),
+            {ok, _} = emqtt:connect(Pub),
+            %% Publish to many topics, so that the LTS trie learns "d/+/cmd":
+            [
+                {ok, _} = emqtt:publish(Pub, cmd_topic(I), <<"learn">>, ?QOS_1)
+             || I <- lists:seq(1, NTopics)
+            ],
+            ?assertEqual(
+                NTopics + 1, length(emqx_common_test_helpers:wait_publishes(NTopics + 1, 5_000))
+            ),
+            %% The new generation sends the new stream events when its trie
+            %% is restored, before the generation is committed. Delay the
+            %% commit, so that the sessions look for the streams before the
+            %% new generation is visible:
+            delay_after_restore_trie(100),
+            %% Add generations as the message GC does, and verify delivery
+            %% after each one:
+            lists:foreach(
+                fun(I) -> verify_delivery_after_new_generation(Pub, Sub, I) end,
+                lists:seq(1, 3)
+            )
+        end,
+        []
+    ).
+
+cmd_topic(I) ->
+    <<"d/", (integer_to_binary(I))/binary, "/cmd">>.
+
+delay_after_restore_trie(DelayMs) ->
+    ok = meck:new(emqx_ds_gen_skipstream_lts, [passthrough, no_history, no_link]),
+    emqx_common_test_helpers:on_exit(fun() -> meck:unload(emqx_ds_gen_skipstream_lts) end),
+    ok = meck:expect(
+        emqx_ds_gen_skipstream_lts,
+        restore_trie,
+        fun(Shard, StaticIdxBytes, DB, CF) ->
+            Trie = meck:passthrough([Shard, StaticIdxBytes, DB, CF]),
+            timer:sleep(DelayMs),
+            Trie
+        end
+    ).
+
+verify_delivery_after_new_generation(Pub, Sub, I) ->
+    ok = add_generation_drop_old(),
+    Payload = integer_to_binary(I),
+    {ok, _} = emqtt:publish(Pub, cmd_topic(1), Payload, ?QOS_1),
+    Received = emqx_common_test_helpers:wait_publishes(2, 5_000),
+    ?assertMatch(
+        [#{payload := Payload}],
+        [M || M = #{client_pid := C} <- Received, C =:= Sub]
+    ).
+
+%% Add a generation, then drop all generations before the previous one.
+add_generation_drop_old() ->
+    ok = emqx_ds:add_generation(?PERSISTENT_MESSAGE_DB),
+    Slabs = maps:keys(emqx_ds:list_slabs(?PERSISTENT_MESSAGE_DB)),
+    Newest = lists:max([Gen || {_Shard, Gen} <- Slabs]),
+    lists:foreach(
+        fun(Slab) -> ok = emqx_ds:drop_slab(?PERSISTENT_MESSAGE_DB, Slab) end,
+        [Slab || Slab = {_Shard, Gen} <- Slabs, Gen < Newest - 1]
+    ).
+
 %% @doc This stateful property-based testcase verifies consistency of
 %% commiting and restoring the session state. It creates a chain of
 %% random state changes (writes and deletes), as well as commit and
