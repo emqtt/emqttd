@@ -308,8 +308,10 @@ process_update_request(
     Namespace = ConfInfo#conf_info.namespace,
     maybe
         ok ?= validate_root_is_allowed(Namespace, bin(RootKey)),
-        OldRawConf = get_root_raw(ConfKeyPath, Namespace),
         BinKeyPath = bin_path(ConfKeyPath),
+        Removal = emqx_utils_maps:deep_put(BinKeyPath, #{}, '$remove'),
+        {ok, _} ?= check_update_scope(ConfInfo, Removal),
+        OldRawConf = get_root_raw(ConfKeyPath, Namespace),
         NewRawConf = emqx_utils_maps:deep_remove(BinKeyPath, OldRawConf),
         OverrideConf = remove_from_override_config(BinKeyPath, Opts),
         {ok, NewRawConf, OverrideConf, Opts}
@@ -320,9 +322,23 @@ process_update_request(#conf_info{update_args = {{update, _}, Opts}} = ConfInfo)
     maybe
         ok ?= validate_root_is_allowed(Namespace, bin(RootKey)),
         OldRawConf = get_root_raw(ConfKeyPath, Namespace),
-        {ok, NewRawConf} ?= do_update_config(ConfInfo, OldRawConf),
+        {ok, Updated} ?= do_update_config(ConfInfo, OldRawConf),
+        {ok, NewRawConf} ?= check_update_scope(ConfInfo, Updated),
         OverrideConf = merge_to_override_config(NewRawConf, Opts),
         {ok, NewRawConf, OverrideConf, Opts}
+    end.
+
+check_update_scope(
+    #conf_info{namespace = Ns, cluster_rpc_opts = #{kind := ?KIND_REPLICATE}}, RawConf
+) when
+    is_binary(Ns)
+->
+    %% A replicated request may contain fields from an older node.
+    {ok, emqx_config:filter_namespaced_config(RawConf)};
+check_update_scope(#conf_info{namespace = Ns}, RawConf) ->
+    maybe
+        ok ?= emqx_config:check_config_scope(Ns, RawConf),
+        {ok, RawConf}
     end.
 
 validate_root_is_allowed(Namespace, RootKeyBin) when is_binary(Namespace) ->
@@ -362,14 +378,16 @@ do_update_config([ConfKey | SubConfKeyPath], ConfInfo, OldRawConf) ->
 check_and_save_configs(ConfInfo, NewRawConf, OverrideConf, Opts) ->
     #conf_info{
         schema_mod = SchemaModule,
+        namespace = Namespace,
         conf_key_path = ConfKeyPath,
         cluster_rpc_opts = ClusterRPCOpts
     } = ConfInfo,
     Schema = schema(SchemaModule, ConfKeyPath),
     Kind = maps:get(kind, ClusterRPCOpts, ?KIND_INITIATE),
-    CheckOpts = check_opts(ConfInfo#conf_info.namespace, Kind),
-    {AppEnvs, NewConf} = emqx_config:check_config(Schema, NewRawConf, CheckOpts),
-    OldConf = get_root(ConfKeyPath, ConfInfo#conf_info.namespace),
+    CheckOpts = check_opts(Namespace, Kind),
+    {AppEnvs, CheckedConf} = emqx_config:check_config(Schema, NewRawConf, CheckOpts),
+    NewConf = emqx_config:filter_namespaced_config(Namespace, CheckedConf),
+    OldConf = emqx_config:filter_namespaced_config(Namespace, get_root(ConfKeyPath, Namespace)),
     PostUpCtx = #{old_conf => OldConf, new_conf => NewConf, app_envs => AppEnvs},
     case do_post_config_update(ConfInfo, PostUpCtx) of
         {ok, Result0} ->
@@ -746,7 +764,7 @@ return_change_result(#conf_info{update_args = {remove, _Opts}} = ConfInfo) ->
 return_rawconf([Root | _] = ConfKeyPath, Namespace, #{rawconf_with_defaults := true}) ->
     RootKey = bin(Root),
     RawConf1 = #{RootKey => config_get_raw([RootKey], Namespace)},
-    RawConf2 = emqx_config:fill_defaults(RawConf1),
+    RawConf2 = emqx_config:fill_defaults_for_namespace(Namespace, RawConf1),
     emqx_utils_maps:deep_get(bin_path(ConfKeyPath), RawConf2);
 return_rawconf(ConfKeyPath, Namespace, _) ->
     config_get_raw(ConfKeyPath, Namespace).

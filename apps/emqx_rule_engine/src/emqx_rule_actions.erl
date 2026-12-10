@@ -22,6 +22,9 @@
     republish/3
 ]).
 
+%% Called by the `republish' fallback action of a resource.
+-export([fallback_republish/3]).
+
 %% Internal exports
 -export([pre_process_args/3]).
 
@@ -107,14 +110,26 @@ console(Selected, #{metadata := #{rule_id := RuleId}} = Envs, _Args) ->
         [RuleId, Selected, Envs]
     ).
 
-republish(
+republish(Selected, Env, Args) ->
+    do_republish(Selected, Env, Args, rule_action).
+
+-doc """
+Republish for the `republish` fallback action of a resource.
+Unlike `republish/3`, it does not push to the republish stack, so it does not
+count towards the depth limit of the rules that the fallback message triggers.
+""".
+fallback_republish(Selected, Env, Args) ->
+    do_republish(Selected, Env, Args, fallback_action).
+
+do_republish(
     _Selected,
     #{
         topic := Topic,
         headers := #{republish_by := RuleId},
         metadata := #{rule_id := RuleId}
     },
-    _Args
+    _Args,
+    _Kind
 ) ->
     ?SLOG(
         error,
@@ -125,7 +140,22 @@ republish(
         },
         #{tag => ?TAG}
     );
-republish(
+do_republish(Selected, #{metadata := #{rule_id := RuleId}} = Env, Args, rule_action) ->
+    Stack = get_republish_stack(),
+    case lists:member(RuleId, Stack) of
+        true ->
+            %% A `republish' action of this rule is still in progress in this
+            %% process, so this message comes from a loop.
+            throw({discard, republish_loop});
+        false when length(Stack) >= ?REPUBLISH_MAX_DEPTH ->
+            throw({discard, republish_depth_limit});
+        false ->
+            render_and_publish(Selected, Env, Args, rule_action)
+    end;
+do_republish(Selected, Env, Args, fallback_action) ->
+    render_and_publish(Selected, Env, Args, fallback_action).
+
+render_and_publish(
     Selected,
     #{metadata := #{rule_id := RuleId} = Metadata} = Env,
     #{
@@ -138,7 +168,8 @@ republish(
             user_properties := UserPropertiesTemplate,
             direct_dispatch := DirectDispatchTemplate
         }
-    }
+    },
+    Kind
 ) ->
     % NOTE: rendering missing bindings as string "undefined"
     {TopicString, _Errors1} = render_template(TopicTemplate, Selected),
@@ -193,7 +224,7 @@ republish(
         "republish_message",
         TraceInfo
     ),
-    safe_publish(RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch).
+    safe_publish(Kind, RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch).
 
 %%--------------------------------------------------------------------
 %% internal functions
@@ -258,7 +289,7 @@ mount_rule_namespace(#{namespace := Namespace}, Topic) when is_binary(Namespace)
 mount_rule_namespace(_Metadata, Topic) ->
     Topic.
 
-safe_publish(RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch) ->
+safe_publish(Kind, RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch) ->
     Msg = #message{
         id = emqx_guid:gen(),
         qos = QoS,
@@ -272,6 +303,50 @@ safe_publish(RuleId, Topic, QoS, Flags, Payload, PubProps, DirectDispatch) ->
         payload = Payload,
         timestamp = erlang:system_time(millisecond)
     },
+    ingress_and_publish(Kind, RuleId, Msg, DirectDispatch).
+
+-doc """
+Run the ingress and the publish of a republished message.
+For a rule action, push the rule id to the republish stack in the process
+dictionary first. The `message.ingress`, `message.publish` and
+`message.dropped` hooks of the message run in this process, so a rule that
+these hooks trigger sees the stack: its `republish` action is skipped when the
+rule is already in the stack, or when the stack is full. The rule id is popped
+afterwards, also when the ingress or the publish raises.
+A fallback action does not push to the stack.
+""".
+ingress_and_publish(rule_action, RuleId, Msg, DirectDispatch) ->
+    ok = push_republish_stack(RuleId),
+    try
+        do_ingress_and_publish(RuleId, Msg, DirectDispatch)
+    after
+        pop_republish_stack()
+    end;
+ingress_and_publish(fallback_action, RuleId, Msg, DirectDispatch) ->
+    do_ingress_and_publish(RuleId, Msg, DirectDispatch).
+
+get_republish_stack() ->
+    case erlang:get(?REPUBLISH_STACK_PD_KEY) of
+        undefined -> [];
+        Stack -> Stack
+    end.
+
+push_republish_stack(RuleId) ->
+    _ = erlang:put(?REPUBLISH_STACK_PD_KEY, [RuleId | get_republish_stack()]),
+    ok.
+
+%% The last pop erases the key, so that the process dictionary is left as it was.
+pop_republish_stack() ->
+    case get_republish_stack() of
+        [_] ->
+            _ = erlang:erase(?REPUBLISH_STACK_PD_KEY),
+            ok;
+        [_ | Rest] ->
+            _ = erlang:put(?REPUBLISH_STACK_PD_KEY, Rest),
+            ok
+    end.
+
+do_ingress_and_publish(RuleId, Msg, DirectDispatch) ->
     IngressResult =
         case DirectDispatch of
             true -> {ok, Msg};

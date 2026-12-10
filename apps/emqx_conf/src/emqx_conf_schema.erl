@@ -1102,6 +1102,7 @@ fields("rpc") ->
                 #{
                     mapping => "gen_rpc.compression_threshold",
                     default => <<"1KB">>,
+                    validator => fun emqx_schema:validate_non_negative_bytesize/1,
                     desc => ?DESC(rpc_compress_threshold),
                     importance => ?IMPORTANCE_LOW
                 }

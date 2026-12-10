@@ -41,6 +41,7 @@ start() ->
             %% default is handle
             os:set_signal(sigterm, handle)
     end,
+    ok = add_crash_report_filter(),
     ok = set_backtrace_depth(),
     configure_shard_transports(),
     set_mnesia_extra_diagnostic_checks(),
@@ -68,6 +69,18 @@ set_backtrace_depth() ->
     {ok, Depth} = application:get_env(emqx_machine, backtrace_depth),
     _ = erlang:system_flag(backtrace_depth, Depth),
     ok.
+
+-define(CRASH_REPORT_FILTER, emqx_crash_report).
+
+%% The crash report of a process holds its pending messages and its process
+%% dictionary, and both can hold client data. This filter reduces them, for
+%% every process of the node and for every log handler.
+add_crash_report_filter() ->
+    Filter = {fun emqx_utils_scrub:crash_report_filter/2, []},
+    case logger:add_primary_filter(?CRASH_REPORT_FILTER, Filter) of
+        ok -> ok;
+        {error, {already_exist, ?CRASH_REPORT_FILTER}} -> ok
+    end.
 
 %% @doc Return true if boot is complete.
 is_ready() ->
@@ -324,12 +337,13 @@ merge_dist_tls_opts(TableOpts, CmdLineArgs) ->
     ].
 
 %% Mirrors `inet_tls_dist:ssl_options/2': a command-line option is named
-%% `<role>_<key>', and its value is atomized as `inet_tls_dist:atomize/1' does.
+%% `<role>_<key>', and its value is atomized as `inet_tls_dist:atomize/1' does,
+%% but only to an atom that exists.
 %% Options named for the other role are skipped, and only the keys this check
 %% judges are looked up later, so unknown keys are carried along harmlessly.
 cmd_line_opts(Role, [Opt, Value | Rest]) ->
     case role_opt(Role, Opt) of
-        {ok, Key} -> [{Key, list_to_atom(Value)} | cmd_line_opts(Role, Rest)];
+        {ok, Key} -> [{Key, existing_atom_or_string(Value)} | cmd_line_opts(Role, Rest)];
         skip -> cmd_line_opts(Role, Rest)
     end;
 cmd_line_opts(_Role, _) ->
@@ -338,7 +352,17 @@ cmd_line_opts(_Role, _) ->
 role_opt(Role, Opt) ->
     case string:prefix(Opt, atom_to_list(Role) ++ "_") of
         nomatch -> skip;
-        Key -> {ok, list_to_atom(Key)}
+        Key -> {ok, existing_atom_or_string(Key)}
+    end.
+
+%% The keys and values this check compares are atom literals in this module, so
+%% they always exist. A string that is not an existing atom cannot equal one of
+%% them, and it stays a string: no atom is created from a command-line argument.
+existing_atom_or_string(String) ->
+    try
+        list_to_existing_atom(String)
+    catch
+        error:badarg -> String
     end.
 
 dist_tls_unverified(Problems) ->
