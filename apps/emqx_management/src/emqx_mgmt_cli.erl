@@ -160,7 +160,7 @@ cluster(["join" | Args]) ->
             end,
         case emqx_cluster:join(Node, Intent) of
             ok ->
-                emqx_ctl:print("Join the cluster successfully.~n"),
+                emqx_ctl:print("Joined the cluster successfully.~n"),
                 cluster(["status"]),
                 ok;
             ignore ->
@@ -1949,10 +1949,23 @@ with_log(Fun, Msg) ->
 cluster_info() ->
     RunningNodes = safe_call_mria(running_nodes, [], []),
     StoppedNodes = safe_call_mria(cluster_nodes, [stopped], []),
-    #{
-        running_nodes => RunningNodes,
-        stopped_nodes => StoppedNodes
-    }.
+    maps:merge(
+        #{
+            running_nodes => RunningNodes,
+            stopped_nodes => StoppedNodes
+        },
+        maps:filter(
+            fun
+                (mria_compatible, _) ->
+                    false;
+                (emqx_same_vsn, _) ->
+                    false;
+                (K, _) ->
+                    is_atom(K)
+            end,
+            classy:node_sets()
+        )
+    ).
 
 %% CLI starts before mria, so we should handle errors gracefully:
 safe_call_mria(Fun, Args, OnFail) ->

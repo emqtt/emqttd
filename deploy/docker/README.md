@@ -125,8 +125,9 @@ Let's create a static node list cluster from docker-compose.
 
 ```bash
   $ docker exec -it my_emqx_emqx1_1 sh -c "emqx ctl cluster status"
-  Cluster status: #{running_nodes => ['emqx@node1.emqx.io','emqx@node2.emqx.io'],
-                    stopped_nodes => []}
+  Cluster status: #{all => ['emqx@node1.emqx.io','emqx@node2.emqx.io'],
+                    connected => ['emqx@node1.emqx.io','emqx@node2.emqx.io'],
+                    ...}
 ```
 
 ### Persistence
