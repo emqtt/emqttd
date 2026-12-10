@@ -143,6 +143,13 @@ do_on_start(ConnResId, #{server := Server} = Conf) ->
         config => emqx_utils:redact(Conf)
     }),
     maybe_warn_bridge_mode_v5(ConnResId, Conf),
+    %% Resolve the TLS options before anything is allocated: this can fail.
+    maybe
+        {ok, SslOpts} ?= ssl_opts(ConnResId, Conf),
+        do_on_start(ConnResId, Server, Conf, SslOpts)
+    end.
+
+do_on_start(ConnResId, Server, Conf, SslOpts) ->
     TopicToHandlerIndex = emqx_topic_index:new(),
     ok = emqx_resource:allocate_resource(
         ConnResId,
@@ -163,7 +170,7 @@ do_on_start(ConnResId, #{server := Server} = Conf) ->
         server => Server
     },
     maybe_add_sources_with_sessions_to_topic_handler(ConnResId, Conf, PartialConnState),
-    case start_mqtt_clients(ConnResId, PartialConnState) of
+    case start_mqtt_clients(ConnResId, PartialConnState, SslOpts) of
         {ok, Result1} ->
             ok = emqx_resource:allocate_resource(
                 ConnResId,
@@ -326,9 +333,9 @@ on_get_channel_status(
 on_get_channels(ResId) ->
     emqx_bridge_v2:get_channels_for_connector(ResId).
 
-start_mqtt_clients(ResourceId, Conf) ->
-    ClientOpts = mk_ecpool_client_opts(ResourceId, Conf),
-    start_mqtt_clients(ResourceId, Conf, ClientOpts).
+start_mqtt_clients(ResourceId, Conf, SslOpts) ->
+    ClientOpts = mk_ecpool_client_opts(ResourceId, Conf, SslOpts),
+    start_mqtt_client_pool(ResourceId, Conf, ClientOpts).
 
 find_my_static_clientid_info(#{static_clientids := [_ | _] = Entries}) ->
     NodeBin = atom_to_binary(node()),
@@ -348,7 +355,7 @@ find_my_static_clientid_info(#{static_clientids := [_ | _] = Entries}) ->
 find_my_static_clientid_info(#{} = _Conf) ->
     error.
 
-start_mqtt_clients(ResourceId, StartConf, ClientOpts) ->
+start_mqtt_client_pool(ResourceId, StartConf, ClientOpts) ->
     PoolName = ResourceId,
     PoolSize = get_pool_size(StartConf),
     AvailableClientidInfo = get_available_clientid_info(StartConf, ClientOpts),
@@ -416,7 +423,10 @@ on_stop(ConnResId, _State) ->
 
 stop_helper(#{pool_name := PoolName}) ->
     ?tp(mqtt_connector_stop_pool_begin, #{pool_name => PoolName}),
-    emqx_resource_pool:stop(PoolName).
+    emqx_resource_pool:stop(PoolName);
+stop_helper(#{}) ->
+    %% The start failed before the pool was allocated.
+    ok.
 
 on_query(
     ResourceId,
@@ -746,8 +756,9 @@ mk_ecpool_client_opts(
         connect_timeout := ConnectTimeoutS,
         server := Server,
         keepalive := KeepAlive,
-        ssl := #{enable := EnableSsl} = Ssl
-    }
+        ssl := #{enable := EnableSsl}
+    },
+    SslOpts
 ) ->
     HostPort = emqx_bridge_mqtt_connector_schema:parse_server(Server),
     Options = maps:with(
@@ -786,8 +797,13 @@ mk_ecpool_client_opts(
         force_ping => true,
         tcp_opts => TcpOpts,
         ssl => EnableSsl,
-        ssl_opts => maps:to_list(maps:remove(enable, Ssl))
+        ssl_opts => SslOpts
     }.
+
+ssl_opts(ConnResId, #{ssl := Ssl}) ->
+    #{namespace := Namespace} =
+        emqx_connector_resource:parse_connector_id(ConnResId, #{atom_name => false}),
+    emqx_tls_lib:to_emqtt_client_opts(Namespace, Ssl).
 
 ms_to_s(Ms) ->
     erlang:ceil(Ms / 1000).

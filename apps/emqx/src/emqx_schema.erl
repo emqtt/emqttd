@@ -2066,7 +2066,12 @@ fields("banned") ->
 fields("managed_certs") ->
     [
         {namespace, sc(binary(), #{required => false, desc => ?DESC("managed_certs_ns")})},
-        {bundle_name, sc(binary(), #{required => true, desc => ?DESC("managed_certs_bundle_name")})}
+        {bundle_name,
+            sc(binary(), #{
+                required => true,
+                validator => fun emqx_managed_certs:validate_bundle_name/1,
+                desc => ?DESC("managed_certs_bundle_name")
+            })}
     ];
 fields("managed_certs_server") ->
     [
