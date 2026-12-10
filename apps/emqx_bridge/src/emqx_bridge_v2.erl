@@ -1337,7 +1337,7 @@ get_basic_usage_info() ->
                     NumBridges = maps:get(num_bridges, Acc),
                     CountByType0 = maps:get(count_by_type, Acc),
                     CountByType = maps:update_with(
-                        binary_to_atom(BridgeType, utf8),
+                        binary_to_existing_atom(BridgeType, utf8),
                         fun(X) -> X + 1 end,
                         1,
                         CountByType0

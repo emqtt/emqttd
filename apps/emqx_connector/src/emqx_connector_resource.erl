@@ -61,7 +61,10 @@ connector_to_resource_type(ConnectorType) ->
     end.
 
 connector_impl_module(ConnectorType) when is_binary(ConnectorType) ->
-    connector_impl_module(binary_to_atom(ConnectorType, utf8));
+    case emqx_utils:safe_to_existing_atom(ConnectorType) of
+        {ok, Type} -> connector_impl_module(Type);
+        {error, _} -> undefined
+    end;
 connector_impl_module(ConnectorType) ->
     emqx_connector_info:config_transform_module(ConnectorType).
 
