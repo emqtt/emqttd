@@ -204,6 +204,12 @@ scram_client_callbacks(Username, Password) ->
     end,
     #{init => {Init, []}, handle_auth => Handle}.
 
+assert_channel_username(ClientId, Username) ->
+    #{clientinfo := ClientInfo, conninfo := Stored} = emqx_cm:get_chan_info(ClientId),
+    ?assertMatch(#{username := Username}, ClientInfo),
+    ConnInfo = emqx_channel:restore_derivable_conninfo_fields(Stored, ClientInfo),
+    ?assertMatch(#{username := Username}, ConnInfo).
+
 assert_authn_username_mismatch(AuthenticatorId, Callbacks) ->
     Hook = 'client.check_authn_complete',
     ClientId = <<"username-mismatch-test">>,

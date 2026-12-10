@@ -55,7 +55,6 @@ init_per_group(Profile, Config) when Profile =:= legacy; Profile =:= hardened ->
     """,
     Apps = emqx_cth_suite:start(
         [
-            {emqx, MqttConfig},
             {emqx_conf, emqx_authn_test_lib:emqx_appspec(#{config => MqttConfig})},
             emqx_auth,
             emqx_auth_mnesia,

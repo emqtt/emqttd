@@ -636,10 +636,7 @@ create_connection(Username, Password) ->
     ok = sasl_auth_scram:check_server_final_message(
         ServerFinalMessage, ClientCache#{algorithm => ?ALGORITHM}
     ),
-    ?assertMatch(
-        #{clientinfo := #{username := Username}, conninfo := #{username := Username}},
-        emqx_cm:get_chan_info(ClientId)
-    ),
+    emqx_authn_test_lib:assert_channel_username(ClientId, Username),
     {ok, Pid}.
 
 test_acl({allow, Topic}, C) ->

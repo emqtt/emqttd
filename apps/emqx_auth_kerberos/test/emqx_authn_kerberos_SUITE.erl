@@ -134,13 +134,7 @@ t_authenticate(_Config) ->
         }
     ),
     ?assertMatch({ok, _}, emqtt:connect(C)),
-    ?assertMatch(
-        #{
-            clientinfo := #{username := <<"krb_authn_cli">>},
-            conninfo := #{username := <<"krb_authn_cli">>}
-        },
-        emqx_cm:get_chan_info(<<"kerberos-test">>)
-    ),
+    emqx_authn_test_lib:assert_channel_username(<<"kerberos-test">>, <<"krb_authn_cli">>),
     ok = emqtt:disconnect(C).
 
 -doc "A valid credential with a different CONNECT username produces one authentication failure.".
