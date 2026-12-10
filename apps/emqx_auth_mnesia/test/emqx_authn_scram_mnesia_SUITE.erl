@@ -416,6 +416,7 @@ t_reauthenticate(_Config) ->
         #mqtt_packet_connect{
             proto_ver = ?MQTT_PROTO_V5,
             clientid = ClientId,
+            username = Username,
             properties = #{
                 'Authentication-Method' => <<"SCRAM-SHA-512">>,
                 'Authentication-Data' => ClientFirstMessage
