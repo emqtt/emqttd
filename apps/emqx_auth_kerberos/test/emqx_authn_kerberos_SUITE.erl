@@ -121,6 +121,8 @@ t_authenticate(_Config) ->
     Args = emqx_authn_kerberos_client:auth_args(?CLI_KEYTAB_FILE, ?CLI_PRINCIPAL),
     {ok, C} = emqtt:start_link(
         #{
+            clientid => <<"kerberos-test">>,
+            username => <<"krb_authn_cli">>,
             host => ?HOST,
             port => ?PORT,
             proto_ver => v5,
@@ -132,7 +134,18 @@ t_authenticate(_Config) ->
         }
     ),
     ?assertMatch({ok, _}, emqtt:connect(C)),
-    ok.
+    emqx_authn_test_lib:assert_channel_username(<<"kerberos-test">>, <<"krb_authn_cli">>),
+    ok = emqtt:disconnect(C).
+
+-doc "A valid credential with a different CONNECT username produces one authentication failure.".
+t_authenticate_username_mismatch(_Config) ->
+    init_auth(),
+    Args = emqx_authn_kerberos_client:auth_args(?CLI_KEYTAB_FILE, ?CLI_PRINCIPAL),
+    Callbacks = #{
+        init => {fun emqx_authn_kerberos_client:auth_init/1, Args},
+        handle_auth => fun emqx_authn_kerberos_client:auth_handle/3
+    },
+    emqx_authn_test_lib:assert_authn_username_mismatch(<<"gssapi:kerberos">>, Callbacks).
 
 t_authenticate_bad_method(_Config) ->
     _ = init_auth(),
@@ -141,6 +154,7 @@ t_authenticate_bad_method(_Config) ->
     Args = emqx_authn_kerberos_client:auth_args(?CLI_KEYTAB_FILE, ?CLI_PRINCIPAL, Method),
     {ok, C} = emqtt:start_link(
         #{
+            username => <<"krb_authn_cli">>,
             host => ?HOST,
             port => ?PORT,
             proto_ver => v5,
@@ -163,6 +177,7 @@ t_authenticate_bad_token(_Config) ->
     ),
     {ok, C} = emqtt:start_link(
         #{
+            username => <<"krb_authn_cli">>,
             host => ?HOST,
             port => ?PORT,
             proto_ver => v5,

@@ -13,7 +13,8 @@ release supersedes them.
 | 6.2 | | :white_check_mark: |
 | 6.1 | | :white_check_mark: |
 | 6.0 | | :white_check_mark: |
-| 5.10 | | :white_check_mark: |
+| 5.10 | End of life | :x: |
+| 5.9 | End of life | :x: |
 | 5.8 | LTS | :white_check_mark: |
 | Any earlier release | End of life | :x: |
 

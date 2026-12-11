@@ -655,10 +655,11 @@ integer_point_validation_test() ->
         merge_batch_result({error, {recoverable_error, timeout}}, BatchResults)
     ),
     Self = self(),
-    ReplyFunAndArgs = {fun(Result) -> Self ! Result end, []},
+    Ref = make_ref(),
+    ReplyFunAndArgs = {fun(Result) -> Self ! {Ref, Result} end, []},
     ok = batch_reply_callback(ReplyFunAndArgs, BatchResults, {ok, written}),
     receive
-        CallbackResult ->
+        {Ref, CallbackResult} ->
             ?assertEqual([{ok, written}, InvalidResult], CallbackResult)
     after 1_000 ->
         error(callback_timeout)

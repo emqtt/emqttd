@@ -3,17 +3,11 @@
 %%--------------------------------------------------------------------
 -module(emqx_bridge_mqtt_connector_tests).
 
--moduledoc """
-Classification contract of the `mqtt' connector's asynchronous publish results.
-
-Only the classification of a result the connector receives from its client is covered
-here: `on_async_result/2' is a plain function of the result, so no connector state has
-to be fabricated.  The pool answers are asserted on a real resource in
-`emqx_bridge_mqtt_action_SUITE'.
-""".
+-moduledoc "MQTT connector publish result classification and resource cleanup.".
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
+-include_lib("emqx_resource/include/emqx_resource.hrl").
 
 -define(CONNECTOR, emqx_bridge_mqtt_connector).
 
@@ -108,3 +102,16 @@ publish_replies_are_classified_test_() ->
             async_result({ok, #{reason_code => ?RC_NOT_AUTHORIZED}})
         )
     ].
+
+stop_before_pool_allocation_test() ->
+    ResId = <<"connector:mqtt:partial_start_test">>,
+    ok = emqx_utils_ets:new(?RESOURCE_ALLOCATION_TAB, [bag, public]),
+    Index = emqx_topic_index:new(),
+    ok = emqx_resource:allocate_resource(ResId, ?CONNECTOR, topic_to_handler_index, Index),
+    try
+        ?assertEqual(ok, emqx_resource:call_stop(ResId, ?CONNECTOR, undefined)),
+        ?assertNot(emqx_resource:has_allocated_resources(ResId)),
+        ?assertEqual(undefined, ets:info(Index, name))
+    after
+        emqx_resource:forget_allocated_resources(ResId)
+    end.
