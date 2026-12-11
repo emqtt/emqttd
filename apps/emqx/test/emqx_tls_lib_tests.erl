@@ -148,7 +148,7 @@ handshake_with_emqtt_opts(ClientOpts, Peer, Certs) ->
                 ssl:handshake(Socket, 3000)
             end
         end),
-        case ssl:connect(IP, Port, ClientOpts, 3000) of
+        case ssl:connect(IP, Port, [{active, false} | ClientOpts], 3000) of
             {ok, ClientSocket} -> ssl:close(ClientSocket);
             {error, _} = Error -> Error
         end
