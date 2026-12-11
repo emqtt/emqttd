@@ -45,15 +45,19 @@ The table uses `ordered_set` so that GC of old periods is efficient.
 }).
 
 -doc "Create the MRIA table. Safe to call on repeated application starts.".
+-spec create_tables() -> {ok, [atom()]} | {error, _}.
 create_tables() ->
-    ok = mria:create_table(?TAB, [
-        {type, ordered_set},
-        {storage, disc_copies},
-        {rlog_shard, ?LICENSE_SHARD},
-        {record_name, emqx_license_session_hwm},
-        {attributes, record_info(fields, emqx_license_session_hwm)}
-    ]),
-    [?TAB].
+    maybe
+        ok ?=
+            mria:create_table(?TAB, [
+                {type, ordered_set},
+                {storage, disc_copies},
+                {rlog_shard, ?LICENSE_SHARD},
+                {record_name, emqx_license_session_hwm},
+                {attributes, record_info(fields, emqx_license_session_hwm)}
+            ]),
+        {ok, [?TAB]}
+    end.
 
 -doc "Start the recorder worker. Returns `ignore` on replicant nodes.".
 start_link() ->
