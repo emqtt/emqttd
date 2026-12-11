@@ -19,4 +19,4 @@
 %% NOTE: Also make sure to follow the instructions in end of
 %% `apps/emqx_bpapi/README.md'
 
--define(EMQX_RELEASE_EE, "6.2.3").
+-define(EMQX_RELEASE_EE, "6.2.4").
