@@ -51,7 +51,7 @@ init_per_suite(Config) ->
 end_per_suite(Config) ->
     ok = emqx_authz_test_lib:restore_authorizers(),
     ok = emqx_resource:remove_local(?PGSQL_RESOURCE),
-    ok = emqx_cth_suite:stop_apps(?config(suite_apps, Config)).
+    ok = emqx_cth_suite:stop(?config(suite_apps, Config)).
 
 init_per_group(table_tests, Config) ->
     Config;
