@@ -389,13 +389,11 @@ check_compat(Dump1 = #{release := Rel1}, Dump2 = #{release := Rel2}) when Rel2 >
 check_compat(_, _) ->
     ok.
 
-%% 6.0.5 introduced the cursor API after the 6.1, 6.2 and 6.3 baseline
-%% releases. Those baselines cannot describe it until a later release. Cursor
-%% lookup checks the remote node's supported BPAPI version before calling it.
-%% Continue to compare this API against every baseline that contains it and
-%% against the current tree; check_targets_exported/1 also checks its target.
-comparison_apis([6, 0], [6, Minor], APIs1, APIs2) when
-    Minor =:= 1; Minor =:= 2; Minor =:= 3
+%% Releases 6.0.5, 6.1.6 and 6.2.4 shipped cursor v1 after the frozen 6.3
+%% baseline. Cursor lookup checks the remote node's supported version first.
+%% Compare the contract whenever the target baseline includes it.
+comparison_apis([6, Minor], [6, 3], APIs1, APIs2) when
+    Minor =:= 0; Minor =:= 1; Minor =:= 2
 ->
     Key = {emqx_mgmt_cursor, 1},
     case maps:is_key(Key, APIs2) of
@@ -478,7 +476,8 @@ typecheck_apis(
     lists:foreach(
         fun({From, To}) ->
             Caller = get_param_types(CallerSigs, From, From),
-            Callee = get_param_types(CalleeSigs, From, To),
+            Callee0 = get_param_types(CalleeSigs, From, To),
+            Callee = comparison_callee(CallerRelease, CalleeRelease, call_to_mfa(To), Callee0),
             %% TODO: check return types
             case typecheck_rpc(Caller, Callee) of
                 [] ->
@@ -507,6 +506,23 @@ typecheck_apis(
         end,
         AllCalls
     ).
+
+%% 6.2.4 added a SCRAM failure reason to clientinfo(). The 6.3.3 eviction
+%% channel drops auth_result in clientinfo/1 before opening the session.
+%% Allow that one value on this historical RPC; preserve every other field
+%% and whether auth_result is required, optional or absent.
+comparison_callee(
+    [6, 2],
+    [6, 3],
+    {emqx_eviction_agent, do_evict_session_channel_v3, 4},
+    Callee = #{'ClientInfo' := ClientInfo}
+) ->
+    Key = erl_types:t_atom(auth_result),
+    Value = erl_types:t_atom(enhanced_auth_username_mismatch),
+    WithMismatch = erl_types:t_map_update({Key, Value}, ClientInfo),
+    Callee#{'ClientInfo' := erl_types:t_sup(ClientInfo, WithMismatch)};
+comparison_callee(_CallerRelease, _CalleeRelease, _Target, Callee) ->
+    Callee.
 
 -spec typecheck_rpc(param_types(), param_types()) -> [{emqx_bpapi:var_name(), _Type, _Type}].
 typecheck_rpc(Caller, Callee) ->
@@ -904,17 +920,42 @@ upgrade_dump(_Extension, Dump) ->
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
+comparison_eviction_auth_result_test() ->
+    Target = {emqx_eviction_agent, do_evict_session_channel_v3, 4},
+    Key = erl_types:t_atom(auth_result),
+    Success = erl_types:t_atom(success),
+    ClientId = erl_types:t_atom(clientid),
+    Required = erl_types:t_map_put({ClientId, erl_types:t_binary()}, erl_types:t_from_term(#{})),
+    WithResult = fun(Reason) -> erl_types:t_map_put({Key, Reason}, Required) end,
+    Callee = #{'ClientInfo' => erl_types:t_sup(Required, WithResult(Success))},
+    Accepted = comparison_callee([6, 2], [6, 3], Target, Callee),
+    Matches = fun(Type) -> typecheck_rpc(#{'ClientInfo' => Type}, Accepted) =:= [] end,
+    ?assert(Matches(Required)),
+    ?assert(Matches(WithResult(Success))),
+    ?assert(Matches(WithResult(erl_types:t_atom(enhanced_auth_username_mismatch)))),
+    ?assertNot(Matches(WithResult(erl_types:t_atom(other_failure)))),
+    ?assertNot(Matches(erl_types:t_map_remove(ClientId, WithResult(Success)))),
+    ?assertEqual(Callee, comparison_callee([6, 2], [master], Target, Callee)),
+    ?assertEqual(Callee, comparison_callee([6, 1], [6, 3], Target, Callee)),
+    ?assertEqual(Callee, comparison_callee([6, 2], [6, 3], {other, target, 4}, Callee)).
+
 comparison_apis_cursor_test() ->
     Cursor = {emqx_mgmt_cursor, 1},
     Other = {other_api, 1},
     APIs = #{Cursor => cursor, Other => other},
-    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 1], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 1], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([6, 0], [6, 1], APIs, #{Cursor => cursor})),
-    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 2], APIs, #{})),
-    ?assertEqual(APIs, comparison_apis([6, 0], [6, 2], APIs, #{Cursor => cursor})),
-    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 3], APIs, #{})),
-    ?assertEqual(APIs, comparison_apis([6, 0], [6, 3], APIs, #{Cursor => cursor})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 2], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 1], [6, 2], APIs, #{})),
+    lists:foreach(
+        fun(From) ->
+            ?assertEqual(#{Other => other}, comparison_apis(From, [6, 3], APIs, #{})),
+            ?assertEqual(APIs, comparison_apis(From, [6, 3], APIs, #{Cursor => cursor}))
+        end,
+        [[6, 0], [6, 1], [6, 2]]
+    ),
     ?assertEqual(APIs, comparison_apis([6, 0], [7, 0], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 2], [master], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([5, 10], [6, 1], APIs, #{})).
 
 -endif.
