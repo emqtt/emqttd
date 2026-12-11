@@ -3017,7 +3017,8 @@ client_ssl_opts_schema(Defaults) ->
                     #{
                         required => false,
                         example => disable,
-                        validator => fun emqx_schema:non_empty_string/1,
+                        converter => fun sni_converter/2,
+                        validator => fun sni_validator/1,
                         desc => ?DESC(client_ssl_opts_schema_server_name_indication)
                     }
                 )},
@@ -3683,6 +3684,15 @@ non_empty_string(<<>>) -> {error, empty_string_not_allowed};
 non_empty_string("") -> {error, empty_string_not_allowed};
 non_empty_string(S) when is_binary(S); is_list(S) -> ok;
 non_empty_string(_) -> {error, invalid_string}.
+
+%% The raw value of `disable` is the string "disable", which the union would
+%% otherwise keep as a server name.
+sni_converter(<<"disable">>, _Opts) -> disable;
+sni_converter("disable", _Opts) -> disable;
+sni_converter(SNI, _Opts) -> SNI.
+
+sni_validator(disable) -> ok;
+sni_validator(SNI) -> non_empty_string(SNI).
 
 non_empty_array([]) ->
     {error, empty_array_not_allowed};

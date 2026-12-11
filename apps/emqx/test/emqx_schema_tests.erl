@@ -121,6 +121,22 @@ ssl_opts_cert_depth_test() ->
         validate(Sc, #{<<"depth">> => -1})
     ).
 
+ssl_client_opts_sni_test_() ->
+    Check = fun(SNI) ->
+        Sc = #{roots => [{ssl, hoconsc:ref(emqx_schema, "ssl_client_opts")}]},
+        Conf = #{<<"ssl">> => #{<<"enable">> => true, <<"server_name_indication">> => SNI}},
+        #{ssl := Opts} = hocon_tconf:check_plain(Sc, Conf, #{atom_key => true}),
+        {
+            maps:get(server_name_indication, Opts),
+            proplists:get_value(server_name_indication, emqx_tls_lib:to_client_opts(Opts))
+        }
+    end,
+    [
+        ?_assertEqual({disable, disable}, Check(<<"disable">>)),
+        ?_assertEqual({"example.com", "example.com"}, Check(<<"example.com">>)),
+        ?_assertThrow(_, Check(<<>>))
+    ].
+
 bad_cipher_test() ->
     Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
     Reason = #{cause => bad_ciphers, ciphers => [<<"foo">>]},
