@@ -404,11 +404,14 @@ t_v4_metrics_mixed_version(TCConfig) ->
         #{
             disconnected_sessions => is_map_key(emqx_disconnected_sessions_count, Stats),
             rejected => is_map_key(emqx_messages_rejected_quota_exceeded, Messages),
-            rejected_ns => is_map_key(emqx_messages_rejected_quota_exceeded, MessagesNs)
+            rejected_ns => is_map_key(emqx_messages_rejected_quota_exceeded, MessagesNs),
+            consumed => is_map_key(emqx_messages_consumed, Messages),
+            consumed_ns => is_map_key(emqx_messages_consumed, MessagesNs)
         }
     end,
-    None = #{disconnected_sessions => false, rejected => false, rejected_ns => false},
-    All = #{disconnected_sessions => true, rejected => true, rejected_ns => true},
+    Keys = [disconnected_sessions, rejected, rejected_ns, consumed, consumed_ns],
+    None = maps:from_keys(Keys, false),
+    All = maps:from_keys(Keys, true),
     ?assertEqual(None, Fetch(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
     ?assertEqual(None, Fetch(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
     ?assertEqual(All, Fetch(?PROM_DATA_MODE__NODE)),

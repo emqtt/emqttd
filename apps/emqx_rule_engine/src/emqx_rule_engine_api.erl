@@ -13,6 +13,9 @@
 -include_lib("emqx/include/emqx_config.hrl").
 -include_lib("emqx_utils/include/emqx_api_key_scopes.hrl").
 
+%% Builds atoms that need not exist yet.
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -behaviour(minirest_api).
 
 -import(hoconsc, [mk/2, ref/2, array/1]).
@@ -657,7 +660,7 @@ format_rule_info_resp(
         sql := SQL,
         enable := Enable,
         description := Descr
-    },
+    } = Rule,
     Context
 ) ->
     #{
@@ -669,6 +672,7 @@ format_rule_info_resp(
         action_details => format_action_details(Actions, Context),
         sql => SQL,
         enable => Enable,
+        consume_message => maps:get(consume_message, Rule, false),
         created_at => format_datetime(CreatedAt, millisecond),
         last_modified_at => format_datetime(LastModifiedAt, millisecond),
         description => Descr
