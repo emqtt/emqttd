@@ -393,7 +393,13 @@ do_is_redacted(K, <<?REDACT_VAL>>, Fun) ->
     Fun(K);
 do_is_redacted(K, WrappedFun, Fun) when is_function(WrappedFun, 0) ->
     %% wrapped by `emqx_secret' or other module
-    do_is_redacted(K, WrappedFun(), Fun);
+    case emqx_secret:term_safe(WrappedFun) of
+        {ok, {file, SourceFile}} ->
+            %% file might not exist
+            do_is_redacted(K, SourceFile, Fun);
+        _ ->
+            do_is_redacted(K, WrappedFun(), Fun)
+    end;
 do_is_redacted(_K, _V, _Fun) ->
     false.
 

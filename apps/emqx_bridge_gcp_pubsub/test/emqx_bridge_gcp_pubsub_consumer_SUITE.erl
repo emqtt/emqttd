@@ -2293,6 +2293,35 @@ t_clear_stuck_unhealthy(TCConfig) ->
     ok.
 
 -doc """
+Verifies that we set the shortest TTL possible (1 day) when probing a source.
+""".
+t_probe_subscription_ttl(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{
+        ~"pool_size" => 1
+    }),
+    Mod = emqx_bridge_gcp_pubsub_client,
+    ok = meck:new(Mod, [passthrough]),
+    GetCreateResps = fun() ->
+        [
+            emqx_utils_json:decode(Raw)
+         || {_, {_, query_sync, [?PREPARED_REQUEST_PAT(put, _, Raw), _]}, _} <-
+                meck:history(Mod)
+        ]
+    end,
+    {204, _} = probe_source_api(TCConfig, #{}),
+    ?assertMatch(
+        [#{~"expirationPolicy" := #{~"ttl" := ~"86400s"}}],
+        GetCreateResps()
+    ),
+    meck:reset(Mod),
+    {201, _} = create_source_api(TCConfig, #{}),
+    ?assertMatch(
+        [#{} = Req] when not is_map_key(~"expirationPolicy", Req),
+        GetCreateResps()
+    ),
+    ok.
+
+-doc """
 Checks that probing ("Test Connection") a consumer source does not disturb the health
 status of an already-running source.
 

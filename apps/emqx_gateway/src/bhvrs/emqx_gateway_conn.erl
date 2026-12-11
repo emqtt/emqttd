@@ -483,7 +483,7 @@ process_msg([Msg | More], State) ->
                 #{
                     exception => Exception,
                     context => Context,
-                    stacktrace => Stack
+                    stacktrace => emqx_utils_scrub:stacktrace(Stack)
                 },
                 State}
     end.
@@ -929,13 +929,13 @@ parse_incoming(Data, Packets, State) ->
             parse_incoming(Rest, [Packet | Packets], NState)
     catch
         error:Reason:Stack ->
-            ?SLOG(error, #{
-                msg => "parse_frame_failed",
-                at_state => ParseState,
-                input_bytes => binary_to_list(binary:encode_hex(Data)),
-                reason => Reason,
-                stacktrace => Stack
-            }),
+            ?SLOG(
+                error,
+                (emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stack))#{
+                    msg => "parse_frame_failed",
+                    frame_mod => FrameMod
+                }
+            ),
             {[{frame_error, Reason} | Packets], State}
     end.
 

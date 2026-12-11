@@ -331,6 +331,15 @@
 -define(DEFAULT_MAX_PAYLOAD, 1048576).
 -define(DEFAULT_MAX_CONTROL_LINE, 4096).
 
+%% CONNECT fields that carry credentials
+-define(CONNECT_CREDENTIAL_KEYS, [
+    <<"pass">>,
+    <<"auth_token">>,
+    <<"jwt">>,
+    <<"nkey">>,
+    <<"sig">>
+]).
+
 %% Log Tag
 -define(TAG, "GW-NATS").
 

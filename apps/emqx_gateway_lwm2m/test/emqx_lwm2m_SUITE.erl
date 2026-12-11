@@ -61,6 +61,7 @@ groups() ->
             t_connect_hook_rejection,
             t_register_mountpoint_wildcard_level_refused,
             case01_register,
+            case01_register_password_not_kept,
             case01_auth_expire,
             case01_update_not_restart_listener,
             case01_register_additional_opts,
@@ -526,6 +527,39 @@ case01_register(Config) ->
     MsgId3 = RspId3,
     timer:sleep(50),
     false = lists:member(SubTopic, test_mqtt_broker:get_subscrbied_topics()).
+
+-doc """
+After a successful REGISTER, the channel does not keep the password from the
+query: it is not in the channel info, the channel info table or the connection
+process state.
+""".
+case01_register_password_not_kept(Config) ->
+    UdpSock = ?config(sock, Config),
+    Epn = "urn:oma:lwm2m:oma:3",
+    ClientId = list_to_binary(Epn),
+    Password = <<"lwm2m-password-not-kept">>,
+    test_send_coap_request(
+        UdpSock,
+        post,
+        sprintf("coap://127.0.0.1:~b/rd?ep=~ts&lt=345&lwm2m=1&password=~ts", [
+            ?PORT, Epn, Password
+        ]),
+        #coap_content{
+            content_format = <<"text/plain">>,
+            payload = <<"</1>, </2>, </3>, </4>, </5>">>
+        },
+        [],
+        12
+    ),
+    #coap_message{method = {ok, created}} = test_recv_coap_response(UdpSock),
+    [Pid] = ?retry(100, 20, [_] = emqx_gateway_cm:lookup_channels(lwm2m, ClientId)),
+    Info = ?retry(
+        100, 20, #{clientinfo := _} = emqx_gateway_cm:get_chan_info(lwm2m, ClientId, Pid)
+    ),
+    ?assertNot(maps:is_key(password, maps:get(clientinfo, Info))),
+    ?assertNot(term_contains(Info, Password)),
+    ?assertNot(term_contains(sys:get_state(Pid), Password)),
+    ok.
 
 case01_auth_expire(Config) ->
     ok = emqx_gateway_auth_ct:start_auth(authn_http),
@@ -6566,3 +6600,7 @@ session_from_result(Result) ->
         _ ->
             error({missing_return, Result})
     end.
+
+term_contains(Term, Needle) ->
+    Rendered = unicode:characters_to_binary(io_lib:format("~0p", [Term])),
+    binary:match(Rendered, Needle) =/= nomatch.

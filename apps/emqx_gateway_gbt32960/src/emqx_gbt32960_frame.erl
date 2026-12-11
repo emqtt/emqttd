@@ -282,7 +282,7 @@ parse_data(
     <<Year:?BYTE, Month:?BYTE, Day:?BYTE, Hour:?BYTE, Minute:?BYTE, Second:?BYTE, Total:?BYTE,
         Rest/binary>>
 ) ->
-    ?SLOG(debug, #{msg => "rest", data => Rest}),
+    ?SLOG(debug, #{msg => "rest", size => byte_size(Rest)}),
     #{
         <<"Time">> => #{
             <<"Year">> => Year,
@@ -361,8 +361,13 @@ parse_data(
             <<"Second">> => ExpireSecond
         }
     };
-parse_data(Frame, Data) ->
-    ?SLOG(error, #{msg => "invalid_frame", frame => Frame, data => Data}),
+parse_data(#frame{cmd = Cmd, proto_ver = ProtoVer}, Data) ->
+    ?SLOG(error, #{
+        msg => "invalid_frame",
+        cmd => Cmd,
+        proto_ver => ProtoVer,
+        data_size => byte_size(Data)
+    }),
     error(invalid_frame).
 
 %%--------------------------------------------------------------------

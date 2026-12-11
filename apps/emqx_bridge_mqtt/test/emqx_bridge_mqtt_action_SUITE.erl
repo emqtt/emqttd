@@ -2680,3 +2680,25 @@ t_retry_interval_seconds(TCConfig) ->
     Props = maps:from_list(emqtt:info(ClientPid)),
     ?assertMatch(#{retry_interval := 2_000}, maps:with([retry_interval], Props), #{props => Props}),
     ok.
+
+-doc """
+Checks that we return a clean 4xx error without stacktraces when attempting to create a
+connector while the configured secret password is a file reference to an inexistent file.
+""".
+t_missing_secret_file(TCConfig) ->
+    ExpectedMsg = emqx_utils:format(#{
+        msg => failed_to_read_secret_file,
+        path => "/tmp/i/dont/exist",
+        reason => "No such file or directory"
+    }),
+    ?assertMatch(
+        {201, #{
+            ~"status" := ~"disconnected",
+            ~"status_reason" := ExpectedMsg
+        }},
+        create_connector_api(TCConfig, #{
+            ~"password" => ~"file:///tmp/i/dont/exist"
+        }),
+        #{expected => ExpectedMsg}
+    ),
+    ok.

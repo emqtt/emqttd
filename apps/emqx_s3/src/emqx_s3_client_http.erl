@@ -125,7 +125,7 @@ request(Url0, Method, Headers0, Body, Timeout, #{reqopts := RequestOpts}) ->
             }),
             Error
     catch
-        error:Reason ->
+        Class:Reason when Class =:= error; Class =:= exit ->
             ?SLOG(warning, #{
                 msg => "s3_http_request_fail",
                 reason => Reason,

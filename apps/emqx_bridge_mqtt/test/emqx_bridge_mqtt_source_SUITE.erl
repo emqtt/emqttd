@@ -890,6 +890,8 @@ t_resubscribe_on_fast_failure(TCConfig) when is_list(TCConfig) ->
     Sub = start_client(N1),
     {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(Sub, RepublishTopicA, ?QOS_1),
     {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(Sub, RepublishTopicB, ?QOS_1),
+    %% Every bridge node can republish to the subscriber on N1.
+    ok = emqx_cth_cluster:sync_routes(Nodes, 10_000),
     Pub1 = start_client(Source),
     emqtt:publish(Pub1, <<"t/a">>, <<"1">>),
     emqtt:publish(Pub1, <<"u/a">>, <<"2">>),

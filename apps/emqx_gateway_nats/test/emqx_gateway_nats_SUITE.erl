@@ -289,6 +289,35 @@ t_clientinfo_override_with_prefix_and_empty_clientid(Config) ->
     update_nats_with_clientinfo_override(#{}),
     emqx_nats_client:stop(Client).
 
+-doc """
+After a successful CONNECT, the channel info does not contain the password:
+not in the client info and not in the stored CONNECT parameters.
+""".
+t_connect_credentials_not_kept(Config) ->
+    Password = <<"nats-password-not-kept">>,
+    ClientOpts = maps:merge(
+        ?config(client_opts, Config),
+        #{
+            user => <<"test_user">>,
+            pass => Password,
+            verbose => true
+        }
+    ),
+    {ok, Client} = emqx_nats_client:start_link(ClientOpts),
+    try
+        {ok, [_]} = emqx_nats_client:receive_message(Client),
+        ok = emqx_nats_client:connect(Client),
+        {ok, [_]} = emqx_nats_client:receive_message(Client),
+        [#{clientid := ClientId}] = ?retry(100, 50, [_] = find_client_by_username(<<"test_user">>)),
+        Info = emqx_gateway_cm:get_chan_info(nats, ClientId),
+        ?assertMatch(#{conninfo := #{conn_params := #{<<"user">> := <<"test_user">>}}}, Info),
+        ?assertNot(maps:is_key(password, maps:get(clientinfo, Info))),
+        Rendered = unicode:characters_to_binary(io_lib:format("~0p", [Info])),
+        ?assertEqual(nomatch, binary:match(Rendered, Password))
+    after
+        emqx_nats_client:stop(Client)
+    end.
+
 t_schema_coverage(_Config) ->
     _ = emqx_nats_schema:fields(wss_listener),
     _ = emqx_nats_schema:desc(wss_listener),
@@ -413,7 +442,8 @@ needs_gateway(TestCase) ->
             t_gateway_client_management,
             t_gateway_client_subscription_management,
             t_clientinfo_override_with_empty_clientid,
-            t_clientinfo_override_with_prefix_and_empty_clientid
+            t_clientinfo_override_with_prefix_and_empty_clientid,
+            t_connect_credentials_not_kept
         ]
     ).
 

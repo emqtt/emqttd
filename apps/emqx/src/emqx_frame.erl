@@ -137,10 +137,11 @@ initial_parse_state() ->
 -spec initial_parse_state(options()) -> parse_state_initial().
 initial_parse_state(Options) when is_map(Options) ->
     Effective = maps:merge(?DEFAULT_OPTIONS, Options),
+    MaxSize = maps:get(max_size, Effective),
     #options{
         strict_mode = maps:get(strict_mode, Effective),
-        max_size = maps:get(max_size, Effective),
-        max_connect_size = maps:get(max_connect_size, Effective),
+        max_size = MaxSize,
+        max_connect_size = min(MaxSize, maps:get(max_connect_size, Effective)),
         max_connect_user_properties = maps:get(max_connect_user_properties, Effective),
         version = maps:get(version, Effective),
         expect_connect = maps:get(expect_connect, Effective)
@@ -344,8 +345,8 @@ fixed_header_size(16#200000) -> 5.
 
 %% `PacketSize' is the size of the whole packet, fixed header included, as
 %% MQTT 5.0 defines it for Maximum Packet Size. A packet of exactly the limit
-%% is allowed. A CONNECT packet is held to `max_connect_size' as well as
-%% `max_size'.
+%% is allowed. The CONNECT limit is already capped by the general limit in
+%% `initial_parse_state/1'.
 %% A packet with a Remaining Length of 0 (2 bytes), and a 4-byte packet on the
 %% stream fast path in `parse_remaining_len/5', skip this check.
 validate_packet_size(

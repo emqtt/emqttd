@@ -801,13 +801,21 @@ body(State, create) ->
     #{
         ack_deadline := AckDeadlineSeconds,
         project_id := ProjectId,
+        source_resource_id := SourceResId,
         topic := PubSubTopic
     } = State,
     TopicResource = topic_resource(ProjectId, PubSubTopic),
-    JSON = #{
+    JSON0 = #{
         <<"topic">> => TopicResource,
         <<"ackDeadlineSeconds">> => AckDeadlineSeconds
     },
+    JSON = emqx_utils_maps:put_if(
+        JSON0,
+        ~"expirationPolicy",
+        %% 1 day
+        #{~"ttl" => ~"86400s"},
+        emqx_resource:is_dry_run(SourceResId)
+    ),
     emqx_utils_json:encode(JSON);
 body(State, patch_subscription) ->
     #{
