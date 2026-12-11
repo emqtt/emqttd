@@ -206,24 +206,8 @@ do_deliver(
     BW0,
     PeerKey
 ) ->
-    Fun = fun(
-        {_, Topic, Message}, {OutAcc, #session{observe_manager = OMAcc} = SessionAcc, BWAcc} = Acc
-    ) ->
-        case emqx_coap_observe_res:res_changed(Topic, OMAcc) of
-            undefined ->
-                metrics_inc('delivery.dropped', Ctx),
-                metrics_inc('delivery.dropped.no_subid', Ctx),
-                Acc;
-            {Token, SeqId, OM2} ->
-                metrics_inc('messages.delivered', Ctx),
-                Msg0 = mqtt_to_coap(Message, Token, SeqId),
-                SessionAcc1 = SessionAcc#session{observe_manager = OM2},
-                {Out, SessionAcc2, BW2} =
-                    send_or_queue_observe_notification(
-                        Topic, Msg0, Message, Ctx, SessionAcc1, BWAcc, PeerKey
-                    ),
-                {[Out | OutAcc], SessionAcc2, BW2}
-        end
+    Fun = fun({_, Topic, Message}, Acc) ->
+        deliver_one(Topic, Message, Ctx, PeerKey, Acc)
     end,
     {Outs, Session2, BW2} = lists:foldl(Fun, {[], Session, BW0}, lists:reverse(Delivers)),
 
@@ -232,6 +216,44 @@ do_deliver(
         session => Session2
     },
     maybe_attach_blockwise_result(BaseResult, BW0, BW2).
+
+deliver_one(
+    Topic,
+    Message,
+    Ctx,
+    PeerKey,
+    {OutAcc, #session{observe_manager = OMAcc} = SessionAcc, BWAcc} = Acc
+) ->
+    ObservedTopic = observed_topic(Topic, Message),
+    case emqx_coap_observe_res:res_changed(ObservedTopic, OMAcc) of
+        undefined ->
+            _ = emqx_shared_sub:maybe_nack_dropped(Message),
+            metrics_inc('delivery.dropped', Ctx),
+            metrics_inc('delivery.dropped.no_subid', Ctx),
+            Acc;
+        {Token, SeqId, OM2} ->
+            Msg0 = mqtt_to_coap(Message, Token, SeqId),
+            SessionAcc1 = SessionAcc#session{observe_manager = OM2},
+            case
+                send_or_queue_observe_notification(
+                    ObservedTopic, Msg0, Message, Ctx, SessionAcc1, BWAcc, PeerKey
+                )
+            of
+                {nacked, BW2} ->
+                    {OutAcc, SessionAcc, BW2};
+                {Out, SessionAcc2, BW2} ->
+                    metrics_inc('messages.delivered', Ctx),
+                    {[Out | OutAcc], SessionAcc2, BW2}
+            end
+    end.
+
+observed_topic(
+    _Topic,
+    #message{headers = #{redispatch_to := ?REDISPATCH_TO(Group, SharedTopic)}}
+) ->
+    emqx_topic:make_shared_record(Group, SharedTopic);
+observed_topic(Topic, _Message) ->
+    Topic.
 
 maybe_attach_blockwise_result(BaseResult, BW0, BW2) when is_map(BW0) ->
     BaseResult#{blockwise => BW2};
@@ -280,10 +302,9 @@ send_or_queue_observe_notification(ObservedTopic, Msg0, MQTT, Ctx, Session, BW0,
     DeferBlockwise = should_defer_observe_blockwise(Msg0, Session, BW0, PeerKey),
     case should_queue_observe_notification(Session) orelse DeferBlockwise of
         true ->
-            Session1 = enqueue_observe_notification(
-                Msg0, MQTT, ObservedTopic, undefined, PeerKey, Ctx, NeedsBlockwise, Session
-            ),
-            {[], Session1, BW0};
+            maybe_enqueue_observe_notification(
+                Msg0, MQTT, ObservedTopic, undefined, PeerKey, Ctx, NeedsBlockwise, Session, BW0
+            );
         false ->
             maybe_send_or_enqueue_observe_notification(
                 ObservedTopic, Msg0, MQTT, Ctx, Session, BW0, PeerKey, TrackInflight
@@ -308,17 +329,19 @@ maybe_send_or_enqueue_observe_notification(
 ) ->
     case maybe_split_notify_block2(Msg0, PeerKey, BW0, Ctx, Session) of
         {busy, BW1} ->
-            Session1 = enqueue_observe_notification(
-                Msg0, MQTT, ObservedTopic, undefined, PeerKey, Ctx, true, Session
-            ),
-            {[], Session1, BW1};
+            maybe_enqueue_observe_notification(
+                Msg0, MQTT, ObservedTopic, undefined, PeerKey, Ctx, true, Session, BW1
+            );
         {too_large, BW1} ->
-            {[], Session, BW1};
+            case emqx_shared_sub:maybe_nack_dropped(MQTT) of
+                true -> {nacked, BW1};
+                false -> {[], Session, BW1}
+            end;
         {Msg, BW1} ->
             case send_observe_notification_now(Msg, TrackInflight, Session) of
                 {[], Session1} ->
                     NeedsBlockwise = observe_notification_needs_block2(Msg0, BW0),
-                    Session2 = enqueue_observe_notification(
+                    maybe_enqueue_observe_notification(
                         Msg0,
                         MQTT,
                         ObservedTopic,
@@ -326,13 +349,27 @@ maybe_send_or_enqueue_observe_notification(
                         PeerKey,
                         Ctx,
                         NeedsBlockwise,
-                        Session1
-                    ),
-                    {[], Session2, BW0};
+                        Session1,
+                        BW0
+                    );
                 {Out, Session1} ->
+                    _ = emqx_shared_sub:maybe_ack(MQTT),
                     maybe_inc_notify_block2_started(Msg, Ctx),
                     {Out, Session1, BW1}
             end
+    end.
+
+maybe_enqueue_observe_notification(
+    Msg0, MQTT, ObservedTopic, BW, PeerKey, Ctx, ForceBlockwiseKey, Session, BWResult
+) ->
+    case emqx_shared_sub:maybe_nack_dropped(MQTT) of
+        true ->
+            {nacked, BWResult};
+        false ->
+            Session1 = enqueue_observe_notification(
+                Msg0, MQTT, ObservedTopic, BW, PeerKey, Ctx, ForceBlockwiseKey, Session
+            ),
+            {[], Session1, BWResult}
     end.
 
 send_observe_notification_now(Msg, TrackInflight, #session{transport_manager = TM0} = Session) ->

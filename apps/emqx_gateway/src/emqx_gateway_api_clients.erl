@@ -12,6 +12,10 @@
 
 -behaviour(minirest_api).
 
+%% `qs2ms/3' builds the match-spec variables `$2'..`$N' with `binary_to_atom/2';
+%% N is bounded by the number of query parameters.
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -import(hoconsc, [mk/2, ref/1, ref/2]).
 
 -import(
@@ -229,7 +233,8 @@ subscriptions(post, #{
                     {error, Reason} ->
                         return_http_error(400, Reason);
                     {ok, {NTopic, NSubOpts}} ->
-                        {201, maps:merge(NSubOpts, #{topic => NTopic})}
+                        FormattedTopic = emqx_topic:maybe_format_share(NTopic),
+                        {201, maps:merge(NSubOpts, #{topic => FormattedTopic})}
                 end
         end
     end);
@@ -279,7 +284,25 @@ extra_sub_props(Props) ->
         #{subid => maps:get(<<"subid">>, Props, undefined)}
     ).
 
+lookup_topic(lwm2m, ClientId, Topic) ->
+    lookup_parsed_topic(lwm2m, ClientId, Topic);
 lookup_topic(GwName, ClientId, Topic) ->
+    case parse_lookup_topic(Topic) of
+        {ok, ParsedTopic} ->
+            lookup_parsed_topic(GwName, ClientId, ParsedTopic);
+        error ->
+            {error, not_found}
+    end.
+
+parse_lookup_topic(Topic) ->
+    try emqx_topic:parse(Topic) of
+        {_ParsedTopic, #{is_exclusive := true}} -> error;
+        {ParsedTopic, _} -> {ok, ParsedTopic}
+    catch
+        error:_ -> error
+    end.
+
+lookup_parsed_topic(GwName, ClientId, ParsedTopic) ->
     Mountpoints = emqx_gateway_http:lookup_client(
         GwName,
         ClientId,
@@ -292,7 +315,7 @@ lookup_topic(GwName, ClientId, Topic) ->
                     S
                  || S = #{topic := Topic0} <- Subscriptions,
                     Mountpoint <- Mountpoints,
-                    Topic0 == emqx_mountpoint:mount(Mountpoint, Topic)
+                    Topic0 == mounted_topic_name(Mountpoint, ParsedTopic)
                 ]
             of
                 [] ->
@@ -303,6 +326,9 @@ lookup_topic(GwName, ClientId, Topic) ->
         Error ->
             Error
     end.
+
+mounted_topic_name(Mountpoint, ParsedTopic) ->
+    emqx_topic:maybe_format_share(emqx_mountpoint:mount(Mountpoint, ParsedTopic)).
 
 client_info_mountpoint({_, #{clientinfo := #{mountpoint := Mountpoint}}, _}) ->
     Mountpoint.

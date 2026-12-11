@@ -806,6 +806,63 @@ t_token_resume_keeps_subscriptions(_Config) ->
     end.
 
 -doc """
+On a gateway with a mountpoint, a client observes a shared subscription and
+gets another shared subscription through the REST API, then resumes its session
+on a new DTLS session with its client ID and token. The resumed channel keeps
+both mounted shared subscriptions and delivers notifications for the observed
+shared subscription with the original Observe token.
+""".
+t_token_resume_keeps_shared_subscriptions(_Config) ->
+    ClientId = <<"client1">>,
+    emqx_coap_SUITE:update_coap_with_mountpoint(<<"mp/">>),
+    {ok, Sock1, Channel1} = dtls_connect(),
+    try
+        Token = connection(Channel1, ClientId),
+        [Pid1] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+        ok = emqx_coap_SUITE:observe_topic(
+            Channel1, Token, <<"$share/g1/t/observe">>, <<"observe-shared">>
+        ),
+        SubReq = #{topic => <<"$share/g1/t/api">>, qos => 0, nl => 0, rap => 0, rh => 0},
+        {201, _} = request(post, "/gateways/coap/clients/client1/subscriptions", SubReq),
+        emqx_coap_SUITE:publish(<<"mp/t/observe">>, 0, <<"before-resume">>),
+        #coap_message{token = ObserveToken} =
+            emqx_coap_SUITE:assert_notify(Channel1, non, <<"before-resume">>),
+        er_coap_channel:close(Channel1),
+        er_coap_dtls_socket:close(Sock1),
+        MRef = monitor(process, Pid1),
+
+        {ok, Sock2} = raw_dtls_connect(),
+        try
+            ?assertMatch(#coap_message{method = {ok, changed}}, raw_publish(Sock2, Token)),
+            Pid2 = resumed_channel(ClientId, [Pid1]),
+            receive
+                {'DOWN', MRef, process, Pid1, _} -> ok
+            after 5000 -> error(first_channel_is_alive)
+            end,
+            ExpectedSubs = lists:sort([
+                emqx_topic:make_shared_record(<<"g1">>, <<"mp/t/api">>),
+                emqx_topic:make_shared_record(<<"g1">>, <<"mp/t/observe">>)
+            ]),
+            ?assertEqual(
+                ExpectedSubs,
+                lists:sort([Topic || {Topic, _} <- emqx_broker:subscriptions(Pid2)])
+            ),
+            emqx_coap_SUITE:publish(<<"mp/t/observe">>, 0, <<"after-resume">>),
+            ?assertMatch(
+                #coap_message{type = non, token = ObserveToken, payload = <<"after-resume">>},
+                raw_recv(Sock2)
+            )
+        after
+            _ = catch ssl:close(Sock2)
+        end
+    after
+        _ = catch er_coap_channel:close(Channel1),
+        _ = catch er_coap_dtls_socket:close(Sock1),
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        emqx_coap_SUITE:update_coap_with_mountpoint(<<>>)
+    end.
+
+-doc """
 A new DTLS session resumes the session of a client, and then the channel that
 holds the session fails to hand it over. The new DTLS session is refused, and
 its channel drops the subscriptions that the resume made.

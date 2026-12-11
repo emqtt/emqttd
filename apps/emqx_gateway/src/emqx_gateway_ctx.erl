@@ -168,12 +168,13 @@ connection_closed(_Ctx = #{gwname := GwName}, ClientId) ->
     context(),
     emqx_types:clientinfo(),
     emqx_types:pubsub(),
-    emqx_types:topic()
+    emqx_types:topic() | emqx_types:share()
 ) ->
     allow | deny.
 authorize(_Ctx, ClientInfo, Action, Topic) ->
     AuthzContext = emqx_authz_context:make(ClientInfo),
-    emqx_access_control:authorize(AuthzContext, Action, Topic).
+    RealTopic = emqx_topic:get_shared_real_topic(Topic),
+    emqx_access_control:authorize(AuthzContext, Action, RealTopic).
 
 -spec authorize_publish(
     context(),
