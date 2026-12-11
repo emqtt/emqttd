@@ -44,7 +44,7 @@ other_registry_results_test() ->
 
 registered_client_test() ->
     Channel = self(),
-    ok = meck:new(emqx_lwm2m_channel, [passthrough, no_link]),
+    ok = meck:new(emqx_lwm2m_channel, [passthrough]),
     try
         ok = meck:expect(emqx_lwm2m_channel, lookup_cmd, fun(Pid, _, _) when Pid =:= Channel ->
             {ok, undefined}
@@ -92,7 +92,7 @@ requests() ->
     ].
 
 with_lookup(Lookup, Check) ->
-    ok = meck:new(emqx_gateway_cm_registry, [passthrough, no_link]),
+    ok = meck:new(emqx_gateway_cm_registry, [passthrough]),
     try
         ok = meck:expect(emqx_gateway_cm_registry, lookup_channels, Lookup),
         Check()
