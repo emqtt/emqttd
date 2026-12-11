@@ -476,7 +476,8 @@ typecheck_apis(
     lists:foreach(
         fun({From, To}) ->
             Caller = get_param_types(CallerSigs, From, From),
-            Callee = get_param_types(CalleeSigs, From, To),
+            Callee0 = get_param_types(CalleeSigs, From, To),
+            Callee = comparison_callee(CallerRelease, CalleeRelease, call_to_mfa(To), Callee0),
             %% TODO: check return types
             case typecheck_rpc(Caller, Callee) of
                 [] ->
@@ -505,6 +506,23 @@ typecheck_apis(
         end,
         AllCalls
     ).
+
+%% 6.2.4 added a SCRAM failure reason to clientinfo(). The 6.3.3 eviction
+%% channel drops auth_result in clientinfo/1 before opening the session.
+%% Allow that one value on this historical RPC; preserve every other field
+%% and whether auth_result is required, optional or absent.
+comparison_callee(
+    [6, 2],
+    [6, 3],
+    {emqx_eviction_agent, do_evict_session_channel_v3, 4},
+    Callee = #{'ClientInfo' := ClientInfo}
+) ->
+    Key = erl_types:t_atom(auth_result),
+    Value = erl_types:t_atom(enhanced_auth_username_mismatch),
+    WithMismatch = erl_types:t_map_update({Key, Value}, ClientInfo),
+    Callee#{'ClientInfo' := erl_types:t_sup(ClientInfo, WithMismatch)};
+comparison_callee(_CallerRelease, _CalleeRelease, _Target, Callee) ->
+    Callee.
 
 -spec typecheck_rpc(param_types(), param_types()) -> [{emqx_bpapi:var_name(), _Type, _Type}].
 typecheck_rpc(Caller, Callee) ->
@@ -901,6 +919,25 @@ upgrade_dump(_Extension, Dump) ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+comparison_eviction_auth_result_test() ->
+    Target = {emqx_eviction_agent, do_evict_session_channel_v3, 4},
+    Key = erl_types:t_atom(auth_result),
+    Success = erl_types:t_atom(success),
+    ClientId = erl_types:t_atom(clientid),
+    Required = erl_types:t_map_put({ClientId, erl_types:t_binary()}, erl_types:t_from_term(#{})),
+    WithResult = fun(Reason) -> erl_types:t_map_put({Key, Reason}, Required) end,
+    Callee = #{'ClientInfo' => erl_types:t_sup(Required, WithResult(Success))},
+    Accepted = comparison_callee([6, 2], [6, 3], Target, Callee),
+    Matches = fun(Type) -> typecheck_rpc(#{'ClientInfo' => Type}, Accepted) =:= [] end,
+    ?assert(Matches(Required)),
+    ?assert(Matches(WithResult(Success))),
+    ?assert(Matches(WithResult(erl_types:t_atom(enhanced_auth_username_mismatch)))),
+    ?assertNot(Matches(WithResult(erl_types:t_atom(other_failure)))),
+    ?assertNot(Matches(erl_types:t_map_remove(ClientId, WithResult(Success)))),
+    ?assertEqual(Callee, comparison_callee([6, 2], [master], Target, Callee)),
+    ?assertEqual(Callee, comparison_callee([6, 1], [6, 3], Target, Callee)),
+    ?assertEqual(Callee, comparison_callee([6, 2], [6, 3], {other, target, 4}, Callee)).
 
 comparison_apis_cursor_test() ->
     Cursor = {emqx_mgmt_cursor, 1},
