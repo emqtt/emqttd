@@ -45,6 +45,7 @@ other reason at error level.
 - A TLS alert counts under its alert kind. `ssl_alert:description_atom/1`
   returns the kind and maps each unknown alert code to
   `'unsupported/unknown_alert'`, so the set of counter names is bounded.
+- PROXY protocol header and receive errors count under their own reason names.
 - Any other reason counts as `sock_error`.
 """.
 -spec sock_error_shutdown(term()) -> atom() | {ssl_error, term()} | map().
@@ -54,6 +55,10 @@ sock_error_shutdown({ssl_error, _} = Reason) ->
     Reason;
 sock_error_shutdown({tls_alert, {Kind, _Text}} = Reason) when is_atom(Kind) ->
     emqx_channel:shutdown_count(Kind, Reason);
+sock_error_shutdown({invalid_proxy_info, _} = Reason) ->
+    emqx_channel:shutdown_count(invalid_proxy_info, Reason);
+sock_error_shutdown({recv_proxy_info_error, _} = Reason) ->
+    emqx_channel:shutdown_count(recv_proxy_info_error, Reason);
 sock_error_shutdown(Reason) ->
     emqx_channel:shutdown_count(sock_error, Reason).
 
