@@ -880,14 +880,17 @@ node_generic_pool_size.label:
 """Node Generic Pool Size"""
 
 node_channel_cleanup_batch_size.desc:
-"""The maximum number of channel events (registrations and disconnects) that the channel manager
-handles in one batch. One task cleans up the disconnected channels of a batch. The tasks run in a
-pool that has one worker for each Erlang scheduler (CPU core).
-A worker also takes the tasks that are queued behind its current task, until it has this number of
-channels, and removes all of them from the global channel registry with one call. On a replicant
-node, this is one call to a core node.
-The maximum is 1000. A larger value has the same effect as 1000.
-This value does not change the pool size."""
+"""The maximum number of additional channel events the channel manager collects after receiving
+a registration or disconnect event. Values above 1000 are treated as 1000.
+
+The channel manager submits one cleanup task for the disconnected channels in each batch.
+The cleanup pool has one worker per Erlang scheduler.
+A worker combines queued cleanup tasks until the number of channels reaches or exceeds the effective
+batch size, or until no more cleanup tasks are waiting.
+When the effective batch size stays the same, the last task can bring the total to as many as twice that size.
+The worker removes the channels from the global channel registry in one call.
+On a replicant node, this is one call to a core node.
+This setting does not change the pool size."""
 
 node_channel_cleanup_batch_size.label:
 """Node Channel Cleanup Batch Size"""
