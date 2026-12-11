@@ -60,6 +60,9 @@ in the PR body.
 - Do not paste a command's expected output as if you had run it.
 - After you push, compare the pushed diff with the PR description. Check that the diff has no
   unrelated files and that the description matches the final change.
+- When you review a change, confirm each finding before you post it: run the test that covers it,
+  or write a small one. Say in the comment what you ran. A confirmed finding saves the author a
+  round trip. Mark a finding that you could not confirm as unconfirmed.
 
 ## Fix the class, not the instance
 
@@ -113,6 +116,36 @@ sure how much a given text can say, write the minimum and ask the maintainer.
 
 After the advisory is published, a later changelog or release note can reference it. That decision
 belongs to the maintainer, not to you.
+
+## Weigh the fix against the defect
+
+Look at the whole system before you change its design. A defect with a low impact does not justify
+a disruptive change, for example a new process, a new message between nodes, a new configuration
+field, or a rewrite of a module that works. A disruptive change costs review time and adds risk to
+code that works.
+
+- **As a reviewer**, step back when your fix for a small defect changes a design. Ask how often the
+  defect occurs, what a user sees, and whether a smaller fix exists or the gap is acceptable. The
+  author usually reads a review comment as "fix this now", so discuss the cost with the developer
+  before you post it.
+- **As an author**, apply the same rule. When a small, low-value fix needs a disruptive change,
+  stop and ask for more discussion. Write down the defect, what a user sees, and the cost of the
+  fix, and let the maintainer decide.
+
+"Fix the class, not the instance" still applies: find every instance. Then decide by impact what to
+fix now, and write what you left out in the PR body.
+
+### Where to be strict
+
+Be strict about the correctness of the broker itself: message delivery and ordering, QoS
+guarantees, session state, routing and access control. Users build their systems on these
+guarantees.
+
+For administrative features, such as configuration, metrics, statistics and logs, the aim is a
+design that is easy to use and easy to understand. A short inconsistency or an inaccurate number is
+acceptable there when a correct one needs a more complex or more expensive design. For example,
+when a statistics collector process crashes in an uncommon corner case, an operator can see stale
+numbers or a gap in a graph. Accept that, rather than add complexity to prevent it.
 
 ## Sync pull requests
 
