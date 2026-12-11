@@ -137,14 +137,7 @@ create(
 update(Config, #{user_group := ID}) ->
     create(ID, Config).
 
-authenticate(
-    #{
-        auth_method := AuthMethod,
-        auth_data := AuthData,
-        auth_cache := AuthCache
-    } = Credential,
-    State
-) ->
+authenticate(Credential, State) ->
     Namespace = get_namespace(Credential),
     RetrieveFun = fun(Username) ->
         retrieve(Namespace, Username, State)
@@ -154,11 +147,9 @@ authenticate(
             reason => Reason
         })
     end,
-    emqx_utils_scram:authenticate(
-        AuthMethod, AuthData, AuthCache, State, RetrieveFun, OnErrFun, [is_superuser]
-    );
-authenticate(_Credential, _State) ->
-    ignore.
+    emqx_authn_utils:authenticate_scram(
+        Credential, State, RetrieveFun, OnErrFun, [is_superuser]
+    ).
 
 destroy(#{user_group := UserGroup}) ->
     trans(fun ?MODULE:do_destroy/1, [UserGroup]).

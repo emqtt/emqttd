@@ -24,6 +24,7 @@
     create/5,
     create_dry_run/2,
     create_dry_run/3,
+    create_dry_run/4,
     recreate/5,
     remove/3,
     restart/3,
@@ -60,7 +61,10 @@ connector_to_resource_type(ConnectorType) ->
     end.
 
 connector_impl_module(ConnectorType) when is_binary(ConnectorType) ->
-    connector_impl_module(binary_to_atom(ConnectorType, utf8));
+    case emqx_utils:safe_to_existing_atom(ConnectorType) of
+        {ok, Type} -> connector_impl_module(Type);
+        {error, _} -> undefined
+    end;
 connector_impl_module(ConnectorType) ->
     emqx_connector_info:config_transform_module(ConnectorType).
 
@@ -214,16 +218,26 @@ recreate(Namespace, Type, Name, Conf, Opts) ->
     ).
 
 create_dry_run(Type, Conf) ->
-    create_dry_run(Type, Conf, fun(_) -> ok end).
+    create_dry_run(?global_ns, Type, Conf, fun(_) -> ok end).
 
-create_dry_run(Type, Conf0, Callback) ->
+create_dry_run(Type, Conf, Callback) ->
+    create_dry_run(?global_ns, Type, Conf, Callback).
+
+-doc """
+Starts a temporary connector to test `Conf0'. `Namespace' is the namespace of the
+caller. It is part of the temporary resource ID, so `parse_connector_id/1' returns
+it, as it does for a connector created in that namespace.
+""".
+create_dry_run(Namespace, Type, Conf0, Callback) ->
     %% Already type checked, no need to catch errors
     TypeBin = bin(Type),
     TypeAtom = safe_atom(Type),
     %% We use a fixed name here to avoid creating an atom
     %% to avoid potential race condition, the resource id should be unique
     Prefix = ?PROBE_ID_NEW(),
-    TmpName = iolist_to_binary([Prefix, ?PROBE_ID_SEP, TypeBin, $:, "dryrun"]),
+    TmpName = iolist_to_binary([
+        Prefix, ?PROBE_ID_SEP, probe_ns_seg(Namespace), TypeBin, $:, "dryrun"
+    ]),
     TmpPath = emqx_utils:safe_filename(TmpName),
     Conf1 = maps:without([<<"name">>], Conf0),
     RawConf = #{<<"connectors">> => #{TypeBin => #{<<"temp_name">> => Conf1}}},
@@ -252,6 +266,11 @@ create_dry_run(Type, Conf0, Callback) ->
     after
         _ = file:del_dir_r(emqx_tls_lib:pem_dir(TmpPath))
     end.
+
+probe_ns_seg(Namespace) when is_binary(Namespace) ->
+    [?NS_SEG_PREFIX_STR, Namespace, ?RES_SEP];
+probe_ns_seg(_GlobalNamespace) ->
+    [].
 
 get_temp_conf(TypeAtom, CheckedConf) ->
     case CheckedConf of

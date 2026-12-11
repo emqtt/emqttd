@@ -8,6 +8,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
 
 -define(TRUSTED, "/trusted/ca-bundle.pem").
 
@@ -31,6 +32,47 @@ end_per_testcase(_TestCase, _TCConfig) ->
 
 client_opts(Overrides) ->
     emqx_tls_lib:to_client_opts(tls, maps:merge(#{enable => true}, Overrides)).
+
+-doc "MQTT clients use node.trusted_certs for peer verification unless they have an explicit CA.".
+t_emqtt_trusted_certs(_TCConfig) ->
+    VerifyPeer = #{enable => true, verify => verify_peer},
+    GetCA = fun(Opts) ->
+        {ok, TLS} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+        proplists:get_all_values(cacertfile, TLS)
+    end,
+    ?assertEqual([], GetCA(VerifyPeer)),
+    ok = application:set_env(emqx, trusted_certs_path, ?TRUSTED),
+    ?assertEqual([?TRUSTED], GetCA(VerifyPeer)),
+    ?assertEqual([], GetCA(VerifyPeer#{verify => verify_none})),
+    ?assertEqual(["other.pem"], GetCA(VerifyPeer#{cacertfile => "other.pem"})).
+
+-doc "MQTT clients translate the configured hostname check into SSL options.".
+t_emqtt_hostname_check(_TCConfig) ->
+    lists:foreach(
+        fun({Verify, Policy}) ->
+            Opts = #{enable => true, verify => Verify, hostname_check => Policy},
+            {ok, TLS} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+            ?assertNot(proplists:is_defined(hostname_check, TLS)),
+            ?assertEqual(
+                emqx_tls_lib:hostname_check_opts(Opts), proplists:lookup_all(verify_fun, TLS)
+            )
+        end,
+        [
+            {verify_peer, san_or_common_name},
+            {verify_peer, san_only},
+            {verify_none, san_or_common_name}
+        ]
+    ).
+
+-doc "The system_default CA setting resolves to the same trust anchors for MQTT and other TLS clients.".
+t_emqtt_system_default_ca(_TCConfig) ->
+    Opts = #{enable => true, verify => verify_peer, cacertfile => <<"system_default">>},
+    {ok, TLS} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+    ?assertEqual(public_key:cacerts_get(), proplists:get_value(cacerts, TLS)),
+    ok = application:set_env(emqx, trusted_certs_path, ?TRUSTED),
+    {ok, TLS1} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+    ?assertEqual([?TRUSTED], proplists:get_all_values(cacertfile, TLS1)),
+    ?assertEqual(undefined, proplists:get_value(cacerts, TLS1)).
 
 -doc """
 `verify_peer` with no CA gets the `node.trusted_certs` file as `cacertfile`.

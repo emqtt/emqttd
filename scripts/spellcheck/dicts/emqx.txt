@@ -329,6 +329,7 @@ sysmem
 sysmon
 systemd
 tablestore
+tarpit
 Tablestore
 tcp
 TCP

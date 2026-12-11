@@ -140,7 +140,7 @@ tcp_opts_schema_test_() ->
                         delay_send => true
                     }
                 },
-                #{tcp_opts := Proplist} = emqx_cluster_link_config:mk_emqtt_options(LinkConf),
+                {ok, #{tcp_opts := Proplist}} = emqx_cluster_link_config:mk_emqtt_options(LinkConf),
                 ?assertEqual(1000, proplists:get_value(active, Proplist)),
                 ?assertEqual(true, proplists:get_value(nodelay, Proplist)),
                 ?assertEqual(16384, proplists:get_value(sndbuf, Proplist)),
@@ -160,7 +160,7 @@ tcp_opts_default_test_() ->
                     clientid => <<"linkclientid">>,
                     ssl => #{enable => false}
                 },
-                #{tcp_opts := Proplist} = emqx_cluster_link_config:mk_emqtt_options(LinkConf),
+                {ok, #{tcp_opts := Proplist}} = emqx_cluster_link_config:mk_emqtt_options(LinkConf),
                 ?assertEqual([], Proplist)
             end)
         )}.
