@@ -1,21 +1,27 @@
 services:
   emqx:
-    image: ${IMAGE:-emqx/emqx-enterprise:6.1.1}
+    image: ${EMQX_RUN_IMAGE}
     container_name: offline-messages-emqx
     hostname: offline-messages-emqx
+    command: ["/opt/emqx/bin/emqx", "foreground"]
     ports:
       - "${EMQX_MQTT_PORT:-5883}:1883"
       - "${EMQX_API_PORT:-58083}:18083"
     environment:
       EMQX_NODE_NAME: "emqx@offline-messages-emqx"
       EMQX_NODE_COOKIE: "offline-messages-smoke-secret"
-      EMQX_LICENSE__KEY: "evaluation"
-      EMQX_PLUGINS__INSTALL_DIR: "/opt/emqx/plugins"
-      EMQX_PLUGINS__STATES: '[{name_vsn = "${PLUGIN}"}]'
-      EMQX_API_KEY__BOOTSTRAP_FILE: "/opt/emqx/bootstrap-api-keys.txt"
+      # Anonymous clients and listeners on all addresses, for local tests only.
+      EMQX_SECURITY_PROFILE: "legacy"
+      EMQX_PLUGINS__INSTALL_DIR: "/plugins"
+      EMQX_PLUGINS__STATES: '[{name_vsn = "${PLUGIN}", enable = true}]'
+      EMQX_API_KEY__BOOTSTRAP_FILE: "/bootstrap-api-keys.txt"
+    tmpfs:
+      - /opt/emqx/data
+      - /opt/emqx/log
     volumes:
-      - ../../../_build/plugins:/opt/emqx/plugins
-      - ./bootstrap-api-keys.txt:/opt/emqx/bootstrap-api-keys.txt:ro
+      - ${EMQX_REL_DIR}:/opt/emqx
+      - ../../../_build/plugins:/plugins
+      - ./bootstrap-api-keys.txt:/bootstrap-api-keys.txt:ro
     networks:
       - offline-messages-smoke
 
@@ -28,11 +34,17 @@ services:
       MYSQL_USER: emqx
       MYSQL_PASSWORD: public
       MYSQL_ROOT_PASSWORD: root
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u emqx -ppublic --silent"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+    networks:
+      - offline-messages-smoke
+
+  postgresql:
+    image: postgres:16
+    container_name: offline-messages-postgresql
+    hostname: postgresql
+    environment:
+      POSTGRES_DB: emqx
+      POSTGRES_USER: emqx
+      POSTGRES_PASSWORD: public
     networks:
       - offline-messages-smoke
 
@@ -41,11 +53,6 @@ services:
     container_name: offline-messages-redis
     hostname: redis
     command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "public"]
-    healthcheck:
-      test: ["CMD", "redis-cli", "-a", "public", "PING"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
     networks:
       - offline-messages-smoke
 

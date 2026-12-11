@@ -5,6 +5,7 @@
 -module(emqx_offline_messages).
 
 -include("emqx_offline_messages.hrl").
+-include("emqx_omp.hrl").
 -include_lib("emqx/include/logger.hrl").
 
 -behaviour(gen_server).
@@ -13,7 +14,9 @@
 -export([
     current_config/0,
     start_link/0,
-    child_spec/0
+    child_spec/0,
+    validate_backends/1,
+    health_check/1
 ]).
 
 %% Plugin callbacks
@@ -33,6 +36,7 @@
 
 -define(SERVER, ?MODULE).
 -define(TIMEOUT, 15000).
+-define(HEALTH_CHECK_TIMEOUT, 5000).
 
 %%--------------------------------------------------------------------
 %% Events
@@ -66,10 +70,67 @@ child_spec() ->
         shutdown => ?TIMEOUT
     }.
 
+-doc "Return the plugin configuration of the running plugin version.".
+-spec current_config() -> map().
+current_config() ->
+    emqx_plugins:get_config(name_vsn(), #{}).
+
+-doc "Reject intersecting topic filters before changing any storage runtime.".
+-spec validate_backends(map()) -> ok | {error, term()}.
+validate_backends(Config) ->
+    Enabled = [
+        {Id, maps:get(<<"topics">>, Raw, [])}
+     || Id <- [<<"postgresql">>, <<"mysql">>, <<"redis">>],
+        #{Id := #{<<"enable">> := true} = Raw} <- [Config]
+    ],
+    Overlaps = [
+        {Left, Right, A, B}
+     || {Left, FiltersA} <- Enabled,
+        {Right, FiltersB} <- Enabled,
+        Left < Right,
+        A <- FiltersA,
+        B <- FiltersB,
+        emqx_topic:intersection(A, B) =/= false
+    ],
+    case Overlaps of
+        [] -> ok;
+        _ -> {error, {overlapping_backend_topics, Overlaps}}
+    end.
+
+-doc "Check the backends in parallel. Each check fails after `HEALTH_CHECK_TIMEOUT`.".
+-spec health_check(map()) -> ok | {error, binary()}.
+health_check(Config) ->
+    Checks = [
+        {<<"mysql">>, fun(Conf) -> emqx_omp:on_health_check(mysql, Conf) end},
+        {<<"redis">>, fun(Conf) -> emqx_omp:on_health_check(redis, Conf) end},
+        {<<"postgresql">>, fun(Conf) -> emqx_omp:on_health_check(postgresql, Conf) end}
+    ],
+    Statuses = emqx_utils:pmap(
+        fun({Id, Check}) ->
+            Conf = maps:get(Id, Config, #{<<"enable">> => false}),
+            try
+                emqx_utils:nolink_apply(fun() -> Check(Conf) end, ?HEALTH_CHECK_TIMEOUT)
+            catch
+                exit:timeout -> {error, <<Id/binary, " health check timed out">>}
+            end
+        end,
+        Checks,
+        infinity
+    ),
+    Errors = lists:append([status_to_error_list(Status) || Status <- Statuses]),
+    case Errors of
+        [] ->
+            ok;
+        Errors ->
+            {error, iolist_to_binary(lists:join(",", Errors))}
+    end.
+
 %%--------------------------------------------------------------------
 %% EMQX Plugin callbacks
 %%--------------------------------------------------------------------
 
+-doc "Apply a changed plugin configuration. Return `ok` when the plugin is not running.".
+-spec on_config_changed(map(), map()) -> ok | {error, term()}.
 on_config_changed(OldConf, NewConf) ->
     try
         gen_server:call(
@@ -80,6 +141,8 @@ on_config_changed(OldConf, NewConf) ->
             ok
     end.
 
+-doc "Check the health of all enabled backends.".
+-spec on_health_check() -> ok | {error, term()}.
 on_health_check() ->
     try
         gen_server:call(?SERVER, #on_health_check{}, ?TIMEOUT)
@@ -92,10 +155,8 @@ on_health_check() ->
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
--spec init(map()) -> {ok, map()}.
 init([]) ->
     erlang:process_flag(trap_exit, true),
-    ok = init_metrics(),
     ok = handle_on_config_changed(#{}, current_config()),
     {ok, #state{}}.
 
@@ -126,60 +187,51 @@ terminate(_Reason, _State) ->
     ok.
 
 %%--------------------------------------------------------------------
-%% Internal functions
+%% Private
 %%--------------------------------------------------------------------
 
--spec handle_on_config_changed(map(), map()) -> ok.
+-spec handle_on_config_changed(map(), map()) -> ok | {error, term()}.
 handle_on_config_changed(OldConf, NewConf) ->
+    case validate_backends(NewConf) of
+        ok -> apply_config_changed(OldConf, NewConf);
+        {error, _} = Error -> Error
+    end.
+
+apply_config_changed(OldConf, NewConf) ->
     ?SLOG(info, #{
         msg => "offline_messages_config_changed", old_conf => OldConf, new_conf => NewConf
     }),
-    %% MySQL
     DefaultConf = #{<<"enable">> => false},
-    OldMysqlConf = maps:get(<<"mysql">>, OldConf, DefaultConf),
-    NewMysqlConf = maps:get(<<"mysql">>, NewConf, DefaultConf),
-    ok = emqx_offline_messages_mysql:on_config_changed(OldMysqlConf, NewMysqlConf),
-    %% Redis
-    OldRedisConf = maps:get(<<"redis">>, OldConf, DefaultConf),
-    NewRedisConf = maps:get(<<"redis">>, NewConf, DefaultConf),
-    ok = emqx_offline_messages_redis:on_config_changed(OldRedisConf, NewRedisConf),
-    OldPgConf = maps:get(<<"postgresql">>, OldConf, DefaultConf),
-    NewPgConf = maps:get(<<"postgresql">>, NewConf, DefaultConf),
-    ok = emqx_offline_messages_pg:on_config_changed(OldPgConf, NewPgConf),
-    ok.
+    Changes = [
+        #config_change{
+            id = Id,
+            module = Module,
+            old = maps:get(atom_to_binary(Id), OldConf, DefaultConf),
+            new = maps:get(atom_to_binary(Id), NewConf, DefaultConf)
+        }
+     || {Id, Module} <- [
+            {mysql, emqx_omp_mysql_config},
+            {postgresql, emqx_omp_pg_config},
+            {redis, emqx_omp_redis_config}
+        ]
+    ],
+    emqx_omp:apply_changes(Changes).
 
 handle_on_health_check() ->
-    Config = current_config(),
-    DefaultConf = #{<<"enable">> => false},
-    MysqlConf = maps:get(<<"mysql">>, Config, DefaultConf),
-    RedisConf = maps:get(<<"redis">>, Config, DefaultConf),
-    MysqlStatus = emqx_offline_messages_mysql:on_health_check(MysqlConf),
-    RedisStatus = emqx_offline_messages_redis:on_health_check(RedisConf),
-    PgStatus = emqx_offline_messages_pg:on_health_check(
-        maps:get(<<"postgresql">>, Config, DefaultConf)
-    ),
-    Errors =
-        status_to_error_list(MysqlStatus) ++ status_to_error_list(RedisStatus) ++
-            status_to_error_list(PgStatus),
-    case Errors of
-        [] ->
-            ok;
-        Errors ->
-            {error, iolist_to_binary(lists:join(",", Errors))}
-    end.
+    health_check(current_config()).
 
 status_to_error_list(ok) -> [];
 status_to_error_list({error, Error}) -> [Error].
-
-current_config() ->
-    emqx_plugins:get_config(name_vsn(), #{}).
 
 name_vsn() ->
     {ok, Vsn} = application:get_key(?PLUGIN_NAME, vsn),
     iolist_to_binary([atom_to_binary(?PLUGIN_NAME), <<"-">>, Vsn]).
 
-init_metrics() ->
-    ?SLOG(info, #{msg => "offline_messages_init_metrics"}),
-    Specs = [{counter, success}, {counter, fail}],
-    ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, message_acked, Specs),
-    ok = emqx_metrics_worker:create_metrics(?METRICS_WORKER, session_subscribed, Specs).
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+main_callbacks_handle_stopped_server_test() ->
+    ?assertEqual(ok, on_config_changed(#{}, #{})),
+    ?assertEqual({error, <<"Plugin is not running">>}, on_health_check()).
+
+-endif.

@@ -17,7 +17,6 @@
     "$postgresql_message_publish_pool_size_label": {"en": "Message publish connection pool size"},
     "$postgresql_message_read_pool_size_label": {"en": "Message read connection pool size"},
     "$postgresql_subscription_meta_pool_size_label": {"en": "Subscription connection pool size"},
-    "$postgresql_subscription_expiry_label": {"en": "Subscription expiry (ms)"},
     "$postgresql_ssl_label": {"en": "TLS"},
     "$postgresql_ssl_enable_label": {"en": "Enable TLS"},
     "$postgresql_ssl_verify_label": {"en": "Certificate verification"},
@@ -34,7 +33,8 @@
     "$postgresql_writer_call_timeout_label": {"en": "Buffer admission timeout (ms)"},
     "$postgresql_read_label": {"en": "Delivery and recovery"},
     "$postgresql_read_page_max_messages_label": {"en": "Maximum messages per page"},
-    "$postgresql_read_reorder_max_distance_label": {"en": "Maximum reorder distance (messages)"},
+    "$postgresql_read_reorder_max_distance_label": {"en": "Minimum reorder window (messages)"},
+    "$postgresql_read_reorder_max_messages_label": {"en": "Maximum reorder window (messages)"},
     "$postgresql_read_reorder_timeout_label": {"en": "Reorder timeout (ms)"},
     "$postgresql_read_idle_poll_interval_label": {"en": "Idle poll interval (ms)"},
     "$postgresql_checkpoint_label": {"en": "Progress checkpoints"},
@@ -74,61 +74,24 @@
         "en": "Initialize the default schema for the database",
         "zh": "初始化数据库的默认架构"
     },
-    "$mysql_insert_message_sql_label": {
-        "en": "MySQL Insert Message SQL",
-        "zh": "MySQL 插入消息 SQL"
+    "$mysql_async_batched_desc": {
+        "en": "Acknowledge QoS 1/2 publishes after buffer admission, before MySQL commits them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
     },
-    "$mysql_insert_message_sql_desc": {
-        "en": "SQL statement for inserting messages",
-        "zh": "用于插入消息的 SQL 语句"
+    "$mysql_host_label": {
+        "en": "MySQL Host",
+        "zh": "MySQL 主机"
     },
-    "$mysql_delete_message_sql_label": {
-        "en": "MySQL Delete Message SQL",
-        "zh": "MySQL 删除消息 SQL"
+    "$mysql_host_desc": {
+        "en": "MySQL server host name or IP address",
+        "zh": "MySQL 服务器主机名或 IP 地址"
     },
-    "$mysql_delete_message_sql_desc": {
-        "en": "SQL statement for deleting messages",
-        "zh": "用于删除消息的 SQL 语句"
+    "$mysql_port_label": {
+        "en": "MySQL Port",
+        "zh": "MySQL 端口"
     },
-    "$mysql_select_message_sql_label": {
-        "en": "MySQL Select Message SQL",
-        "zh": "MySQL 查询消息 SQL"
-    },
-    "$mysql_select_message_sql_desc": {
-        "en": "SQL statement for retrieving messages",
-        "zh": "用于检索消息的 SQL 语句"
-    },
-    "$mysql_insert_subscription_sql_label": {
-        "en": "MySQL Insert Subscription SQL",
-        "zh": "MySQL 插入订阅 SQL"
-    },
-    "$mysql_insert_subscription_sql_desc": {
-        "en": "SQL statement for inserting subscriptions",
-        "zh": "用于插入订阅的 SQL 语句"
-    },
-    "$mysql_select_subscriptions_sql_label": {
-        "en": "MySQL Select Subscriptions SQL",
-        "zh": "MySQL 查询订阅 SQL"
-    },
-    "$mysql_select_subscriptions_sql_desc": {
-        "en": "SQL statement for retrieving subscriptions",
-        "zh": "用于检索订阅的 SQL 语句"
-    },
-    "$mysql_delete_subscription_sql_label": {
-        "en": "MySQL Delete Subscription SQL",
-        "zh": "MySQL 删除订阅 SQL"
-    },
-    "$mysql_delete_subscription_sql_desc": {
-        "en": "SQL statement for deleting subscriptions",
-        "zh": "用于删除订阅的 SQL 语句"
-    },
-    "$mysql_server_label": {
-        "en": "MySQL Server",
-        "zh": "MySQL 服务器"
-    },
-    "$mysql_server_desc": {
-        "en": "MySQL server addresses",
-        "zh": "MySQL 服务器地址"
+    "$mysql_port_desc": {
+        "en": "MySQL server port",
+        "zh": "MySQL 服务器端口"
     },
     "$mysql_database_label": {
         "en": "MySQL Database",
@@ -137,14 +100,6 @@
     "$mysql_database_desc": {
         "en": "MySQL Database",
         "zh": "MySQL 数据库"
-    },
-    "$mysql_pool_size_label": {
-        "en": "MySQL Pool Size",
-        "zh": "MySQL 连接池大小"
-    },
-    "$mysql_pool_size_desc": {
-        "en": "MySQL connection pool size",
-        "zh": "MySQL 连接池大小"
     },
     "$mysql_username_label": {
         "en": "MySQL Username",
@@ -161,22 +116,6 @@
     "$mysql_password_desc": {
         "en": "MySQL Password",
         "zh": "MySQL 密码"
-    },
-    "$mysql_batch_size_label": {
-        "en": "MySQL Batch Size",
-        "zh": "MySQL 批量大小"
-    },
-    "$mysql_batch_size_desc": {
-        "en": "Number of messages to batch before writing",
-        "zh": "写入前批量处理的消息数量"
-    },
-    "$mysql_batch_time_label": {
-        "en": "MySQL Batch Time (ms)",
-        "zh": "MySQL 批量时间 (ms)"
-    },
-    "$mysql_batch_time_desc": {
-        "en": "Maximum time in milliseconds to wait before writing a batch",
-        "zh": "写入批量数据前等待的最大时间（毫秒）"
     },
     "$mysql_query_mode_label": {
         "en": "MySQL Query Mode",
@@ -215,8 +154,8 @@
         "zh": "MySQL SSL CA 证书文件"
     },
     "$mysql_ssl_cacertfile_desc": {
-        "en": "Path to SSL CA certificate file",
-        "zh": "SSL CA 证书文件路径"
+        "en": "Path to SSL CA certificate file. When empty, the CA certificates of the EMQX setting node.trusted_certs are used.",
+        "zh": "SSL CA 证书文件路径。为空时使用 EMQX 配置 node.trusted_certs 中的 CA 证书。"
     },
     "$mysql_ssl_certfile_label": {
         "en": "MySQL SSL Cert File",
@@ -313,64 +252,11 @@
         "zh": "要持久化的主题"
     },
     "$redis_topics_desc": {
-        "en": "Topic filters for topics to persist, separated by commas",
-        "zh": "要持久化的主题过滤器，用逗号分隔"
+        "en": "Topic filters of the QoS 1/2 messages to store",
+        "zh": "要存储的 QoS 1/2 消息的主题过滤器"
     },
-    "$redis_pool_size_label": {
-        "en": "Redis Pool Size",
-        "zh": "Redis 连接池大小"
-    },
-    "$redis_pool_size_desc": {
-        "en": "Redis connection pool size",
-        "zh": "Redis 连接池大小"
-    },
-    "$redis_message_key_prefix_label": {
-        "en": "Redis Message Key Prefix",
-        "zh": "Redis 消息键前缀"
-    },
-    "$redis_message_key_prefix_desc": {
-        "en": "Prefix for message keys in Redis",
-        "zh": "Redis 中消息键的前缀"
-    },
-    "$redis_subscription_key_prefix_label": {
-        "en": "Redis Subscription Key Prefix",
-        "zh": "Redis 订阅键前缀"
-    },
-    "$redis_subscription_key_prefix_desc": {
-        "en": "Prefix for subscription keys in Redis",
-        "zh": "Redis 中订阅键的前缀"
-    },
-    "$redis_message_ttl_label": {
-        "en": "Redis Message TTL",
-        "zh": "Redis 消息存活时间"
-    },
-    "$redis_message_ttl_desc": {
-        "en": "Time to live for messages in seconds",
-        "zh": "消息的存活时间（秒）"
-    },
-    "$redis_batch_size_label": {
-        "en": "Redis Batch Size",
-        "zh": "Redis 批量大小"
-    },
-    "$redis_batch_size_desc": {
-        "en": "Number of messages to batch before writing",
-        "zh": "写入前批量处理的消息数量"
-    },
-    "$redis_batch_time_label": {
-        "en": "Redis Batch Time",
-        "zh": "Redis 批量时间"
-    },
-    "$redis_batch_time_desc": {
-        "en": "Maximum time in milliseconds to wait before writing a batch",
-        "zh": "写入批量数据前等待的最大时间（毫秒）"
-    },
-    "$redis_query_mode_label": {
-        "en": "Redis Query Mode",
-        "zh": "Redis 查询模式"
-    },
-    "$redis_query_mode_desc": {
-        "en": "Query mode (Sync/Async)",
-        "zh": "查询模式 (同步/异步)"
+    "$redis_async_batched_desc": {
+        "en": "Acknowledge QoS 1/2 publishes after buffer admission, before Redis stores them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
     },
     "$redis_ssl_enable_label": {
         "en": "Redis SSL Enable",
@@ -401,8 +287,8 @@
         "zh": "Redis SSL CA 证书"
     },
     "$redis_ssl_cacertfile_desc": {
-        "en": "Path to SSL CA certificate file",
-        "zh": "SSL CA 证书文件路径"
+        "en": "Path to SSL CA certificate file. When empty, the CA certificates of the EMQX setting node.trusted_certs are used.",
+        "zh": "SSL CA 证书文件路径。为空时使用 EMQX 配置 node.trusted_certs 中的 CA 证书。"
     },
     "$redis_ssl_certfile_label": {
         "en": "Redis SSL Certificate",

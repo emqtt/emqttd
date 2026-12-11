@@ -10,14 +10,12 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/asserts.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 
 -define(MYSQL_HOST, "mysql").
 -define(MYSQL_PORT, 3306).
 -define(MYSQL_TLS_HOST, "mysql-tls").
 -define(MYSQL_TLS_PORT, 3306).
--define(MYSQL_DATABASE, "mqtt").
--define(MYSQL_USERNAME, "root").
--define(MYSQL_PASSWORD, "public").
 
 -define(REDIS_HOST, "redis").
 -define(REDIS_PORT, 6379).
@@ -35,18 +33,22 @@
 all() ->
     [
         {group, mysql_tcp},
+        {group, mariadb_tcp},
         {group, mysql_ssl},
         {group, redis_tcp},
         {group, redis_ssl},
         {group, redis_sentinel},
         {group, redis_cluster},
         {group, mysql_cleanup},
-        {group, redis_cleanup}
+        {group, mariadb_cleanup},
+        {group, redis_cleanup},
+        {group, redis_lifecycle},
+        {group, redis_tls_verify}
     ].
 
 groups() ->
     emqx_common_test_helpers:nested_groups([
-        [redis_sentinel, redis_cluster, redis_tcp, redis_ssl, mysql_tcp, mysql_ssl],
+        [redis_sentinel, redis_cluster, redis_tcp, redis_ssl, mysql_tcp, mysql_ssl, mariadb_tcp],
         [buffered, unbuffered],
         [
             t_different_subscribers,
@@ -57,12 +59,16 @@ groups() ->
     ]) ++
         [
             {mysql_cleanup, [], [t_mysql_table_cleanup]},
-            {redis_cleanup, [], [t_redis_table_cleanup]}
+            {mariadb_cleanup, [], [t_mysql_table_cleanup]},
+            {redis_cleanup, [], [t_redis_table_cleanup]},
+            {redis_lifecycle, [], [t_redis_lifecycle, t_redis_replacement_guard]},
+            {redis_tls_verify, [], [t_redis_server_name_auto, t_redis_trusted_certs]}
         ].
 
 init_per_suite(Config) ->
     ok = wait_for_tcp_servers([
         {?MYSQL_HOST, ?MYSQL_PORT},
+        {"mariadb", ?MYSQL_PORT},
         {?MYSQL_TLS_HOST, ?MYSQL_TLS_PORT},
         {?REDIS_HOST, ?REDIS_PORT},
         {?REDIS_TLS_HOST, ?REDIS_TLS_PORT},
@@ -91,10 +97,29 @@ end_per_suite(Config) ->
 
 init_per_group(mysql_tcp, Config) ->
     set_backend(mysql_tcp, Config);
+init_per_group(mariadb_tcp, Config) ->
+    set_backend(mariadb_tcp, Config);
 init_per_group(mysql_ssl, Config) ->
     set_backend(mysql_ssl, Config);
-init_per_group(mysql_cleanup, Config) ->
-    set_backend(mysql_tcp, Config);
+init_per_group(Group, Config) when
+    Group =:= mysql_cleanup; Group =:= mariadb_cleanup; Group =:= redis_cleanup
+->
+    Server =
+        case Group of
+            mysql_cleanup -> mysql_tcp;
+            mariadb_cleanup -> mariadb_tcp;
+            redis_cleanup -> redis_tcp
+        end,
+    Config0 = set_backend(Server, Config),
+    Name = atom_to_binary(?config(backend, Config0)),
+    PluginConfig0 = ?config(plugin_config, Config0),
+    PluginConfig1 = emqx_utils_maps:deep_put(
+        [Name, <<"new_subscription_start">>], PluginConfig0, <<"latest">>
+    ),
+    PluginConfig = emqx_utils_maps:deep_put(
+        [Name, <<"retention">>, <<"interval">>], PluginConfig1, 50
+    ),
+    ?set_config(plugin_config, PluginConfig, Config0);
 init_per_group(redis_tcp, Config) ->
     set_backend(redis_tcp, Config);
 init_per_group(redis_ssl, Config) ->
@@ -103,8 +128,10 @@ init_per_group(redis_sentinel, Config) ->
     set_backend(redis_sentinel, Config);
 init_per_group(redis_cluster, Config) ->
     set_backend(redis_cluster, Config);
-init_per_group(redis_cleanup, Config) ->
+init_per_group(redis_lifecycle, Config) ->
     set_backend(redis_tcp, Config);
+init_per_group(redis_tls_verify, Config) ->
+    set_backend(redis_ssl, Config);
 init_per_group(buffered, Config) ->
     set_batch_size(10, Config);
 init_per_group(unbuffered, Config) ->
@@ -123,8 +150,10 @@ init_per_testcase(_Case, Config) ->
 
 end_per_testcase(_Case, Config) ->
     PluginConfig = ?config(plugin_config, Config),
-    ok = emqx_offline_messages:on_config_changed(PluginConfig, empty_plugin_config()).
+    ok = emqx_offline_messages:on_config_changed(PluginConfig, empty_plugin_config()),
+    emqx_common_test_helpers:call_janitor().
 
+-doc "Replay stored history to every new subscriber, also after another one acknowledged it.".
 t_different_subscribers(_Config) ->
     Topic = unique_topic(),
     Payload = unique_payload(),
@@ -142,9 +171,123 @@ t_different_subscribers(_Config) ->
 
     ClientSub1 = emqtt_connect(),
     {ok, _, [1]} = emqtt:subscribe(ClientSub1, Topic, 1),
-    ?assertNotReceive({publish, #{payload := Payload}}, 1000),
+    ?assertReceive({publish, #{payload := Payload}}, 1000),
     ok = emqtt:stop(ClientSub1).
 
+-doc "Verify a single Redis server by the host name in `servers` with `server_name_indication = auto`.".
+t_redis_server_name_auto(Config) ->
+    %% The certificate of the test server names the host `redis-tls`, not its address.
+    Base = ?config(plugin_config, Config),
+    Auto = lists:foldl(
+        fun({Key, Value}, Acc) ->
+            emqx_utils_maps:deep_put([<<"redis">>, <<"ssl">>, Key], Acc, Value)
+        end,
+        Base,
+        [{<<"verify">>, <<"verify_peer">>}, {<<"server_name_indication">>, <<"auto">>}]
+    ),
+    ok = emqx_offline_messages:on_config_changed(Base, Auto),
+    ?retry(200, 20, ?assertEqual(ok, redis_health())),
+    Topic = unique_topic(),
+    Pub = emqtt_connect(),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"stored">>, 1),
+    Sub = emqtt_connect(),
+    {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
+    ?assertReceive({publish, #{payload := <<"stored">>}}, 1000),
+    ok = emqtt:stop(Sub),
+    ok = emqtt:stop(Pub),
+    ok = emqx_offline_messages:on_config_changed(Auto, Base).
+
+-doc "Verify the Redis server with `node.trusted_certs` when the backend has no `cacertfile`.".
+t_redis_trusted_certs(Config) ->
+    %% Verify the server certificate and host name, and name no CA. The explicit server name
+    %% keeps the host name check independent of how the connection resolves the host.
+    Base = ?config(plugin_config, Config),
+    NoCA = lists:foldl(
+        fun({Key, Value}, Acc) ->
+            emqx_utils_maps:deep_put([<<"redis">>, <<"ssl">>, Key], Acc, Value)
+        end,
+        Base,
+        [
+            {<<"verify">>, <<"verify_peer">>},
+            {<<"server_name_indication">>, <<"redis-tls">>},
+            {<<"cacertfile">>, <<>>}
+        ]
+    ),
+    Saved = application:get_env(emqx, trusted_certs_path),
+    emqx_common_test_helpers:on_exit(fun() -> restore_trusted_certs(Saved) end),
+    %% The default trusted certificates do not include the CA of the test server.
+    _ = emqx_offline_messages:on_config_changed(Base, NoCA),
+    ?retry(200, 20, ?assertMatch({error, _}, redis_health())),
+    %% Trust the test CA through the node setting and restart the backend.
+    ok = application:set_env(emqx, trusted_certs_path, compose_cert("cacert.pem")),
+    _ = emqx_offline_messages:on_config_changed(NoCA, empty_plugin_config()),
+    ok = emqx_offline_messages:on_config_changed(empty_plugin_config(), NoCA),
+    ?retry(200, 20, ?assertEqual(ok, redis_health())),
+    Topic = unique_topic(),
+    Pub = emqtt_connect(),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"stored">>, 1),
+    Sub = emqtt_connect(),
+    {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
+    ?assertReceive({publish, #{payload := <<"stored">>}}, 1000),
+    ok = emqtt:stop(Sub),
+    ok = emqtt:stop(Pub),
+    ok = emqx_offline_messages:on_config_changed(NoCA, Base).
+
+-doc "Keep Redis in the common config lifecycle across unchanged, updated and disabled configs.".
+t_redis_lifecycle(Config) ->
+    Old = ?config(plugin_config, Config),
+    Parsed = emqx_omp:config(redis),
+    ?assertMatch(#{backend_id := redis}, Parsed),
+    ?assertEqual([Parsed], emqx_omp:configs()),
+    ok = emqx_offline_messages:on_config_changed(Old, Old),
+    ?assertEqual(Parsed, emqx_omp:config(redis)),
+    New = emqx_utils_maps:deep_put([<<"redis">>, <<"topics">>], Old, [<<"changed/#">>]),
+    ok = emqx_offline_messages:on_config_changed(Old, New),
+    ?assertMatch(#{topics := [<<"changed/#">>]}, emqx_omp:config(redis)),
+    Pub = emqtt_connect(),
+    {ok, _} = emqtt:publish(Pub, <<"changed/topic">>, <<"stored">>, 1),
+    Sub = emqtt_connect(),
+    {ok, _, [1]} = emqtt:subscribe(Sub, <<"changed/topic">>, 1),
+    ?assertReceive({publish, #{payload := <<"stored">>}}, 1000),
+    ok = emqtt:stop(Sub),
+    ok = emqtt:stop(Pub),
+    ok = emqx_offline_messages:on_config_changed(New, empty_plugin_config()),
+    ?assertEqual(undefined, emqx_omp:config(redis)).
+
+-doc "Reject managed Redis publishes while its runtime is stopped or fails to restart.".
+t_redis_replacement_guard(_Config) ->
+    Parsed = emqx_omp:config(redis),
+    Updates = [{redis, Parsed}],
+    Topic = unique_topic(),
+    Msg = emqx_message:make(<<"p">>, 1, Topic, <<"guarded">>),
+    PublishOpts = #{hook_prohibition_as_error => true},
+    ok = emqx_omp:stop_changes(Updates),
+    try
+        ?assertMatch({error, blocked, _}, emqx_broker:publish2(Msg, PublishOpts)),
+        Pub = emqtt_connect(),
+        try
+            ?assertMatch(
+                {ok, #{reason_code := ?RC_IMPLEMENTATION_SPECIFIC_ERROR}},
+                emqtt:publish(Pub, Topic, <<"guarded">>, 1)
+            ),
+            ?assertEqual(pong, emqtt:ping(Pub))
+        after
+            emqtt:stop(Pub)
+        end,
+        %% The Redis client fails to start, so the runtime does not start.
+        ok = meck:new(emqx_omp_redis_backend, [passthrough, no_link]),
+        ok = meck:expect(emqx_omp_redis_backend, child_specs, fun(_) ->
+            [#{id => redis_client, start => {erlang, error, [unavailable]}}]
+        end),
+        ?assertMatch([{redis, {error, _}}], emqx_omp:start_changes(Updates)),
+        ?assertMatch({error, blocked, _}, emqx_broker:publish2(Msg, PublishOpts))
+    after
+        meck:unload(emqx_omp_redis_backend),
+        [{redis, ok}] = emqx_omp:start_changes(Updates)
+    end,
+    ?assertMatch({ok, _, _}, emqx_broker:publish2(Msg)).
+
+-doc "Deliver a stored message after a reconnect once, and keep delivering new messages to the restored subscription.".
 t_subscription_persistence(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -174,6 +317,7 @@ t_subscription_persistence(_Config) ->
     ok = emqtt:stop(ClientPub),
     ok = emqtt:stop(ClientSub2).
 
+-doc "Deliver a stored message only once to a subscription restored on connect.".
 t_restored_subscription_replay_is_not_duplicated(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -194,6 +338,7 @@ t_restored_subscription_replay_is_not_duplicated(_Config) ->
     ok = emqtt:stop(ClientPub),
     ok = emqtt:stop(ClientSub1).
 
+-doc "Replay 200 stored messages to a new subscriber exactly once and in publish order.".
 t_message_order(_Config) ->
     Topic = unique_topic(),
     ClientPub = emqtt_connect(),
@@ -217,6 +362,7 @@ t_message_order(_Config) ->
     InvalidOrder = lists:filter(fun({A, B}) -> A =/= B end, lists:zip(Expected, Messages)),
     ?assertEqual([], InvalidOrder, "Messages were received in the wrong order").
 
+-doc "Delete consumed MySQL history in latest mode and remove an explicit subscription.".
 t_mysql_table_cleanup(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -238,9 +384,18 @@ t_mysql_table_cleanup(_Config) ->
     ok = emqtt:stop(ClientSub1),
     ct:sleep(500),
 
-    ?assertEqual([#{<<"COUNT(*)">> => 0}], mysql_query(<<"SELECT COUNT(*) FROM mqtt_msg">>)),
-    ?assertEqual([#{<<"COUNT(*)">> => 0}], mysql_query(<<"SELECT COUNT(*) FROM mqtt_sub">>)).
+    ?retry(
+        20,
+        100,
+        ?assertEqual(
+            [#{<<"COUNT(*)">> => 0}], mysql_query(<<"SELECT COUNT(*) FROM mqtt_omp_message">>)
+        )
+    ),
+    ?assertEqual(
+        [#{<<"COUNT(*)">> => 0}], mysql_query(<<"SELECT COUNT(*) FROM mqtt_omp_subscription">>)
+    ).
 
+-doc "Delete consumed Redis history in latest mode, the unused topic and the client index.".
 t_redis_table_cleanup(_Config) ->
     ClientId = unique_clientid(),
     Topic = unique_topic(),
@@ -263,14 +418,19 @@ t_redis_table_cleanup(_Config) ->
     ct:sleep(500),
 
     {ok, Pid} = redis_client(),
-    ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"mqtt:msg:*">>])),
-    ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"mqtt:sub:*">>])).
+    ?retry(20, 100, ?assertEqual({ok, []}, eredis:q(Pid, [<<"KEYS">>, <<"omp:*">>]))),
+    ok = eredis:stop(Pid).
 
-set_backend(mysql_tcp, Config) ->
+set_backend(Server, Config) when Server =:= mysql_tcp; Server =:= mariadb_tcp ->
+    Host =
+        case Server of
+            mysql_tcp -> <<"mysql">>;
+            mariadb_tcp -> <<"mariadb">>
+        end,
     PluginConfig0 = ?config(plugin_config, Config),
     PluginConfig1 = emqx_utils_maps:deep_put([<<"mysql">>, <<"enable">>], PluginConfig0, true),
     PluginConfig2 = emqx_utils_maps:deep_put(
-        [<<"mysql">>, <<"server">>], PluginConfig1, <<"mysql:3306">>
+        [<<"mysql">>, <<"host">>], PluginConfig1, Host
     ),
     PluginConfig3 = emqx_utils_maps:deep_put(
         [<<"mysql">>, <<"ssl">>, <<"enable">>], PluginConfig2, false
@@ -280,7 +440,7 @@ set_backend(mysql_ssl, Config) ->
     PluginConfig0 = ?config(plugin_config, Config),
     PluginConfig1 = emqx_utils_maps:deep_put([<<"mysql">>, <<"enable">>], PluginConfig0, true),
     PluginConfig2 = emqx_utils_maps:deep_put(
-        [<<"mysql">>, <<"server">>], PluginConfig1, <<"mysql-tls:3306">>
+        [<<"mysql">>, <<"host">>], PluginConfig1, <<"mysql-tls">>
     ),
     PluginConfig3 = set_ssl_enabled([<<"mysql">>], PluginConfig2),
     [{backend, mysql} | ?set_config(plugin_config, PluginConfig3, Config)];
@@ -355,34 +515,46 @@ set_ssl_enabled(Path, Config0) ->
 
 set_redis_ssl_enabled(Config0) ->
     Config1 = set_ssl_enabled([<<"redis">>], Config0),
-    %% The set the docker-compose TLS services use, generated by
-    %% `scripts/ct/gen-compose-certs.sh' before the services start.
-    CertsDir = filename:join([
-        emqx_common_test_helpers:proj_root(), ".ci", "docker-compose-file", "certs"
-    ]),
     Config2 = emqx_utils_maps:deep_put(
-        [<<"redis">>, <<"ssl">>, <<"cacertfile">>], Config1, filename:join(CertsDir, "cacert.pem")
+        [<<"redis">>, <<"ssl">>, <<"cacertfile">>], Config1, compose_cert("cacert.pem")
     ),
     Config3 = emqx_utils_maps:deep_put(
-        [<<"redis">>, <<"ssl">>, <<"certfile">>],
-        Config2,
-        filename:join(CertsDir, "client-cert.pem")
+        [<<"redis">>, <<"ssl">>, <<"certfile">>], Config2, compose_cert("client-cert.pem")
     ),
     emqx_utils_maps:deep_put(
-        [<<"redis">>, <<"ssl">>, <<"keyfile">>], Config3, filename:join(CertsDir, "client-key.pem")
+        [<<"redis">>, <<"ssl">>, <<"keyfile">>], Config3, compose_cert("client-key.pem")
     ).
 
+%% A file of the set that the docker-compose TLS services use, generated by
+%% `scripts/ct/gen-compose-certs.sh' before the services start.
+compose_cert(Name) ->
+    filename:join([
+        emqx_common_test_helpers:proj_root(), ".ci", "docker-compose-file", "certs", Name
+    ]).
+
+redis_health() ->
+    emqx_omp:on_health_check(redis, #{<<"enable">> => true}).
+
+restore_trusted_certs({ok, Path}) ->
+    application:set_env(emqx, trusted_certs_path, Path);
+restore_trusted_certs(undefined) ->
+    application:unset_env(emqx, trusted_certs_path).
+
 set_batch_size(BatchSize, Config) ->
-    Backend = ?config(backend, Config),
+    Name = atom_to_binary(?config(backend, Config)),
     PluginConfig0 = ?config(plugin_config, Config),
+    PluginConfig1 = emqx_utils_maps:deep_put(
+        [Name, <<"async_batched">>], PluginConfig0, BatchSize > 1
+    ),
     PluginConfig = emqx_utils_maps:deep_put(
-        [atom_to_binary(Backend), <<"batch_size">>], PluginConfig0, BatchSize
+        [Name, <<"writer">>, <<"flush_max_messages">>], PluginConfig1, BatchSize
     ),
     ?set_config(plugin_config, PluginConfig, Config).
 
 cleanup_backend(mysql) ->
-    ok = mysql_query_ok(<<"DELETE FROM mqtt_msg">>),
-    ok = mysql_query_ok(<<"DELETE FROM mqtt_sub">>);
+    ok = mysql_query_ok(<<"DELETE FROM mqtt_omp_message">>),
+    ok = mysql_query_ok(<<"DELETE FROM mqtt_omp_subscription">>),
+    ok = mysql_query_ok(<<"DELETE FROM mqtt_omp_topic">>);
 cleanup_backend(redis) ->
     {ok, Pid} = redis_client(),
     try
@@ -405,31 +577,15 @@ plugin_config() ->
             <<"enable">> => false,
             <<"ssl">> => DefaultSSLConfig#{<<"server_name_indication">> => <<"mysql-server">>},
             <<"topics">> => [<<"t/#">>],
-            <<"server">> => <<"mysql:3306">>,
+            <<"host">> => <<"mysql">>,
             <<"username">> => <<"root">>,
             <<"password">> => <<"public">>,
-            <<"pool_size">> => 8,
+            <<"message_publish_pool_size">> => 2,
+            <<"message_read_pool_size">> => 2,
+            <<"subscription_meta_pool_size">> => 2,
             <<"database">> => <<"mqtt">>,
             <<"init_default_schema">> => true,
-            <<"select_message_sql">> => <<"select * from mqtt_msg where topic = ${topic}">>,
-            <<"delete_message_sql">> => <<"delete from mqtt_msg where msgid = ${id}">>,
-            <<"insert_message_sql">> => <<
-                "insert into mqtt_msg(msgid, sender, topic, qos, retain, payload, arrived) "
-                "values(${id}, ${from}, ${topic}, ${qos}, ${flags.retain}, "
-                "${payload}, FROM_UNIXTIME(${timestamp}/1000))"
-            >>,
-            <<"insert_subscription_sql">> => <<
-                "insert into mqtt_sub(clientid, topic, qos) "
-                "values(${clientid}, ${topic}, ${qos}) on duplicate key update qos = ${qos}"
-            >>,
-            <<"select_subscriptions_sql">> => <<
-                "select topic, qos from mqtt_sub where clientid = ${clientid}"
-            >>,
-            <<"delete_subscription_sql">> => <<
-                "delete from mqtt_sub where clientid = ${clientid} and topic = ${topic}"
-            >>,
-            <<"batch_size">> => 1,
-            <<"batch_time">> => 50
+            <<"checkpoint">> => #{<<"interval">> => 50, <<"max_pending">> => 1}
         },
         <<"redis">> => #{
             <<"enable">> => false,
@@ -438,17 +594,15 @@ plugin_config() ->
             <<"topics">> => [<<"t/#">>],
             <<"redis_type">> => <<"single">>,
             <<"sentinel">> => <<>>,
-            <<"pool_size">> => 8,
             <<"username">> => <<>>,
             <<"password">> => <<"public">>,
             <<"sentinel_username">> => <<>>,
             <<"sentinel_password">> => <<>>,
             <<"database">> => 0,
-            <<"message_key_prefix">> => <<"mqtt:msg">>,
-            <<"subscription_key_prefix">> => <<"mqtt:sub">>,
-            <<"message_ttl">> => 7200,
-            <<"batch_size">> => 1,
-            <<"batch_time">> => 50
+            <<"message_publish_pool_size">> => 2,
+            <<"message_read_pool_size">> => 2,
+            <<"subscription_meta_pool_size">> => 2,
+            <<"checkpoint">> => #{<<"interval">> => 50, <<"max_pending">> => 1}
         }
     }.
 
@@ -515,14 +669,7 @@ mysql_query_raw(Query) ->
     end.
 
 mysql_client() ->
-    Opts = [
-        {host, ?MYSQL_HOST},
-        {port, ?MYSQL_PORT},
-        {user, ?MYSQL_USERNAME},
-        {password, ?MYSQL_PASSWORD},
-        {database, ?MYSQL_DATABASE}
-    ],
-    {ok, Pid} = mysql:start_link(Opts),
+    {ok, Pid} = emqx_omp_store:connect(emqx_omp:config(mysql)),
     Pid.
 
 redis_client() ->
