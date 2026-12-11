@@ -25,6 +25,8 @@ config. API code should use the raw CRUD functions so responses preserve the
 same external shape that was submitted by users.
 """.
 
+-include_lib("emqx/include/logger.hrl").
+
 -export([
     init_config/0,
     update_config/2,
@@ -72,6 +74,11 @@ same external shape that was submitted by users.
 -define(CONNECTION_ID, <<"id">>).
 -define(PIPELINES, <<"pipelines">>).
 -define(PIPELINE_ID, <<"pipeline_id">>).
+-define(ID_SECTIONS, [
+    {?TOOLS, duplicate_tools},
+    {?CONNECTIONS, duplicate_connections},
+    {?PIPELINES, duplicate_pipelines}
+]).
 -define(DEFAULT_PIPELINE_KEY_EXPRESSION, <<"message.topic">>).
 -define(HEADERS, <<"headers">>).
 -define(HEADER_NAME, <<"name">>).
@@ -101,11 +108,12 @@ init_config() ->
 
 -spec update_config(raw_config(), raw_config()) -> ok | {error, term()}.
 update_config(_OldConfig, NewConfig) ->
-    case parse_config(NewConfig) of
-        {ok, Parsed} ->
-            cache_config(Parsed);
-        {error, _} = Error ->
-            Error
+    Config = plain_config(NewConfig),
+    maybe
+        ok ?= validate_unique_ids(Config),
+        ok ?= validate_llm_tool_names(Config),
+        {ok, Parsed} ?= parse_config(Config),
+        cache_config(Parsed)
     end.
 
 -spec parsed_config() -> map().
@@ -426,10 +434,86 @@ normalize_config_for_storage(Config0) ->
     end.
 
 validate_config(Config) ->
-    case validate_tools(Config) of
-        ok -> validate_config_schemas_and_refs(Config);
-        {error, _} = Error -> Error
+    maybe
+        ok ?= validate_unique_ids(Config),
+        ok ?= validate_llm_tool_names(Config),
+        ok ?= validate_tools(Config),
+        validate_config_schemas_and_refs(Config)
     end.
+
+%% The LLM selects a tool by name, so the tools of one LLM step need distinct names.
+validate_llm_tool_names(Config) ->
+    Errors = [
+        {duplicate_llm_tool_names, PipelineId, StepId, Names}
+     || Pipeline <- entries(Config, ?PIPELINES),
+        #{?PIPELINE_ID := PipelineId, <<"steps">> := Steps} <- [unwrap_union(Pipeline)],
+        Step <- Steps,
+        #{?TOOL_TYPE := <<"llm_loop">>, <<"id">> := StepId, <<"tools">> := Tools} <- [
+            unwrap_union(Step)
+        ],
+        Names <- [emqx_agent_pipeline:duplicate_llm_tool_names(Tools)],
+        Names =/= []
+    ],
+    case Errors of
+        [] -> ok;
+        [Error | _] -> {error, Error}
+    end.
+
+%% Every section must have unique entry IDs: the CRUD functions match entries by ID.
+validate_unique_ids(Config) ->
+    validate_unique_ids(Config, ?ID_SECTIONS).
+
+validate_unique_ids(_Config, []) ->
+    ok;
+validate_unique_ids(Config, [{Section, Error} | Rest]) ->
+    Keys = [entry_key(Section, Entry) || Entry <- entries(Config, Section)],
+    case Keys -- lists:usort(Keys) of
+        [] -> validate_unique_ids(Config, Rest);
+        Duplicates -> {error, {Error, lists:usort(Duplicates)}}
+    end.
+
+%% A config stored before IDs were checked can repeat an ID. Keep the first entry
+%% with each ID, the entry that the CRUD functions return, and drop the others.
+drop_duplicate_entries(Config) ->
+    lists:foldl(
+        fun({Section, _Error}, Acc) -> drop_duplicate_entries(Section, Acc) end,
+        Config,
+        ?ID_SECTIONS
+    ).
+
+drop_duplicate_entries(Section, Config) ->
+    {Kept, _Seen} = lists:foldl(
+        fun(Entry, {Acc, Seen}) ->
+            Key = entry_key(Section, Entry),
+            case Seen of
+                #{Key := _} ->
+                    ?SLOG(warning, #{
+                        msg => "agent_config_duplicate_entry_ignored", section => Section, id => Key
+                    }),
+                    {Acc, Seen};
+                #{} ->
+                    {[Entry | Acc], Seen#{Key => true}}
+            end
+        end,
+        {[], #{}},
+        entries(Config, Section)
+    ),
+    Config#{Section => lists:reverse(Kept)}.
+
+entry_key(?TOOLS, Entry) ->
+    #{?TOOL_TYPE := Type, ?TOOL_ID := Id} = unwrap_union(Entry),
+    <<Type/binary, "@", Id/binary>>;
+entry_key(?CONNECTIONS, Entry) ->
+    #{?CONNECTION_ID := Id} = unwrap_union(Entry),
+    Id;
+entry_key(?PIPELINES, Entry) ->
+    #{?PIPELINE_ID := Id} = unwrap_union(Entry),
+    Id.
+
+plain_config({avro_value, _Type, Value}) ->
+    avro_to_plain(Value);
+plain_config(Config) ->
+    Config.
 
 validate_config_schemas_and_refs(Config) ->
     case validate_oai_schemas(Config) of
@@ -621,7 +705,7 @@ parse_config(Config) when is_map(Config) ->
     case validate_pipelines(maps:get(?PIPELINES, Config, [])) of
         ok ->
             case validate_pipeline_tool_refs(Config) of
-                ok -> {ok, normalize_config(Config)};
+                ok -> {ok, normalize_config(drop_duplicate_entries(Config))};
                 {error, _} = Error -> Error
             end;
         {error, _} = Error ->

@@ -90,7 +90,17 @@
           <div class="field">
             <label>Topic Prefix</label>
             <input id="tool-request-prefix" type="text" placeholder="devices/room1/">
-            <div class="hint">Request is published to this prefix + the agent-supplied topic suffix. Responses arrive on a unique temporary topic set via the MQTT 5 Response-Topic property.</div>
+            <div class="hint">Request is published to this prefix + the agent-supplied topic suffix. The MQTT 5 Response-Topic property tells the responder where to reply.</div>
+          </div>
+          <div class="field">
+            <label for="tool-request-response-scope">Response topic scope (optional)</label>
+            <div style="display:flex;align-items:center">
+              <code>$cap/mqtt_response/</code>
+              <input id="tool-request-response-scope" type="text" placeholder="foo/bar" aria-describedby="tool-request-response-hint tool-request-response-error">
+              <code>/&lt;nonce&gt;</code>
+            </div>
+            <div class="hint" id="tool-request-response-hint">Responder publish ACL: <code id="tool-request-response-acl">$cap/mqtt_response/+</code></div>
+            <div class="msg err" id="tool-request-response-error" role="alert"></div>
           </div>
           <div class="field">
             <label>Request payload schema</label>

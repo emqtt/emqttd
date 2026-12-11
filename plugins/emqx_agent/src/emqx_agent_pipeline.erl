@@ -53,7 +53,7 @@ AI provider
 -include("emqx_agent_pipeline.hrl").
 
 %% Public API
--export([start_link/2, match_triggers/1]).
+-export([start_link/2, match_triggers/1, duplicate_llm_tool_names/1]).
 
 %% gen_statem callbacks
 -export([callback_mode/0, init/1, handle_event/4, terminate/3]).
@@ -240,22 +240,25 @@ start_llm_loop(
     MaxTokens = maps:get(<<"max_tokens">>, Step, 2048),
     MaxTotalTokens = maps:get(<<"max_total_tokens">>, Step, 50000),
     SetResultSchema = maps:get(<<"set_result_schema">>, Step, undefined),
-    {ToolManifest0, ToolMap0} = build_tool_manifest(ToolSpecs),
-    {ToolManifest, ToolMap} = maybe_inject_set_result(ToolManifest0, ToolMap0, SetResultSchema),
     Input = emqx_agent_pipeline_ctx:resolve_map(InputSpec, Data#data.context),
-    case llm_sid(Persistent, Step, Data) of
-        {ok, Sid} ->
-            start_llm_loop_with_sid(Sid, Step, Data, #{
-                instructions => Instructions,
-                tool_manifest => ToolManifest,
-                tool_map => ToolMap,
-                input => Input,
-                max_tokens => MaxTokens,
-                max_total_tokens => MaxTotalTokens
-            });
+    maybe
+        {ok, ToolManifest0, ToolMap0} ?= build_tool_manifest(ToolSpecs),
+        {ok, Sid} ?= llm_sid(Persistent, Step, Data),
+        {ToolManifest, ToolMap} = maybe_inject_set_result(
+            ToolManifest0, ToolMap0, SetResultSchema
+        ),
+        start_llm_loop_with_sid(Sid, Step, Data, #{
+            instructions => Instructions,
+            tool_manifest => ToolManifest,
+            tool_map => ToolMap,
+            input => Input,
+            max_tokens => MaxTokens,
+            max_total_tokens => MaxTotalTokens
+        })
+    else
         {error, Reason} ->
             ?SLOG(error, #{
-                msg => "pipeline_llm_key_expression_error",
+                msg => "pipeline_llm_step_start_failed",
                 iid => Data#data.iid,
                 step => StepId,
                 reason => Reason
@@ -306,8 +309,10 @@ start_llm_loop_with_sid(
     }),
     {next_state, llm_loop, Data1}.
 
+%% Persistent IDs are `pipe-' followed by base62 text, which has no `-', so
+%% the `pipe-run-' prefix keeps nonpersistent IDs out of that namespace.
 llm_sid(false, #{<<"id">> := StepId}, #data{iid = Iid}) ->
-    {ok, <<"pipe-", (emqx_base62:encode(<<Iid/binary, 0, StepId/binary>>))/binary>>};
+    {ok, <<"pipe-run-", (emqx_base62:encode(<<Iid/binary, 0, StepId/binary>>))/binary>>};
 llm_sid(true, Step, Data) ->
     case step_key(Step, Data) of
         {ok, Key} ->
@@ -665,9 +670,26 @@ maybe_inject_set_result(Manifest, ToolMap, Schema) ->
     },
     {[Entry | Manifest], maps:put(<<"set_result">>, {<<"pipeline">>, <<"set_result">>}, ToolMap)}.
 
-%% Returns {ManifestList, ToolMap} where ManifestList is the OpenAI-format
-%% tool list and ToolMap maps sanitised tool names → {Type, ToolId}.
-build_tool_manifest(ToolSpecs) ->
+%% Returns {ok, ManifestList, ToolMap} where ManifestList is the OpenAI-format
+%% tool list and ToolMap maps sanitised tool names → {Type, ToolId}. Fails when
+%% different tool specs have the same sanitised name.
+build_tool_manifest(ToolSpecs0) ->
+    ToolSpecs = lists:uniq(ToolSpecs0),
+    case duplicate_llm_tool_names(ToolSpecs) of
+        [] ->
+            {Manifest, ToolMap} = do_build_tool_manifest(ToolSpecs),
+            {ok, Manifest, ToolMap};
+        Names ->
+            {error, {duplicate_llm_tool_names, Names}}
+    end.
+
+-doc "Return the LLM tool names that more than one distinct tool spec produces.".
+-spec duplicate_llm_tool_names([binary()]) -> [binary()].
+duplicate_llm_tool_names(ToolSpecs) ->
+    Names = [sanitize_tool_name(Spec) || Spec <- lists:uniq(ToolSpecs)],
+    lists:usort(Names -- lists:usort(Names)).
+
+do_build_tool_manifest(ToolSpecs) ->
     lists:foldl(
         fun(Spec, {ManAcc, MapAcc}) ->
             case parse_tool_spec(Spec) of
@@ -705,10 +727,9 @@ parse_tool_spec(Spec) ->
         _ -> undefined
     end.
 
-%% Replace any character outside [a-zA-Z0-9_-] with _, then truncate to 64
-%% characters (OpenAI's hard limit on function names).  Truncation preserves
-%% uniqueness within a single pipeline because the tool ID suffix is the part
-%% most likely to differ across tools.
+%% Replace any character outside [a-zA-Z0-9_-] with _, then keep the last 64
+%% characters (OpenAI's hard limit on function names). Different specs can
+%% produce the same name, see duplicate_llm_tool_names/1.
 sanitize_tool_name(Name) ->
     Sanitized = <<<<(san(C))>> || <<C>> <= Name>>,
     case byte_size(Sanitized) of
@@ -832,11 +853,14 @@ log_received(Kind, #data{iid = Iid}, Payload) ->
 %% ID generation
 %%--------------------------------------------------------------------
 
-%% IID is a slash-free identifier: must not split MQTT topic levels.
+%% Instance and request IDs appear in cluster-wide topics and frames, so they
+%% are random rather than node-local counters. They contain no `/', so they
+%% stay within one MQTT topic level.
 gen_iid(_PipelineId) ->
-    Seq = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    <<"inst-", Seq/binary>>.
+    <<"inst-", (random_id())/binary>>.
 
 gen_req_id() ->
-    Seq = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    <<"preq-", Seq/binary>>.
+    <<"preq-", (random_id())/binary>>.
+
+random_id() ->
+    binary:encode_hex(crypto:strong_rand_bytes(16), lowercase).

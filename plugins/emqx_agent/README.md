@@ -71,6 +71,30 @@ To add monitoring or tool calls to the policy above, insert these rules before i
 {allow, {username, "alerts-caller"}, subscribe, ["$cap/message__publish/alerts/response/+"]}.
 ```
 
+#### Authorize a `message__request` responder
+
+Set **Response topic scope** (`response_topic_scope`) in the tool configuration
+to choose which responders may answer. For example, `foo/bar` produces
+`$cap/mqtt_response/foo/bar/<nonce>`. Grant the responder subscribe access to
+its request topic and publish access to the matching reply topics:
+
+```erlang
+{allow, {username, "camera-a"}, subscribe, ["devices/room1/camera/a"]}.
+{allow, {username, "camera-a"}, publish, ["$cap/mqtt_response/foo/bar/+"]}.
+```
+
+Place these grants before the deny rule. The scope must consist of nonempty
+topic levels without wildcards, and no level may start or end with whitespace.
+Leave the scope blank for `$cap/mqtt_response/<nonce>` and grant publish access
+to `$cap/mqtt_response/+`. That grant does not match replies of tools that set a
+scope. Tools that share a scope also share a responder publish grant.
+
+Responders must publish to the exact
+MQTT 5 Response Topic supplied with each request. Responders that already do
+this need no code change. Before upgrading, add the grants for the new reply
+topics. Remove the old `$cap/tmp/response/+` grant after all nodes
+have upgraded and outstanding requests have completed.
+
 ## Tools
 
 Tools are restricted actions that may be used directly by a pipeline step or provided to an LLM step of a pipeline.
@@ -80,6 +104,18 @@ Tools are addressed by type and ID: `type@id`. Type identifies the tool implemen
 ### Tool Topics
 
 Tool calls are MQTT request/response exchanges. The caller publishes a JSON request to the tool instance request topic (`$cap/<type>/<tool_id>/request/<req_id>`) and waits for a JSON response on the matching response topic (`$cap/<type>/<tool_id>/response/<req_id>`):
+
+Percent-encode the type, tool ID, and request ID separately. Leave letters `A-Z` and `a-z`, digits, and `-._~` unchanged. Encode every other UTF-8 byte as `%` followed by two uppercase hex digits. Use `%20` for a space. For example, tool `echo@a/b` with request ID `1` uses `$cap/echo/a%2Fb/request/1` and `$cap/echo/a%2Fb/response/1`. JSON fields keep their original values.
+
+Use the encoded levels in MQTT clients, subscriptions, and ACLs. The broker ignores a request topic that does not follow this encoding and sends no response.
+
+Before upgrading, find types, tool IDs, and request IDs that contain characters other than letters, digits, and `-._~`. Update exact ACL rules, publishers, and response subscriptions that use them. For example:
+
+- The tool ID `a:b` becomes `a%3Ab`.
+- The tool ID `a%2Fb` becomes `a%252Fb`. The level `a%2Fb` now names the tool ID `a/b`.
+- The request ID `a/b` becomes the single level `a%2Fb`. Publish requests to `.../request/a%2Fb` instead of `.../request/a/b`.
+
+Topics for types and IDs that use only letters, digits, and `-._~` do not change. Response filters that end in `/response/+` still match.
 
 The tool decodes the request payload, validates the `args` field against the tool input schema, executes the action, and publishes the result to the response topic with the same `req_id`.
 
@@ -365,7 +401,7 @@ $pipe/<pipeline_id>/inst/<iid>/events
 Supported step types:
 
 - `call_tool`: invoke a tool such as MQTT publish, HTTP, PostgreSQL, KV, or stream storage and write its result into context.
-- `llm_loop`: send work to a session, expose selected tools as LLM tools, and store the final or structured result when the session replies.
+- `llm_loop`: send work to a session, expose selected tools as LLM tools, and store the final or structured result when the session replies. The LLM tool name is the tool reference with each character other than letters, digits, `_`, and `-` replaced by `_`, cut to its last 64 characters. The tools of one step must have distinct LLM tool names.
 - `break`: stop the pipeline early based on a context value.
 
 ### Pipeline Context

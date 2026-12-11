@@ -68,7 +68,9 @@ maybe_deinit_session_hook(TestCase) when
     TestCase =:= t_persistent_llm_loop_ignores_other_iid_frames;
     TestCase =:= t_llm_loop_custom_key_expression;
     TestCase =:= t_llm_loop_key_expression_can_share_across_pipelines;
-    TestCase =:= t_llm_loop_key_expression_can_isolate_by_pipeline_and_step
+    TestCase =:= t_llm_loop_key_expression_can_isolate_by_pipeline_and_step;
+    TestCase =:= t_llm_tool_call_selects_exact_tool_id;
+    TestCase =:= t_nonpersistent_sid_namespace
 ->
     ok = emqx_agent_session:deinit();
 maybe_deinit_session_hook(_TestCase) ->
@@ -80,7 +82,9 @@ maybe_restore_session_hook(TestCase) when
     TestCase =:= t_persistent_llm_loop_ignores_other_iid_frames;
     TestCase =:= t_llm_loop_custom_key_expression;
     TestCase =:= t_llm_loop_key_expression_can_share_across_pipelines;
-    TestCase =:= t_llm_loop_key_expression_can_isolate_by_pipeline_and_step
+    TestCase =:= t_llm_loop_key_expression_can_isolate_by_pipeline_and_step;
+    TestCase =:= t_llm_tool_call_selects_exact_tool_id;
+    TestCase =:= t_nonpersistent_sid_namespace
 ->
     ok = emqx_agent_session:init();
 maybe_restore_session_hook(_TestCase) ->
@@ -130,6 +134,153 @@ t_call_tool_completes(Config) ->
         #{<<"status">> := <<"ok">>},
         maps:get(<<"notify_result">>, Ctx, #{})
     ).
+
+-doc "Check that instance and tool request IDs carry 128 random bits.".
+t_correlation_ids_are_random(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    setup_publish_tool(PipelineId),
+    RequestFilter = <<"$cap/message__publish/", PipelineId/binary, "/request/+">>,
+    ok = emqx:subscribe(RequestFilter),
+    Step = #{
+        <<"id">> => <<"notify">>,
+        <<"type">> => <<"call_tool">>,
+        <<"tool">> => <<"message__publish@", PipelineId/binary>>,
+        <<"args">> => #{<<"topic">> => <<"output">>, <<"payload">> => <<"hello">>}
+    },
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    #{<<"iid">> := Iid} = recv_pipe_event(PipelineId),
+    ?assert(is_random_hex(Iid, <<"inst-">>)),
+    receive
+        #deliver{topic = RequestFilter, message = #message{topic = RequestTopic}} ->
+            {ok, _, _, ReqId} = emqx_agent_topics:parse_cap_request_topic(RequestTopic),
+            ?assert(is_random_hex(ReqId, <<"preq-">>), ReqId)
+    after ?SHORT_TIMEOUT ->
+        ct:fail("no tool request")
+    end,
+    ?assertMatch(#{<<"type">> := <<"pipeline_completed">>}, recv_pipe_event(PipelineId)).
+
+-doc "Check that a nonpersistent LLM step uses a session ID outside the persistent namespace.".
+t_nonpersistent_sid_namespace(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    ok = emqx:subscribe(<<"$sess/in/+">>),
+    Step = persistent_llm_step(<<"llm">>, #{<<"persistent">> => false, <<"timeout_ms">> => 500}),
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    receive
+        #deliver{message = #message{topic = <<"$sess/in/", Sid/binary>>}} ->
+            ?assertMatch(<<"pipe-run-", _/binary>>, Sid)
+    after ?SHORT_TIMEOUT ->
+        ct:fail("no session request")
+    end,
+    ok = emqx:unsubscribe(<<"$sess/in/+">>).
+
+-doc "Check that a stored LLM step whose tools share an LLM tool name fails without a session.".
+t_stored_duplicate_llm_tool_names_fail(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    setup_publish_tool(<<"a/b">>),
+    setup_publish_tool(<<"a_b">>),
+    Step = persistent_llm_step(<<"llm">>, #{<<"tools">> => [<<"message__publish@a/b">>]}),
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    %% Add a colliding tool reference to the loaded config, bypassing validation,
+    %% as a config stored before validation existed would be loaded.
+    Parsed = emqx_agent_config:parsed_config(),
+    persistent_term:put(
+        {emqx_agent_config, parsed_config},
+        add_llm_tool_ref(Parsed, <<"message__publish@a_b">>)
+    ),
+    ok = emqx:subscribe(<<"$sess/in/+">>),
+
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    ?assertMatch(#{<<"type">> := <<"pipeline_started">>}, recv_pipe_event(PipelineId)),
+    Failed = recv_pipe_event(PipelineId),
+    ?assertMatch(#{<<"type">> := <<"pipeline_failed">>}, Failed),
+    ?assertNotEqual(
+        nomatch, binary:match(maps:get(<<"reason">>, Failed), <<"duplicate_llm_tool_names">>)
+    ),
+    receive
+        #deliver{message = #message{topic = <<"$sess/in/", _/binary>>}} ->
+            ct:fail("a session request was sent")
+    after 300 ->
+        ok
+    end,
+    ok = emqx:unsubscribe(<<"$sess/in/+">>).
+
+-doc "Check that a call_tool step runs the exact tool ID it names.".
+t_call_tool_selects_exact_tool_id(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    LongId = <<PipelineId/binary, "/request">>,
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    setup_publish_tool(PipelineId, <<"short/">>),
+    setup_publish_tool(LongId, <<"long/">>),
+    ok = emqx:subscribe(<<"short/output">>),
+    Step = #{
+        <<"id">> => <<"notify">>,
+        <<"type">> => <<"call_tool">>,
+        <<"tool">> => <<"message__publish@", LongId/binary>>,
+        <<"args">> => #{<<"topic">> => <<"output">>, <<"payload">> => <<"hello">>},
+        <<"result_path">> => <<"$.notify_result">>,
+        <<"timeout_ms">> => 2_000
+    },
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+
+    %% The pipeline completes with the long tool's result.
+    ?assertMatch(#{<<"type">> := <<"pipeline_started">>}, recv_pipe_event(PipelineId)),
+    Completed = recv_pipe_event(PipelineId),
+    ?assertMatch(#{<<"type">> := <<"pipeline_completed">>}, Completed),
+    ?assertMatch(
+        #{<<"notify_result">> := #{<<"result">> := #{<<"topic">> := <<"long/output">>}}},
+        maps:get(<<"context">>, Completed)
+    ),
+    assert_no_publish(<<"short/output">>).
+
+-doc "Check that an LLM tool call runs the exact tool ID listed in the step.".
+t_llm_tool_call_selects_exact_tool_id(Config) ->
+    PipelineId = ?config(pipeline_id, Config),
+    LongId = <<PipelineId/binary, "/request">>,
+    TrigTopic = <<"$evt/test/", PipelineId/binary>>,
+    StepId = <<"llm">>,
+    Sid = persistent_sid(PipelineId, StepId, TrigTopic),
+    SessInTopic = emqx_agent_topics:sess_in_topic(Sid),
+    setup_publish_tool(PipelineId, <<"short/">>),
+    setup_publish_tool(LongId, <<"long/">>),
+    ok = emqx:subscribe(<<"short/output">>),
+    ok = emqx:subscribe(SessInTopic),
+    Step = persistent_llm_step(StepId, #{
+        <<"tools">> => [<<"message__publish@", LongId/binary>>],
+        <<"timeout_ms">> => 2_000
+    }),
+    register_pipeline(PipelineId, TrigTopic, [Step]),
+    publish_evt(TrigTopic, #{<<"id">> => <<"e1">>}),
+    Started = recv_pipe_event(PipelineId),
+    Iid = maps:get(<<"iid">>, Started),
+    _Request = recv_sess_request(Sid),
+
+    %% The session asks for the listed tool by its sanitized name.
+    SessOutTopic = emqx_agent_topics:sess_out_topic(Sid),
+    publish_frame(SessOutTopic, #{
+        <<"type">> => <<"tool_request">>,
+        <<"iid">> => Iid,
+        <<"call_id">> => <<"c-1">>,
+        <<"tool">> => <<"message__publish_", PipelineId/binary, "_request">>,
+        <<"args">> => #{<<"topic">> => <<"output">>, <<"payload">> => <<"hello">>}
+    }),
+    ?assertMatch(
+        #{
+            <<"type">> := <<"tool_result">>,
+            <<"call_id">> := <<"c-1">>,
+            <<"response">> := #{<<"result">> := #{<<"topic">> := <<"long/output">>}}
+        },
+        recv_sess_request(Sid)
+    ),
+    assert_no_publish(<<"short/output">>),
+    ok = emqx:unsubscribe(SessInTopic),
+    complete_llm_step(SessOutTopic, Iid, <<"done">>),
+    ?assertMatch(#{<<"type">> := <<"pipeline_completed">>}, recv_pipe_event(PipelineId)).
 
 %% A two-step pipeline: call_tool → call_tool.
 %% Both steps must complete and the final context must carry both results.
@@ -838,13 +989,47 @@ complete_llm_step(SessOutTopic, Iid, Status) ->
     }).
 
 setup_publish_tool(ToolId) ->
+    setup_publish_tool(ToolId, <<"test/">>).
+
+setup_publish_tool(ToolId, TopicPrefix) ->
     ok = emqx_agent_service:tool_create(#{
         <<"type">> => <<"message__publish">>,
         <<"id">> => ToolId,
         <<"desc">> => <<"test">>,
-        <<"topic_prefix">> => <<"test/">>,
+        <<"topic_prefix">> => TopicPrefix,
         <<"payload_schema">> => emqx_utils_json:encode(#{<<"type">> => <<"string">>})
     }).
+
+add_llm_tool_ref(#{<<"pipelines">> := [Pipeline]} = Stored, Ref) ->
+    AddRef = fun(#{<<"tools">> := Tools} = Step) -> Step#{<<"tools">> := Tools ++ [Ref]} end,
+    UpdateSteps = fun(#{<<"steps">> := [Step]} = P) ->
+        P#{<<"steps">> := [update_union(AddRef, Step)]}
+    end,
+    Stored#{<<"pipelines">> := [update_union(UpdateSteps, Pipeline)]}.
+
+update_union(Fun, Value) ->
+    case emqx_agent_config:unwrap_union(Value) of
+        Value ->
+            Fun(Value);
+        Body ->
+            [Record] = maps:keys(Value),
+            #{Record => Fun(Body)}
+    end.
+
+is_random_hex(Id, Prefix) ->
+    case Id of
+        <<Prefix:(byte_size(Prefix))/binary, Hex:32/binary>> ->
+            lists:all(fun(C) -> lists:member(C, "0123456789abcdef") end, binary_to_list(Hex));
+        _ ->
+            false
+    end.
+
+assert_no_publish(Topic) ->
+    receive
+        #deliver{topic = Topic} -> ct:fail("unexpected publish to ~s", [Topic])
+    after 500 ->
+        ok
+    end.
 
 set_result_schema() ->
     #{
