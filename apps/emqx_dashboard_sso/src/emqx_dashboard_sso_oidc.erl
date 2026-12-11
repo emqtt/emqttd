@@ -243,31 +243,33 @@ login(
         nonce => Nonce,
         redirect_uri => emqx_dashboard_sso_oidc_api:make_callback_url(Cfg)
     }),
-
     Data = maps:with([nonce, require_pkce, pkce_verifier], Opts),
-    case emqx_dashboard_sso_oidc_session:new(Data) of
-        {ok, State} ->
-            case
-                oidcc:create_redirect_url(
-                    ?PROVIDER_SVR_NAME,
-                    ClientId,
-                    emqx_secret:unwrap(Secret),
-                    Opts#{
-                        state => State,
-                        client_jwks => ClientJwks,
-                        preferred_auth_methods => AuthMethods
-                    }
-                )
-            of
-                {ok, [Base, Delimiter, Params]} ->
-                    RedirectUri = <<Base/binary, Delimiter/binary, Params/binary>>,
-                    Redirect = {302, ?REDIRECT_HEADERS(RedirectUri), ?REDIRECT_BODY},
-                    {redirect, Redirect};
-                {error, _Reason} = Error ->
-                    Error
-            end;
-        Error ->
-            Error
+    maybe
+        ok ?= check_secret(Secret),
+        {ok, State} ?= emqx_dashboard_sso_oidc_session:new(Data),
+        {ok, [Base, Delimiter, Params]} ?=
+            oidcc:create_redirect_url(
+                ?PROVIDER_SVR_NAME,
+                ClientId,
+                emqx_secret:unwrap(Secret),
+                Opts#{
+                    state => State,
+                    client_jwks => ClientJwks,
+                    preferred_auth_methods => AuthMethods
+                }
+            ),
+        RedirectUri = <<Base/binary, Delimiter/binary, Params/binary>>,
+        Redirect = {302, ?REDIRECT_HEADERS(RedirectUri), ?REDIRECT_BODY},
+        {redirect, Redirect}
+    end.
+
+check_secret(Secret) ->
+    try
+        _ = emqx_secret:unwrap(Secret),
+        ok
+    catch
+        throw:#{msg := failed_to_read_secret_file} = Details ->
+            {error, Details}
     end.
 
 convert_certs(

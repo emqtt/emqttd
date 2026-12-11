@@ -5,7 +5,7 @@ defmodule EMQXBridgeS3.MixProject do
   def project do
     [
       app: :emqx_bridge_s3,
-      version: "6.1.3",
+      version: "6.1.4",
       build_path: "../../_build",
       erlc_options: UMP.erlc_options(),
       erlc_paths: UMP.erlc_paths(),

@@ -603,7 +603,7 @@ auth_connect(
         {ok, NClientInfo} ->
             {ok, Channel#channel{
                 clientinfo = NClientInfo,
-                with_context = with_context(Ctx, ClientInfo)
+                with_context = with_context(Ctx, maps:remove(password, ClientInfo))
             }};
         {error, Reason} ->
             ?SLOG(warning, #{

@@ -32,6 +32,10 @@ init_per_suite(Conf) ->
                 {ok, #{client_attrs => #{<<"tenant">> => <<"tenant-1">>}}};
             (#{clientid := <<"client-with-wildcard-attr">>}) ->
                 {ok, #{client_attrs => #{<<"tenant">> => <<"+">>}}};
+            (#{clientid := <<"client-with-password">>, password := <<"pw">>}) ->
+                {ok, #{}};
+            (#{clientid := <<"client-with-password">>}) ->
+                {error, bad_username_or_password};
             (_) ->
                 {ok, #{}}
         end
@@ -74,6 +78,21 @@ t_authenticate(_) ->
         clientid => admin
     },
     ?assertMatch({ok, #{is_superuser := true}}, emqx_gateway_ctx:authenticate(Ctx, Info4)),
+    ok.
+
+-doc """
+The authentication provider receives the password, and the returned client
+info does not contain it.
+""".
+t_password_dropped_after_authn(_) ->
+    Ctx = #{gwname => mqttsn, cm => self()},
+    Info = #{
+        mountpoint => undefined,
+        clientid => <<"client-with-password">>,
+        password => <<"pw">>
+    },
+    {ok, NInfo} = emqx_gateway_ctx:authenticate(Ctx, Info),
+    ?assertEqual(default_result(maps:remove(password, Info)), NInfo),
     ok.
 
 t_clientid_override_ignored(_) ->

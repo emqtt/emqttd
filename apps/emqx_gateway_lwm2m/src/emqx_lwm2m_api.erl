@@ -131,7 +131,7 @@ fields(resource) ->
 
 lookup(get, #{bindings := Bindings, query_string := Qs}) ->
     ClientId = maps:get(clientid, Bindings),
-    case emqx_gateway_cm_registry:lookup_channels(lwm2m, ClientId) of
+    case lookup_channels(ClientId) of
         [Channel | _] ->
             #{
                 <<"path">> := Path,
@@ -274,10 +274,19 @@ write(post, #{
     send_cmd(ClientId, Cmd).
 
 send_cmd(ClientId, Cmd) ->
-    case emqx_gateway_cm_registry:lookup_channels(lwm2m, ClientId) of
+    case lookup_channels(ClientId) of
         [Channel | _] ->
             ok = emqx_lwm2m_channel:send_cmd(Channel, Cmd),
             {204};
         _ ->
             {404, #{code => 'CLIENT_NOT_FOUND'}}
+    end.
+
+lookup_channels(ClientId) ->
+    Tab = emqx_gateway_cm_registry:tabname(lwm2m),
+    try
+        emqx_gateway_cm_registry:lookup_channels(lwm2m, ClientId)
+    catch
+        exit:{aborted, {no_exists, [Tab, ClientId]}} ->
+            []
     end.

@@ -1496,7 +1496,8 @@ mqtt_max_packet_size.label:
 mqtt_max_connect_packet_size.desc:
 """Maximum size of a CONNECT packet. Maximum: 256 MB.
 EMQX closes the connection when a CONNECT packet is larger than this.
-This limit applies in addition to `max_packet_size`, and the smaller of the two applies to CONNECT."""
+This limit applies in addition to `max_packet_size`, and the smaller of the two applies to CONNECT.
+A value above `max_packet_size` has no effect."""
 
 mqtt_max_connect_packet_size.label:
 """Max CONNECT Packet Size"""

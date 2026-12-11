@@ -60,6 +60,7 @@ groups() ->
             t_parse_connect_user_property_limit,
             t_parse_connect_packet_too_large,
             t_parse_max_connect_size_counts_fixed_header,
+            t_parse_connect_uses_lower_packet_limit,
             t_serialize_parse_connect_without_clientid,
             t_serialize_parse_connect_with_will,
             t_serialize_parse_connect_with_malformed_will,
@@ -734,6 +735,29 @@ t_parse_max_connect_size_counts_fixed_header(_) ->
     ?assertMatch(<<_, 1:1, _:7, 0:1, _:7, _/binary>>, Large),
     assert_packet_size_limit(max_connect_size, connect_packet_too_large, Small),
     assert_packet_size_limit(max_connect_size, connect_packet_too_large, Large).
+
+t_parse_connect_uses_lower_packet_limit(_) ->
+    Frame = make_v5_connect_frame(user_properties(20)),
+    Size = byte_size(Frame),
+    <<Head:5/binary, Tail/binary>> = Frame,
+    Chunks = [<<B>> || <<B>> <= Head] ++ [Tail],
+    lists:foreach(
+        fun({Limit, ConnectLimit}) ->
+            Opts = #{max_size => Limit, max_connect_size => ConnectLimit, expect_connect => true},
+            State = emqx_frame:initial_parse_state(Opts),
+            Err = #{cause => connect_packet_too_large, limit => Limit, received => Size},
+            ?ASSERT_FRAME_THROW(Err, emqx_frame:parse(Frame, State)),
+            ?ASSERT_FRAME_THROW(Err, parse_chunks(Chunks, State)),
+            ?ASSERT_FRAME_THROW(Err, emqx_frame:parse_complete(Frame, State))
+        end,
+        %% CONNECT exceeds only max_size, then both limits.
+        [{Size - 1, Size + 1}, {Size - 2, Size - 1}]
+    ),
+    AtLimit = emqx_frame:initial_parse_state(#{max_size => Size, max_connect_size => Size + 1}),
+    {Packet, <<>>, _} = emqx_frame:parse(Frame, AtLimit),
+    ?assertMatch(?CONNECT_PACKET(_), Packet),
+    ?assertEqual(Packet, parse_chunks(Chunks, AtLimit)),
+    ?assertEqual(Packet, parse_complete_packet(Frame, AtLimit)).
 
 user_properties(N) ->
     iolist_to_binary([

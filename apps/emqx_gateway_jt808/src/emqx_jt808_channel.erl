@@ -100,7 +100,7 @@
     retry_timer => retry_delivery
 }).
 
--define(INFO_KEYS, [ctx, conninfo, zone, clientid, clientinfo, session, conn_state, authcode]).
+-define(INFO_KEYS, [ctx, conninfo, zone, clientid, clientinfo, session, conn_state]).
 
 -define(DN_TOPIC_SUBOPTS, #{rap => 0, nl => 0, qos => 0, rh => 0}).
 
@@ -143,9 +143,7 @@ info(clientinfo, #channel{clientinfo = ClientInfo}) ->
 info(session, #channel{session = Session}) ->
     Session;
 info(conn_state, #channel{conn_state = ConnState}) ->
-    ConnState;
-info(authcode, #channel{authcode = AuthCode}) ->
-    AuthCode.
+    ConnState.
 
 -spec stats(channel()) -> emqx_types:stats().
 stats(#channel{inflight = Inflight, mqueue = Queue}) ->

@@ -5,7 +5,7 @@ defmodule EMQXS3.MixProject do
   def project do
     [
       app: :emqx_s3,
-      version: "6.1.1",
+      version: "6.1.2",
       build_path: "../../_build",
       compilers: Mix.compilers() ++ [:copy_srcs],
       # used by our `Mix.Tasks.Compile.CopySrcs` compiler

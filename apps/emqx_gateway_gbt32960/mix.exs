@@ -5,7 +5,7 @@ defmodule EMQXGatewayGbt32960.MixProject do
   def project do
     [
       app: :emqx_gateway_gbt32960,
-      version: "6.1.4",
+      version: "6.1.5",
       build_path: "../../_build",
       erlc_options: UMP.erlc_options(),
       erlc_paths: UMP.erlc_paths(),
