@@ -2297,19 +2297,19 @@ t_probe_subscription_ttl(TCConfig) ->
     GetCreateResps = fun() ->
         [
             emqx_utils_json:decode(Raw)
-         || {_, {_, query_sync, [?PREPARED_REQUEST_PAT(put, _, _), _]}, {ok, #{body := Raw}}} <-
+         || {_, {_, query_sync, [?PREPARED_REQUEST_PAT(put, _, Raw), _]}, _} <-
                 meck:history(Mod)
         ]
     end,
     {204, _} = probe_source_api(TCConfig, #{}),
     ?assertMatch(
-        [#{~"expirationPolicy" := #{~"ttl" := _}}],
+        [#{~"expirationPolicy" := #{~"ttl" := ~"86400s"}}],
         GetCreateResps()
     ),
     meck:reset(Mod),
     {201, _} = create_source_api(TCConfig, #{}),
-    ?assertNotMatch(
-        [#{~"expirationPolicy" := #{~"ttl" := _}}],
+    ?assertMatch(
+        [#{} = Req] when not is_map_key(~"expirationPolicy", Req),
         GetCreateResps()
     ),
     ok.
