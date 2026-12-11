@@ -30,7 +30,8 @@ esockd_only_cases() ->
     [
         t_tarpit_held_then_reset,
         t_tarpit_size,
-        t_monitor_access
+        t_monitor_access,
+        t_running_address_over_config
     ].
 
 tls_only_cases() ->
@@ -352,6 +353,42 @@ t_monitor_access(Config) ->
         ?retry(100, 20, ?assertEqual(undefined, HandlerOf())),
         ok = emqx_listeners:stop_listener(ListenerId),
         ?assertEqual({error, not_running}, emqx_listeners:monitor_access(ListenerId, 1000))
+    end).
+
+-doc """
+The counters and monitor_access/2 use the address a listener runs on, not the
+bind in its config. The two differ when a config update moves a listener to a
+new address and is then rolled back because another listener in the same
+update failed. The case sets the config directly to get that state.
+""".
+t_running_address_over_config(Config) ->
+    Type = ?config(proto, Config),
+    Name = ?FUNCTION_NAME,
+    ListenerId = emqx_listeners:listener_id(Type, Name),
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    RunningBind = {{127, 0, 0, 1}, Port},
+    StaleBind = {{127, 0, 0, 1}, emqx_common_test_helpers:select_free_port(tcp)},
+    LConf = listener_config(Type, #{<<"bind">> => format_bind(RunningBind)}, Config),
+    with_listener(Type, Name, LConf, fun() ->
+        Counts = fun(Bind) ->
+            {
+                emqx_listeners:current_conns(ListenerId, Bind),
+                emqx_listeners:max_conns(ListenerId, Bind),
+                emqx_listeners:shutdown_count(ListenerId, Bind)
+            }
+        end,
+        Expected = Counts(RunningBind),
+        BindPath = [listeners, Type, Name, bind],
+        ok = emqx_config:put(BindPath, StaleBind),
+        try
+            ?assertEqual(Expected, Counts(StaleBind)),
+            ?assertMatch(
+                {ok, #{totals := #{}, peers := []}},
+                emqx_listeners:monitor_access(ListenerId, 100)
+            )
+        after
+            ok = emqx_config:put(BindPath, RunningBind)
+        end
     end).
 
 esockd_tarpit_opts(ListenerRef) ->
