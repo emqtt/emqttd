@@ -864,10 +864,13 @@ comparison_apis_cursor_test() ->
     Cursor = {emqx_mgmt_cursor, 1},
     Other = {other_api, 1},
     APIs = #{Cursor => cursor, Other => other},
-    ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 1], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 0], [6, 1], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([6, 0], [6, 1], APIs, #{Cursor => cursor})),
     ?assertEqual(#{Other => other}, comparison_apis([6, 0], [6, 2], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([6, 0], [6, 2], APIs, #{Cursor => cursor})),
+    ?assertEqual(#{Other => other}, comparison_apis([6, 1], [6, 2], APIs, #{})),
+    ?assertEqual(APIs, comparison_apis([6, 1], [6, 2], APIs, #{Cursor => cursor})),
+    ?assertEqual(APIs, comparison_apis([6, 1], [master], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([6, 0], [6, 3], APIs, #{})),
     ?assertEqual(APIs, comparison_apis([5, 10], [6, 1], APIs, #{})).
 
