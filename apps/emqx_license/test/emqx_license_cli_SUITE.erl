@@ -160,6 +160,68 @@ t_history_bad_args(_Config) ->
     {ok, Out2} = ?CAPTURE(emqx_license_cli:license(["history", "0"])),
     ?assertMatch([<<"Error: bad_history_argument\n">> | _], Out2).
 
+-doc "`--metric tps` lists the TPS history; the session history does not appear in it.".
+t_history_tps({init, Config}) ->
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
+    emqx_config:put([license, high_watermark_timezone], <<"+00:00">>),
+    %% 2026-04-18T13:53:05Z
+    ok = emqx_license_session_hwm:observe(tps, 1_776_520_385_000, 2500),
+    ok = emqx_license_session_hwm:sync(),
+    ok = emqx_license_session_hwm:observe(1_776_520_385_000, 25),
+    ok = emqx_license_session_hwm:sync(),
+    Config;
+t_history_tps({'end', _Config}) ->
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm);
+t_history_tps(_Config) ->
+    {ok, Out} = ?CAPTURE(
+        emqx_license_cli:license(["history", "--metric", "tps", "--period", "daily"])
+    ),
+    OutBin = iolist_to_binary(Out),
+    ?assertMatch(
+        {match, _},
+        re:run(OutBin, <<"period=2026-04-18 high_watermark=2500 observed_at=\\S+">>)
+    ),
+    ?assertEqual(nomatch, re:run(OutBin, <<"high_watermark=25 ">>)),
+    {ok, [Json]} = ?CAPTURE(emqx_license_cli:license(["history", "--json", "--metric", "tps"])),
+    ?assertMatch(
+        #{
+            <<"metric">> := <<"tps">>,
+            <<"period">> := <<"monthly">>,
+            <<"data">> := [#{<<"period">> := <<"2026-04">>, <<"high_watermark">> := 2500} | _]
+        },
+        emqx_utils_json:decode(Json)
+    ),
+    %% The default metric stays `sessions`.
+    {ok, [SessionJson]} = ?CAPTURE(emqx_license_cli:license(["history", "--json"])),
+    ?assertMatch(
+        #{
+            <<"metric">> := <<"sessions">>,
+            <<"data">> := [#{<<"period">> := <<"2026-04">>, <<"high_watermark">> := 25} | _]
+        },
+        emqx_utils_json:decode(SessionJson)
+    ).
+
+-doc "An empty TPS history prints a message that names TPS.".
+t_history_tps_empty({init, Config}) ->
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
+    Config;
+t_history_tps_empty({'end', _Config}) ->
+    ok;
+t_history_tps_empty(_Config) ->
+    {ok, Out} = ?CAPTURE(emqx_license_cli:license(["history", "--metric", "tps"])),
+    ?assertMatch([<<"No TPS high-watermark history recorded.\n">>], Out).
+
+-doc "An unknown or missing `--metric` value produces an error message.".
+t_history_bad_metric({init, Config}) ->
+    Config;
+t_history_bad_metric({'end', _Config}) ->
+    ok;
+t_history_bad_metric(_Config) ->
+    {ok, Out1} = ?CAPTURE(emqx_license_cli:license(["history", "--metric", "cpu"])),
+    ?assertMatch([<<"Error: bad_history_metric\n">> | _], Out1),
+    {ok, Out2} = ?CAPTURE(emqx_license_cli:license(["history", "--metric"])),
+    ?assertMatch([<<"Error: bad_history_metric\n">> | _], Out2).
+
 -doc "Update license via CLI.".
 t_update({init, Config}) ->
     Config;

@@ -311,6 +311,7 @@ update_resources() ->
     ets:insert(?MODULE, {latest_cluster_tps, TPS}),
     ets:insert(?MODULE, {max_cluster_tps, Max}),
     ok = emqx_license_session_hwm:observe(Now, Sessions),
+    ok = emqx_license_session_hwm:observe(tps, Now, TPS),
     ok.
 
 ensure_timer(#{check_peer_interval := CheckInterval} = State) ->

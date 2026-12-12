@@ -107,6 +107,9 @@ t_connection_count(Config) when is_list(Config) ->
     ?assertReceive({alarm_activated, <<"License: sessions quota exceeds 80%">>}, 100),
     ok = emqx_license_session_hwm:sync(),
     [#{period := _, high_watermark := 21}] = emqx_license_session_hwm:list_history(daily, 10),
+    %% The same sample feeds the TPS history: the mocked cluster TPS is 2.
+    ok = emqx_license_session_hwm:sync(),
+    [#{period := _, high_watermark := 2}] = emqx_license_session_hwm:list_history(tps, daily, 10),
 
     meck:expect(
         emqx_license_proto_v3,
@@ -133,6 +136,12 @@ t_connection_count(Config) when is_list(Config) ->
     ?assertReceive(alarm_deactivated, 100),
     ok = emqx_license_session_hwm:sync(),
     [#{period := _, high_watermark := 21}] = emqx_license_session_hwm:list_history(daily, 10),
+    %% Sessions dropped to 15, but TPS rose to 3 (plus the local node): only TPS moves up.
+    ok = emqx_license_session_hwm:sync(),
+    [#{period := _, high_watermark := TPS2}] = emqx_license_session_hwm:list_history(
+        tps, daily, 10
+    ),
+    ?assert(TPS2 >= 3),
 
     meck:unload(emqx_license_proto_v3),
     meck:unload(emqx_cm),

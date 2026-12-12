@@ -46,6 +46,7 @@
 {emqx_gateway_http,1}.
 {emqx_license,2}.
 {emqx_license,3}.
+{emqx_license,4}.
 {emqx_managed_certs,1}.
 {emqx_management,5}.
 {emqx_metrics,2}.

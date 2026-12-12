@@ -22,7 +22,8 @@
 -export([
     '/license'/2,
     '/license/setting'/2,
-    '/license/session_hwm_history'/2
+    '/license/session_hwm_history'/2,
+    '/license/tps_hwm_history'/2
 ]).
 -export([scopes/0]).
 
@@ -41,7 +42,8 @@ paths() ->
     [
         "/license",
         "/license/setting",
-        "/license/session_hwm_history"
+        "/license/session_hwm_history",
+        "/license/tps_hwm_history"
     ].
 
 schema("/license") ->
@@ -116,26 +118,41 @@ schema("/license/session_hwm_history") ->
         get => #{
             tags => ?LICENSE_TAGS,
             description => ?DESC("desc_session_hwm_history_api"),
-            parameters => [
-                {period,
-                    hoconsc:mk(hoconsc:enum([daily, monthly]), #{
-                        in => query,
-                        required => false,
-                        default => monthly,
-                        desc => ?DESC("param_history_period")
-                    })},
-                {limit,
-                    hoconsc:mk(pos_integer(), #{
-                        in => query,
-                        required => false,
-                        desc => ?DESC("param_history_limit")
-                    })}
-            ],
+            parameters => history_params(),
             responses => #{
                 200 => hoconsc:mk(hoconsc:ref(?MODULE, session_hwm_history), #{})
             }
         }
+    };
+schema("/license/tps_hwm_history") ->
+    #{
+        'operationId' => '/license/tps_hwm_history',
+        get => #{
+            tags => ?LICENSE_TAGS,
+            description => ?DESC("desc_tps_hwm_history_api"),
+            parameters => history_params(),
+            responses => #{
+                200 => hoconsc:mk(hoconsc:ref(?MODULE, tps_hwm_history), #{})
+            }
+        }
     }.
+
+history_params() ->
+    [
+        {period,
+            hoconsc:mk(hoconsc:enum([daily, monthly]), #{
+                in => query,
+                required => false,
+                default => monthly,
+                desc => ?DESC("param_history_period")
+            })},
+        {limit,
+            hoconsc:mk(pos_integer(), #{
+                in => query,
+                required => false,
+                desc => ?DESC("param_history_limit")
+            })}
+    ].
 
 sample_license_info_response() ->
     #{
@@ -182,6 +199,12 @@ error_msg(Code, Msg) ->
     {400, error_msg(?BAD_REQUEST, <<"Invalid request params">>)}.
 
 '/license/session_hwm_history'(get, #{query_string := QS}) ->
+    hwm_history(sessions, QS).
+
+'/license/tps_hwm_history'(get, #{query_string := QS}) ->
+    hwm_history(tps, QS).
+
+hwm_history(Metric, QS) ->
     %% NOTE: minirest passes query-string parameters as binary keys with
     %% values coerced per the declared schema (atoms for enums, ints for
     %% pos_integer). Keep the key form binary; values come typed.
@@ -191,7 +214,7 @@ error_msg(Code, Msg) ->
             daily -> maps:get(<<"limit">>, QS, 30);
             monthly -> maps:get(<<"limit">>, QS, 24)
         end,
-    Rows = emqx_license_session_hwm:list_history(Period, Limit),
+    Rows = emqx_license_session_hwm:list_history(Metric, Period, Limit),
     Data = [maps:remove(observed_at_ms, Row) || Row <- Rows],
     {200, #{period => Period, count => length(Data), data => Data}}.
 
@@ -223,18 +246,28 @@ update_setting(_Setting) ->
 fields(key_license) ->
     [lists:keyfind(key, 1, emqx_license_schema:fields(key_license))];
 fields(session_hwm_history) ->
+    history_fields(session_hwm_row);
+fields(session_hwm_row) ->
+    history_row_fields(?DESC("resp_row_hwm"));
+fields(tps_hwm_history) ->
+    history_fields(tps_hwm_row);
+fields(tps_hwm_row) ->
+    history_row_fields(?DESC("resp_row_tps_hwm")).
+
+history_fields(RowRef) ->
     [
         {period, hoconsc:mk(hoconsc:enum([daily, monthly]), #{desc => ?DESC("resp_period")})},
         {count, hoconsc:mk(non_neg_integer(), #{desc => ?DESC("resp_count")})},
         {data,
-            hoconsc:mk(hoconsc:array(hoconsc:ref(?MODULE, session_hwm_row)), #{
+            hoconsc:mk(hoconsc:array(hoconsc:ref(?MODULE, RowRef)), #{
                 desc => ?DESC("resp_data")
             })}
-    ];
-fields(session_hwm_row) ->
+    ].
+
+history_row_fields(HighWatermarkDesc) ->
     [
         {period, hoconsc:mk(binary(), #{desc => ?DESC("resp_row_period")})},
-        {high_watermark, hoconsc:mk(non_neg_integer(), #{desc => ?DESC("resp_row_hwm")})},
+        {high_watermark, hoconsc:mk(non_neg_integer(), #{desc => HighWatermarkDesc})},
         {observed_at, hoconsc:mk(binary(), #{desc => ?DESC("resp_row_observed_at")})}
     ].
 
