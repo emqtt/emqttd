@@ -248,10 +248,41 @@ roots() ->
 validations() ->
     [
         {check_node_name_and_discovery_strategy, fun validate_cluster_strategy/1},
-        {validate_durable_sessions_strategy, fun validate_durable_sessions_strategy/1}
+        {validate_durable_sessions_strategy, fun validate_durable_sessions_strategy/1},
+        {validate_rpc_transport, fun validate_rpc_transport/1}
     ] ++
         hocon_schema:validations(emqx_schema) ++
         lists:flatmap(fun hocon_schema:validations/1, common_apps()).
+
+%% With `node.rpc_transport = dist_only', no node listens for gen_rpc, so the
+%% database must not use gen_rpc either.
+validate_rpc_transport(Conf) ->
+    case hocon_maps:get("node.rpc_transport", Conf) of
+        dist_only ->
+            case [Key || {Key, gen_rpc} <- db_rpc_settings(Conf)] of
+                [] ->
+                    ok;
+                Keys ->
+                    throw(#{
+                        explain =>
+                            "node.rpc_transport = dist_only disables gen_rpc, which these use",
+                        keys => Keys
+                    })
+            end;
+        _ ->
+            ok
+    end.
+
+db_rpc_settings(Conf) ->
+    Shards = hocon_maps:get("node.shard_transports", Conf, #{}),
+    [
+        {"node.rpc_module", hocon_maps:get("node.rpc_module", Conf)},
+        {"node.default_shard_transport", hocon_maps:get("node.default_shard_transport", Conf)}
+    ] ++
+        [
+            {"node.shard_transports." ++ emqx_utils_conv:str(Shard), Transport}
+         || {Shard, Transport} <- maps:to_list(Shards)
+        ].
 
 validate_durable_sessions_strategy(Conf) ->
     DSEnabled = hocon_maps:get("durable_sessions.enable", Conf),
@@ -687,6 +718,16 @@ fields("node") ->
                     mapping => "vm_args.+zdbbl",
                     desc => ?DESC(dist_buffer_size),
                     default => 8192,
+                    importance => ?IMPORTANCE_LOW,
+                    'readOnly' => true
+                }
+            )},
+        {"rpc_transport",
+            sc(
+                hoconsc:enum([gen_rpc, dist, dist_only]),
+                #{
+                    desc => ?DESC(node_rpc_transport),
+                    default => gen_rpc,
                     importance => ?IMPORTANCE_LOW,
                     'readOnly' => true
                 }
@@ -1587,8 +1628,8 @@ translation("emqx") ->
 translation("gen_rpc") ->
     [
         {"default_client_driver", fun tr_gen_rpc_default_client_driver/1},
-        {"tcp_server_port", fun tr_gen_rpc_port/1},
-        {"ssl_server_port", fun tr_gen_rpc_port/1},
+        {"tcp_server_port", fun tr_gen_rpc_server_port/1},
+        {"ssl_server_port", fun tr_gen_rpc_server_port/1},
         {"tcp_client_port", fun tr_gen_rpc_port/1},
         {"ssl_client_port", fun tr_gen_rpc_port/1},
         {"ssl_client_options", fun tr_gen_rpc_ssl_options/1},
@@ -1855,6 +1896,13 @@ tr_gen_rpc_default_client_driver(Conf) ->
 
 tr_gen_rpc_port(Conf) ->
     conf_get("rpc.server_port", Conf).
+
+%% With `node.rpc_transport = dist_only', gen_rpc does not listen.
+tr_gen_rpc_server_port(Conf) ->
+    case conf_get("node.rpc_transport", Conf, gen_rpc) of
+        dist_only -> false;
+        _ -> tr_gen_rpc_port(Conf)
+    end.
 
 tr_gen_rpc_ssl_options(Conf) ->
     Ciphers = conf_get("rpc.ciphers", Conf),

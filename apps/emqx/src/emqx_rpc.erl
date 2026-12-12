@@ -17,6 +17,7 @@
     multicall/5,
     multicall_on_running/5,
     on_running/3,
+    is_dist/0,
 
     unwrap_erpc/1
 ]).
@@ -43,6 +44,7 @@
 ).
 
 -define(DefaultClientNum, 10).
+-define(DefaultCallTimeout, 15000).
 
 -type badrpc() :: {badrpc, term()} | {badtcp, term()}.
 
@@ -67,23 +69,38 @@
 
 -spec call(node(), module(), atom(), list()) -> call_result().
 call(Node, Mod, Fun, Args) ->
-    maybe_badrpc(gen_rpc:call(rpc_node(Node), Mod, Fun, Args)).
+    case is_dist() of
+        true -> dist_call(Node, Mod, Fun, Args, call_timeout());
+        false -> maybe_badrpc(gen_rpc:call(rpc_node(Node), Mod, Fun, Args))
+    end.
 
 -spec call(term(), node(), module(), atom(), list()) -> call_result().
 call(Key, Node, Mod, Fun, Args) ->
-    maybe_badrpc(gen_rpc:call(rpc_node({Key, Node}), Mod, Fun, Args)).
+    case is_dist() of
+        true -> dist_call(Node, Mod, Fun, Args, call_timeout());
+        false -> maybe_badrpc(gen_rpc:call(rpc_node({Key, Node}), Mod, Fun, Args))
+    end.
 
 -spec call(term(), node(), module(), atom(), list(), timeout()) -> call_result().
 call(Key, Node, Mod, Fun, Args, Timeout) ->
-    maybe_badrpc(gen_rpc:call(rpc_node({Key, Node}), Mod, Fun, Args, Timeout)).
+    case is_dist() of
+        true -> dist_call(Node, Mod, Fun, Args, Timeout);
+        false -> maybe_badrpc(gen_rpc:call(rpc_node({Key, Node}), Mod, Fun, Args, Timeout))
+    end.
 
 -spec multicall([node()], module(), atom(), list()) -> multicall_result().
 multicall(Nodes, Mod, Fun, Args) ->
-    gen_rpc:multicall(rpc_nodes(Nodes), Mod, Fun, Args).
+    case is_dist() of
+        true -> dist_multicall(Nodes, Mod, Fun, Args);
+        false -> gen_rpc:multicall(rpc_nodes(Nodes), Mod, Fun, Args)
+    end.
 
 -spec multicall(term(), [node()], module(), atom(), list()) -> multicall_result().
 multicall(Key, Nodes, Mod, Fun, Args) ->
-    gen_rpc:multicall(rpc_nodes([{Key, Node} || Node <- Nodes]), Mod, Fun, Args).
+    case is_dist() of
+        true -> dist_multicall(Nodes, Mod, Fun, Args);
+        false -> gen_rpc:multicall(rpc_nodes([{Key, Node} || Node <- Nodes]), Mod, Fun, Args)
+    end.
 
 -spec multicall_on_running([node()], module(), atom(), list(), timeout()) -> [term() | {error, _}].
 multicall_on_running(Nodes, Mod, Fun, Args, Timeout) ->
@@ -98,13 +115,37 @@ on_running(Mod, Fun, Args) ->
 
 -spec cast(node(), module(), atom(), list()) -> cast_result().
 cast(Node, Mod, Fun, Args) ->
-    %% Note: using a non-ordered cast here, since the generated key is
-    %% random anyway:
-    gen_rpc:cast(rpc_node(Node), Mod, Fun, Args).
+    case is_dist() of
+        true ->
+            ok = erpc:cast(Node, Mod, Fun, Args),
+            true;
+        false ->
+            %% Note: using a non-ordered cast here, since the generated key is
+            %% random anyway:
+            gen_rpc:cast(rpc_node(Node), Mod, Fun, Args)
+    end.
 
+-doc """
+Apply `Mod:Fun(Args)` on `Node` and do not wait for the result. The casts that
+one process sends with the same `Key` run on `Node` in the order of sending.
+""".
 -spec cast(term(), node(), module(), atom(), list()) -> cast_result().
 cast(Key, Node, Mod, Fun, Args) ->
-    gen_rpc:ordered_cast(rpc_node({Key, Node}), Mod, Fun, Args).
+    case is_dist() of
+        true -> emqx_rpc_cast:send(Key, Node, Mod, Fun, Args);
+        false -> gen_rpc:ordered_cast(rpc_node({Key, Node}), Mod, Fun, Args)
+    end.
+
+-doc """
+Return `true` when `node.rpc_transport` makes this node send its RPCs over
+Erlang distribution instead of gen_rpc.
+""".
+-spec is_dist() -> boolean().
+is_dist() ->
+    case emqx:get_config([node, rpc_transport], gen_rpc) of
+        gen_rpc -> false;
+        _ -> true
+    end.
 
 rpc_node(Node) when is_atom(Node) ->
     {Node, rand:uniform(max_client_num())};
@@ -123,6 +164,52 @@ maybe_badrpc({Error, Reason}) when Error =:= badrpc; Error =:= badtcp ->
     {badrpc, Reason};
 maybe_badrpc(Delivery) ->
     Delivery.
+
+%% The same default timeout as a gen_rpc call: `rpc.call_receive_timeout`.
+call_timeout() ->
+    application:get_env(gen_rpc, call_receive_timeout, ?DefaultCallTimeout).
+
+%% Return the same values as a gen_rpc call.
+dist_call(Node, Mod, Fun, Args, Timeout) ->
+    try
+        erpc:call(Node, Mod, Fun, Args, Timeout)
+    catch
+        Class:Reason:Stacktrace -> erpc_to_badrpc(Class, Reason, Stacktrace)
+    end.
+
+%% Return the same values as `gen_rpc:multicall`.
+dist_multicall(Nodes, Mod, Fun, Args) ->
+    Results = erpc:multicall(Nodes, Mod, Fun, Args, call_timeout()),
+    lists:foldr(
+        fun({Node, Result}, {Good, Bad}) ->
+            case erpc_result_to_badrpc(Result) of
+                {badrpc, _} -> {Good, [Node | Bad]};
+                Value -> {[Value | Good], Bad}
+            end
+        end,
+        {[], []},
+        lists:zip(Nodes, Results)
+    ).
+
+erpc_to_badrpc(throw, Value, _) ->
+    Value;
+erpc_to_badrpc(error, {exception, Reason, Stack}, _) ->
+    {badrpc, {'EXIT', {Reason, Stack}}};
+erpc_to_badrpc(exit, {exception, Reason}, _) ->
+    {badrpc, {'EXIT', Reason}};
+erpc_to_badrpc(exit, {signal, Reason}, _) ->
+    {badrpc, {'EXIT', Reason}};
+erpc_to_badrpc(error, {erpc, Reason}, _) ->
+    {badrpc, Reason};
+erpc_to_badrpc(Class, Reason, Stacktrace) ->
+    erlang:raise(Class, Reason, Stacktrace).
+
+erpc_result_to_badrpc({ok, Value}) ->
+    Value;
+erpc_result_to_badrpc({throw, Value}) ->
+    Value;
+erpc_result_to_badrpc({Class, Reason}) ->
+    erpc_to_badrpc(Class, Reason, []).
 
 max_client_num() ->
     emqx:get_config([rpc, client_num], ?DefaultClientNum).
