@@ -149,16 +149,26 @@ create_plan() ->
     lists:map(
         fun(N) ->
             IPs = node_to_ips(N),
-            {_GenRPCMod, GenRPCPort} = gen_rpc_helper:get_client_config_per_node(N),
             %% 0 or 1 result
             EkkaEPMDPort = get_ekka_epmd_port(IPs),
             {N, #{
                 resolved_ips => IPs,
-                ports_to_check => [GenRPCPort | EkkaEPMDPort]
+                ports_to_check => gen_rpc_port(N) ++ EkkaEPMDPort
             }}
         end,
         OtherNodes
     ).
+
+%% A node that sends over Erlang distribution does not need the peer's gen_rpc
+%% port, and the peer may not listen on it.
+gen_rpc_port(Node) ->
+    case emqx_rpc:is_dist() of
+        true ->
+            [];
+        false ->
+            {_GenRPCMod, GenRPCPort} = gen_rpc_helper:get_client_config_per_node(Node),
+            [GenRPCPort]
+    end.
 
 get_ekka_epmd_port([IP | _]) ->
     %% we're currently only checking the first IP, if there are many

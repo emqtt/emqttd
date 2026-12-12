@@ -65,6 +65,70 @@ cookie_not_in_vm_args_test() ->
     ?assertEqual(undefined, proplists:get_value('-setcookie', VMArgs)),
     ok.
 
+%% gen_rpc listens unless `node.rpc_transport = dist_only'.
+rpc_transport_gen_rpc_server_port_test_() ->
+    ServerPorts = fun(Transport) ->
+        ensure_acl_conf(),
+        Extra = io_lib:format("~nnode.rpc_transport = ~s~nrpc.server_port = 5380~n", [Transport]),
+        ConfFile = iolist_to_binary([to_bin(?BASE_CONF, [["emqx1@127.0.0.1"]]), Extra]),
+        {ok, Conf} = hocon:binary(ConfFile, #{format => richmap}),
+        GenRpc = proplists:get_value(gen_rpc, hocon_tconf:generate(emqx_conf_schema, Conf)),
+        {
+            proplists:get_value(tcp_server_port, GenRpc),
+            proplists:get_value(ssl_server_port, GenRpc),
+            proplists:get_value(tcp_client_port, GenRpc)
+        }
+    end,
+    [
+        {"gen_rpc", ?_assertEqual({5380, 5380, 5380}, ServerPorts(gen_rpc))},
+        {"dist", ?_assertEqual({5380, 5380, 5380}, ServerPorts(dist))},
+        {"dist_only", ?_assertEqual({false, false, 5380}, ServerPorts(dist_only))}
+    ].
+
+%% `node.rpc_transport = dist_only' refuses database settings that need gen_rpc.
+rpc_transport_dist_only_db_test_() ->
+    Check = fun(Transport, Db) ->
+        Node = Db#{
+            <<"name">> => <<"emqx1@127.0.0.1">>,
+            <<"cookie">> => <<"cookie">>,
+            <<"data_dir">> => <<"data">>,
+            <<"rpc_transport">> => Transport
+        },
+        hocon_tconf:check_plain(emqx_conf_schema, #{<<"node">> => Node}, #{required => false}, [
+            node
+        ])
+    end,
+    Refused = fun(Keys, Transport, Db) ->
+        ?assertThrow(
+            {emqx_conf_schema, [
+                #{
+                    kind := validation_error,
+                    validation_name := validate_rpc_transport,
+                    result := #{keys := Keys}
+                }
+            ]},
+            Check(Transport, Db)
+        )
+    end,
+    GenRpcModule = #{<<"rpc_module">> => <<"gen_rpc">>},
+    [
+        {"defaults", ?_assertMatch(#{}, Check(<<"dist_only">>, #{}))},
+        {"gen_rpc keeps gen_rpc db", ?_assertMatch(#{}, Check(<<"gen_rpc">>, GenRpcModule))},
+        {"dist keeps gen_rpc db", ?_assertMatch(#{}, Check(<<"dist">>, GenRpcModule))},
+        {"rpc_module", ?_test(Refused(["node.rpc_module"], <<"dist_only">>, GenRpcModule))},
+        {"shard transports",
+            ?_test(
+                Refused(
+                    ["node.default_shard_transport", "node.shard_transports.emqx_shard"],
+                    <<"dist_only">>,
+                    #{
+                        <<"default_shard_transport">> => <<"gen_rpc">>,
+                        <<"shard_transports">> => #{<<"emqx_shard">> => <<"gen_rpc">>}
+                    }
+                )
+            )}
+    ].
+
 %% `node.dirty_io_schedulers = auto' (the default) resolves to the historical
 %% fixed default of 8 when the resolved `node.schedulers' value is above 2,
 %% and to 4 otherwise -- see `resolve_dirty_io_schedulers/2'.

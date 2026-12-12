@@ -91,6 +91,17 @@ dist_buffer_size.desc:
 dist_buffer_size.label:
 """Erlang's dist buffer size(KB)"""
 
+node_rpc_transport.desc:
+"""The transport for the RPCs between EMQX nodes, including forwarded messages. A restart is required.<br/>
+- <code>gen_rpc</code>: use gen_rpc. This is the default.<br/>
+- <code>dist</code>: use Erlang distribution. All nodes must run EMQX 7.0 or later. gen_rpc still listens, so that nodes that use <code>gen_rpc</code> can still send to this node. Use this value while you change a running cluster.<br/>
+- <code>dist_only</code>: use Erlang distribution. gen_rpc does not listen. Set it only when all nodes use <code>dist</code> or <code>dist_only</code>.<br/>
+Erlang distribution uses less CPU for each message. But it has one connection between two nodes, so a large message or a lost packet delays all messages behind it. When that connection is full, the publishers on the sending node wait. gen_rpc uses <code>rpc.client_num</code> connections, and it queues messages in memory when the network is full.<br/>
+With <code>dist</code> or <code>dist_only</code>, only <code>rpc.mode</code> and <code>rpc.call_receive_timeout</code> apply. The other <code>rpc</code> settings have no effect on sending."""
+
+node_rpc_transport.label:
+"""RPC Transport"""
+
 dist_listen_options.desc:
 """Erlang's distribution listener port options for performance tuning.
 Defines a list of extra socket options to be used when opening the listening socket for a distributed Erlang node.
