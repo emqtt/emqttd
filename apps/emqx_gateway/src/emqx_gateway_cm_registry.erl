@@ -9,6 +9,11 @@
 
 -behaviour(gen_server).
 
+-elvis([
+    {elvis_style, no_common_caveats_call, disable},
+    {elvis_style, atom_naming_convention, disable}
+]).
+
 -export([start_link/1]).
 
 -export([
@@ -116,7 +121,7 @@ init([Name]) ->
         ]}
     ]),
     ok = mria:wait_for_tables([Tab]),
-    ok = ekka:monitor(membership),
+    ok = mria_membership:monitor(membership, self(), true),
     {ok, #{name => Name}}.
 
 handle_call(Req, _From, State) ->

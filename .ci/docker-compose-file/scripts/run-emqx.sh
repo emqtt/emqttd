@@ -5,7 +5,6 @@ emqx_node1_envfile=.ci/docker-compose-file/conf.node1.env
 emqx_node2_envfile=.ci/docker-compose-file/conf.node2.env
 
 emqx_image_tag=""
-emqx_db_backend="mnesia"
 emqx_env_overrides=()
 emqx_tcp_backend=""
 
@@ -46,11 +45,6 @@ append_conf() {
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --db-backend)
-      [ -z "${2:-}" ] && usage_error "${1} requires a value"
-      emqx_db_backend="$2"
-      shift 2
-      ;;
     --override)
       [[ "${2:-}" != EMQX_*=* ]] && usage_error "override must be in EMQX_KEY=VALUE form: ${2}"
       emqx_env_overrides+=("$2")
@@ -83,23 +77,11 @@ if [ -z "${emqx_image_tag}" ]; then
   usage_error "Docker image tag is required"
 fi
 
-case "${emqx_db_backend}" in
-  rlog)
-    append_conf node1 "EMQX_NODE__DB_BACKEND=rlog"                     \
-                      "EMQX_NODE__DB_ROLE=core"                        \
-                      "EMQX_CLUSTER__STATIC__SEEDS=[emqx@node1.emqx.io]"
-    append_conf node2 "EMQX_NODE__DB_BACKEND=rlog"                     \
-                      "EMQX_NODE__DB_ROLE=replicant"                   \
-                      "EMQX_CLUSTER__CORE_NODES=emqx@node1.emqx.io"    \
-                      "EMQX_CLUSTER__STATIC__SEEDS=[emqx@node1.emqx.io]"
-    ;;
-  mnesia)
-    append_conf all "EMQX_NODE__DB_BACKEND=mnesia"
-    ;;
-  *)
-    usage_error "Unknown DB backend: ${emqx_db_backend}"
-    ;;
-esac
+append_conf node1 "EMQX_NODE__DB_ROLE=core"                        \
+                  "EMQX_CLUSTER__STATIC__SEEDS=[emqx@node1.emqx.io]"
+append_conf node2 "EMQX_NODE__DB_ROLE=replicant"                   \
+                  "EMQX_CLUSTER__CORE_NODES=emqx@node1.emqx.io"    \
+                  "EMQX_CLUSTER__STATIC__SEEDS=[emqx@node1.emqx.io]"
 
 append_conf all "EMQX_MQTT__RETRY_INTERVAL=2s"     \
                 "EMQX_MQTT__MAX_TOPIC_ALIAS=10"    \
@@ -120,7 +102,7 @@ append_conf all "${emqx_env_overrides[@]}"
 is_node_up() {
   local node="$1"
   docker exec -i "$node" \
-         bash -c "emqx eval \"['emqx@node1.emqx.io','emqx@node2.emqx.io'] = maps:get(running_nodes, ekka_cluster:info()).\"" > /dev/null 2>&1
+         bash -c "emqx eval \"['emqx@node1.emqx.io','emqx@node2.emqx.io'] = lists:sort(emqx:running_nodes()).\"" > /dev/null 2>&1
 }
 
 is_node_listening() {

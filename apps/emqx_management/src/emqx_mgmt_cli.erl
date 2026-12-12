@@ -146,66 +146,86 @@ broker_audit_args(Args) -> Args.
 %%-----------------------------------------------------------------------------
 %% @doc Cluster with other nodes
 
-cluster(["join", SNode]) ->
-    case emqx_cluster:join(ekka_node:parse_name(SNode)) of
-        ok ->
-            emqx_ctl:print("Join the cluster successfully.~n"),
-            %% FIXME: running status on the replicant immediately
-            %% after join produces stale output
-            mria_rlog:role() =:= core andalso
+cluster(["join" | Args]) ->
+    maybe
+        {ok, Node, Intent} ?=
+            case Args of
+                ["--force", SNode] ->
+                    {ok, ekka_node:parse_name(SNode), force_join};
+                [SNode] ->
+                    {ok, ekka_node:parse_name(SNode), join};
+                _ ->
+                    cluster([]),
+                    error
+            end,
+        case emqx_cluster:join(Node, Intent) of
+            ok ->
+                emqx_ctl:print("Joined the cluster successfully.~n"),
                 cluster(["status"]),
-            ok;
-        ignore ->
-            emqx_ctl:print("Ignore.~n");
-        {error, Reason} = Error ->
-            emqx_ctl:print("Failed to join the cluster: ~0p~n", [Reason]),
-            Error
+                ok;
+            ignore ->
+                emqx_ctl:print("Ignore.~n");
+            {error, Reason} = Error ->
+                format_cluster_error(
+                    "Failed to join the cluster",
+                    Reason
+                ),
+                Error
+        end
     end;
-cluster(["leave"]) ->
-    Safeguards = cluster_leave_safeguards(),
-    case Safeguards of
-        [] ->
-            _ = maybe_disable_autocluster(),
-            case emqx_cluster:leave() of
-                ok ->
-                    emqx_ctl:print("Leave the cluster successfully.~n"),
-                    cluster(["status"]);
-                {error, Reason} = Error ->
-                    emqx_ctl:print("Failed to leave the cluster: ~0p~n", [Reason]),
-                    Error
-            end;
-        _ ->
-            lists:foreach(
-                fun
-                    (nonempty_ds_site) ->
-                        emqx_ctl:warning(
-                            "Operation is unsafe: "
-                            "Node is still responsible for one or more DS shard replicas. "
-                            "Consult `emqx ctl ds info' for details.~n"
-                        );
-                    (Reason) ->
-                        emqx_ctl:warning("Operation is unsafe: ~p.~n", [Reason])
-                end,
-                Safeguards
-            ),
-            {error, Safeguards}
+cluster(["leave" | Args]) ->
+    maybe
+        {ok, Intent} ?=
+            case Args of
+                [] ->
+                    {ok, leave};
+                ["--force"] ->
+                    {ok, force_kick};
+                _ ->
+                    %% Print usage:
+                    cluster([]),
+                    error
+            end,
+        _ = maybe_disable_autocluster(),
+        case emqx_cluster:leave(Intent) of
+            ok ->
+                emqx_ctl:print("Leave the cluster successfully.~n"),
+                cluster(["status"]);
+            {error, Reason} = Error ->
+                format_cluster_error(
+                    "Failed to leave the cluster",
+                    Reason
+                ),
+                Error
+        end
     end;
-cluster(["force-leave", SNode]) ->
-    Node = ekka_node:parse_name(SNode),
-    case emqx_cluster:force_leave(Node) of
-        ok ->
-            case emqx_cluster_rpc:force_leave_clean(Node) of
-                ok ->
-                    emqx_ctl:print("Remove the node from cluster successfully.~n"),
-                    cluster(["status"]);
-                {error, Reason} = Error ->
-                    emqx_ctl:print("Failed to remove the node from cluster: ~0p~n", [Reason]),
-                    Error
-            end;
-        ignore ->
-            emqx_ctl:print("Ignore.~n");
-        {error, Error} ->
-            emqx_ctl:print("Failed to remove the node from cluster: ~0p~n", [Error])
+cluster(["force-leave" | Args]) ->
+    maybe
+        {ok, SNode, Intent} ?=
+            case Args of
+                [N] ->
+                    {ok, N, by_remote};
+                ["--force", N] ->
+                    {ok, N, force_kick};
+                _ ->
+                    %% Print usage:
+                    cluster([]),
+                    error
+            end,
+        Node = ekka_node:parse_name(SNode),
+        case emqx_cluster:force_leave(Node, Intent) of
+            ok ->
+                emqx_ctl:print("Remove the node from cluster successfully.~n"),
+                cluster(["status"]);
+            ignore ->
+                emqx_ctl:print("Ignore.~n");
+            {error, Reason} = Error ->
+                format_cluster_error(
+                    "Failed to remove the node from cluster",
+                    Reason
+                ),
+                Error
+        end
     end;
 cluster(["status"]) ->
     emqx_ctl:print("Cluster status: ~p~n", [cluster_info()]);
@@ -229,8 +249,8 @@ cluster(["core", "rebalance", "abort"]) ->
 cluster(_) ->
     emqx_ctl:usage([
         {"cluster join <Node>", "Join the cluster"},
-        {"cluster leave", "Leave the cluster"},
-        {"cluster force-leave <Node>", "Force the node leave from cluster"},
+        {"cluster leave [--force]", "Leave the cluster"},
+        {"cluster force-leave [--force] <Node>", "Force the node leave from cluster"},
         {"cluster status [--json]", "Cluster status"},
         {"cluster discovery enable", "Enable and run automatic cluster discovery (if configured)"},
         {"cluster core rebalance plan", "Plan rebalancing of replicants against cores"},
@@ -241,8 +261,14 @@ cluster(_) ->
 
 cluster_audit_args(Args) -> Args.
 
-cluster_leave_safeguards() ->
-    ds_cluster_leave_safeguards().
+format_cluster_error(_, nonempty_ds_site) ->
+    emqx_ctl:warning(
+        "Operation is unsafe: "
+        "Node is still responsible for one or more DS shard replicas. "
+        "Consult `emqx ctl ds info' for details.~n"
+    );
+format_cluster_error(Msg, Reason) ->
+    emqx_ctl:print("~s: ~0p~n", [Msg, Reason]).
 
 %% sort lists for deterministic output
 sort_map_list_fields(Map) when is_map(Map) ->
@@ -259,23 +285,17 @@ sort_map_list_field(Field, Map) ->
     end.
 
 enable_autocluster() ->
-    ok = ekka:enable_autocluster(),
-    _ = ekka:autocluster(emqx),
+    classy_autocluster:enable(),
     emqx_ctl:print("Automatic cluster discovery enabled.~n").
 
 maybe_disable_autocluster() ->
-    case ekka:autocluster_enabled() of
-        true ->
-            ok = ekka:disable_autocluster(),
-            emqx_ctl:print(
-                "Automatic cluster discovery is disabled on this node: ~p to avoid"
-                " re-joining the same cluster again, if the node is not stopped soon."
-                " To enable it run: 'emqx ctl cluster discovery enable' or restart the node.~n",
-                [node()]
-            );
-        false ->
-            ok
-    end.
+    classy_autocluster:disable(),
+    emqx_ctl:print(
+        "Automatic cluster discovery is disabled on this node: ~p to avoid"
+        " re-joining the same cluster again, if the node is not stopped soon."
+        " To enable it run: 'emqx ctl cluster discovery enable' or restart the node.~n",
+        [node()]
+    ).
 
 %%--------------------------------------------------------------------
 %% @doc Query clients
@@ -1837,13 +1857,6 @@ do_ds(_) ->
         {"ds forget <site>", "Remove a site from the list of known sites"}
     ]).
 
-ds_cluster_leave_safeguards() ->
-    case emqx_mgmt_api_ds:is_enabled() andalso emqx_mgmt_api_ds:shards_of_this_site() of
-        [_ | _] -> [nonempty_ds_site];
-        [] -> [];
-        false -> []
-    end.
-
 string_to_ds_dbs("all") ->
     [DB || {DB, builtin_raft} <- emqx_ds:which_dbs()];
 string_to_ds_dbs(DBStr) ->
@@ -2033,10 +2046,23 @@ with_log(Fun, Msg) ->
 cluster_info() ->
     RunningNodes = safe_call_mria(running_nodes, [], []),
     StoppedNodes = safe_call_mria(cluster_nodes, [stopped], []),
-    #{
-        running_nodes => RunningNodes,
-        stopped_nodes => StoppedNodes
-    }.
+    maps:merge(
+        #{
+            running_nodes => RunningNodes,
+            stopped_nodes => StoppedNodes
+        },
+        maps:filter(
+            fun
+                (mria_compatible, _) ->
+                    false;
+                (emqx_same_vsn, _) ->
+                    false;
+                (K, _) ->
+                    is_atom(K)
+            end,
+            classy:node_sets()
+        )
+    ).
 
 %% CLI starts before mria, so we should handle errors gracefully:
 safe_call_mria(Fun, Args, OnFail) ->

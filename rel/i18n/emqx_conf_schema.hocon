@@ -220,11 +220,7 @@ cluster_etcd_server.desc:
 cluster_etcd_server.label:
 """Cluster Etcd Server"""
 
-db_backend.desc:
-"""Select the backend for the embedded database.<br/>
-<code>rlog</code> is the default backend,
-that is suitable for very large clusters.<br/>
-<code>mnesia</code> is a backend that offers decent performance in small clusters."""
+db_backend.desc: "This parameter is deprecated and no longer has any effect. EMQX always uses `rlog` backend."
 
 db_backend.label:
 """DB Backend"""

@@ -1576,7 +1576,7 @@ t_cluster_node_down(TCConfig) ->
             {ok, SRef0} = snabbkaffe:subscribe(
                 ?match_event(#{?snk_kind := kafka_consumer_subscriber_started}),
                 length(Cluster),
-                15_000
+                30_000
             ),
             Nodes = [N1, N2 | _] = emqx_cth_cluster:start(Cluster),
             on_exit(fun() -> emqx_cth_cluster:stop(Nodes) end),

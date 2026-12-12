@@ -26,13 +26,28 @@ start(_Type, _Args) ->
     Reader = fun emqx_license:read_license/0,
     case validate_license(Reader) of
         ok ->
-            Tables = emqx_license_session_hwm:create_tables(),
-            ok = mria:wait_for_tables(Tables),
-            ok = emqx_license:load(),
-            emqx_license_sup:start_link(Reader);
+            case create_tables() of
+                ok ->
+                    ok = emqx_license:load(),
+                    emqx_license_sup:start_link(Reader);
+                {error, stopping} ->
+                    %% The run level drops, for example for a cluster join,
+                    %% and this app is stopped next. A start failure would
+                    %% shut the node down: emqx_license is permanent.
+                    %% Start with no supervisor: the application master
+                    %% traps exits, so it can stop itself as the child.
+                    ?SLOG(info, #{msg => "license_app_start_skipped", reason => stopping}),
+                    {ok, self()}
+            end;
         {error, 'SINGLE_NODE_LICENSE'} ->
             {error,
                 "SINGLE_NODE_LICENSE, make sure this node and peer nodes are configured with a valid license"}
+    end.
+
+create_tables() ->
+    maybe
+        {ok, Tables} ?= emqx_license_session_hwm:create_tables(),
+        mria:wait_for_tables(Tables)
     end.
 
 stop(_State) ->

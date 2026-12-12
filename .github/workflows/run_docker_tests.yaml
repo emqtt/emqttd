@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         profile:
-          - ["emqx-enterprise", "emqx/emqx-enterprise:5.4.0"]
+          - ["emqx-enterprise", "emqx/emqx-enterprise:6.0.4"]
 
     env:
       EMQX_NAME: ${{ matrix.profile[0] }}
@@ -42,7 +42,7 @@ jobs:
           docker compose up --abort-on-container-exit --exit-code-from selenium
       - name: test two nodes cluster with proto_dist=inet_tls in docker
         run: |
-          export LICENSE_KEY1='default' # for old version
+          export LICENSE_KEY1='evaluation' # for old version
           export LICENSE_KEY2='evaluation' # for new version
           ## The two images do not ship the same CA, and the new one requires a
           ## client certificate, so give both nodes one PKI to verify against.
@@ -66,7 +66,7 @@ jobs:
         shell: bash
     env:
       EMQX_NAME: ${{ matrix.profile }}
-      CI_EMQX_DB_BACKEND: ${{ matrix.profile == 'emqx-enterprise' && 'rlog' || 'mnesia' }}
+      CI_EMQX_DB_BACKEND: ${{ matrix.profile == 'emqx-enterprise' && 'rlog' }}
 
     strategy:
       fail-fast: false
@@ -100,7 +100,6 @@ jobs:
         timeout-minutes: 5
         run: |
           .ci/docker-compose-file/scripts/run-emqx.sh $CI_EMQX_DOCKER_IMAGE_TAG \
-            --db-backend $CI_EMQX_DB_BACKEND \
             --override EMQX_FEATURES=${{ matrix.features }} \
             ${{ matrix.overrides }}
 
@@ -160,6 +159,6 @@ jobs:
           echo "CI_EMQX_DOCKER_IMAGE_TAG=$EMQX_TAG" | tee -a $GITHUB_ENV
       - name: run emqx
         timeout-minutes: 5
-        run: .ci/docker-compose-file/scripts/run-emqx.sh $CI_EMQX_DOCKER_IMAGE_TAG --db-backend rlog
+        run: .ci/docker-compose-file/scripts/run-emqx.sh $CI_EMQX_DOCKER_IMAGE_TAG
       - name: test node_dump
         run: docker exec node1.emqx.io node_dump

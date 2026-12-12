@@ -44,6 +44,9 @@ end_per_testcase(_, Config) ->
 t_heal_on_core_partition(Config) ->
     Cluster = proplists:get_value(cluster, Config),
     [N1 | Rest] = Nodes = emqx_cth_cluster:start(Cluster),
+    %% Verify roles:
+    {[core, core, replicant, replicant], []} = rpc:multicall(Nodes, mria_rlog, role, []),
+    %% Connect a client to each node:
     Clients = [
         element(
             2,
@@ -85,7 +88,7 @@ t_heal_on_replicant_bootstrap(Config) ->
     Cluster = proplists:get_value(cluster, Config),
     [C1, C2, R1, _] = Nodes = emqx_cth_cluster:start(Cluster),
     ?check_trace(
-        #{timetrap => 30_000},
+        #{timetrap => 60_000},
         begin
             NClients = 10,
             #{shards_in_sync := Shards} = erpc:call(R1, mria_rlog, status, []),

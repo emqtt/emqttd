@@ -36,8 +36,27 @@ init_per_testcase(_Case, Config) ->
     emqx_config:put([license, high_watermark_timezone], <<"+00:00">>),
     Config.
 
+end_per_testcase(t_app_start_while_stopping, _Config) ->
+    meck:unload(),
+    {ok, _} = application:ensure_all_started(emqx_license),
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm);
 end_per_testcase(_Case, _Config) ->
     {atomic, ok} = mria:clear_table(emqx_license_session_hwm).
+
+-doc """
+When mria refuses to create the table because the run level drops, the
+permanent app still starts, with no supervisor, so the node does not shut down.
+""".
+t_app_start_while_stopping(_Config) ->
+    ok = application:stop(emqx_license),
+    ok = meck:new(mria, [passthrough, no_history]),
+    ok = meck:expect(mria, create_table, fun
+        (emqx_license_session_hwm, _) -> {error, stopping};
+        (Name, Def) -> meck:passthrough([Name, Def])
+    end),
+    ?assertEqual(ok, application:start(emqx_license)),
+    ?assertEqual(undefined, whereis(emqx_license_sup)),
+    ?assertEqual(ok, application:stop(emqx_license)).
 
 -doc "A single day produces one row; lower observations do not reduce the peak.".
 t_daily_high_watermark(_Config) ->

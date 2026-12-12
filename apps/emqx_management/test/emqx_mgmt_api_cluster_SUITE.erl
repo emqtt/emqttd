@@ -8,6 +8,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
+-include_lib("snabbkaffe/include/test_macros.hrl").
 
 %%------------------------------------------------------------------------------
 %% Defs
@@ -208,17 +209,25 @@ t_cluster_invite_api_timeout(Config) ->
         [delete, #{bindings => #{node => atom_to_binary(Core2)}}]
     ),
 
-    %% assert the cluster is updated
-    {200, Core1Resp2} = rpc:call(Core1, emqx_mgmt_api_cluster, cluster_topology, [get, #{}]),
-    ?assertMatch(
-        [
-            #{
-                core_node := Core1,
-                replicant_nodes :=
-                    [#{node := Replicant, streams := _}]
-            }
-        ],
-        lists:sort(Core1Resp2)
+    %% assert the cluster is updated.  The membership change reaches the
+    %% node sets asynchronously (classy propagates it through the
+    %% membership process), so poll the topology:
+    ?retry(
+        200,
+        50,
+        begin
+            {200, Core1Resp2} = rpc:call(Core1, emqx_mgmt_api_cluster, cluster_topology, [get, #{}]),
+            ?assertMatch(
+                [
+                    #{
+                        core_node := Core1,
+                        replicant_nodes :=
+                            [#{node := Replicant, streams := _}]
+                    }
+                ],
+                lists:sort(Core1Resp2)
+            )
+        end
     ),
 
     %% assert timeout parameter checking
@@ -245,20 +254,29 @@ t_cluster_invite_api_timeout(Config) ->
         {200},
         Invite(Core2, 15000)
     ),
-    {200, Core1Resp3} = rpc:call(Core1, emqx_mgmt_api_cluster, cluster_topology, [get, #{}]),
-    ?assertMatch(
-        [
-            #{
-                core_node := Core1,
-                replicant_nodes :=
-                    [#{node := Replicant, streams := _}]
-            },
-            #{
-                core_node := Core2,
-                replicant_nodes := _
-            }
-        ],
-        lists:sort(Core1Resp3)
+    %% The invite returns once the join call completes, but the
+    %% membership change still reaches the node sets asynchronously, so
+    %% poll the topology:
+    ?retry(
+        200,
+        50,
+        begin
+            {200, Core1Resp3} = rpc:call(Core1, emqx_mgmt_api_cluster, cluster_topology, [get, #{}]),
+            ?assertMatch(
+                [
+                    #{
+                        core_node := Core1,
+                        replicant_nodes :=
+                            [#{node := Replicant, streams := _}]
+                    },
+                    #{
+                        core_node := Core2,
+                        replicant_nodes := _
+                    }
+                ],
+                lists:sort(Core1Resp3)
+            )
+        end
     ).
 
 t_cluster_invite_async(Config) ->
@@ -293,16 +311,23 @@ t_cluster_invite_async(Config) ->
         force_leave,
         [delete, #{bindings => #{node => atom_to_binary(Core2)}}]
     ),
-    %% assert the cluster is updated
-    {200, Core1Resp2} = rpc:call(Core1, emqx_mgmt_api_cluster, cluster_topology, [get, #{}]),
-    ?assertMatch(
-        [
-            #{
-                core_node := Core1,
-                replicant_nodes := _
-            }
-        ],
-        lists:sort(Core1Resp2)
+    %% assert the cluster is updated.  Same as above: the membership
+    %% change reaches the node sets asynchronously, so poll:
+    ?retry(
+        200,
+        50,
+        begin
+            {200, Core1Resp2} = rpc:call(Core1, emqx_mgmt_api_cluster, cluster_topology, [get, #{}]),
+            ?assertMatch(
+                [
+                    #{
+                        core_node := Core1,
+                        replicant_nodes := _
+                    }
+                ],
+                lists:sort(Core1Resp2)
+            )
+        end
     ),
 
     Invite = fun(Node) ->

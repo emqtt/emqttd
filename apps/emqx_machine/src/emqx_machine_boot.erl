@@ -4,12 +4,12 @@
 -module(emqx_machine_boot).
 
 -include_lib("emqx/include/logger.hrl").
+-include_lib("emqx/include/emqx_machine_rl.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 -export([post_boot/0]).
 -export([stop_apps/0, ensure_apps_started/0]).
 -export([sorted_reboot_apps/0]).
--export([start_autocluster/0]).
 -export([stop_port_apps/0]).
 -export([read_apps/0]).
 
@@ -35,7 +35,7 @@
 ]).
 
 %% If any of these applications crash, the entire EMQX node shuts down:
--define(BASIC_PERMANENT_APPS, [mria, ekka, esockd, emqx, emqx_license]).
+-define(BASIC_PERMANENT_APPS, [classy, mria, esockd, emqx, emqx_license]).
 
 %% These apps are optional, they may or may not be present in the
 %% release, depending on the build flags:
@@ -53,10 +53,6 @@ post_boot() ->
         release => emqx_app:get_release(),
         security_profile => emqx_security_profile:profile()
     }),
-    ok = start_autocluster(),
-    %% Boot is complete and the ekka join callbacks are registered
-    %% (start_autocluster/0 above): joining is safe from here on.
-    ok = emqx_cluster:set_booting(false),
     ignore.
 
 %% `bin/emqx' exports this variable for its own recursive call. The VM does not
@@ -74,13 +70,6 @@ print_vsn() ->
 % TEST
 -endif.
 
-start_autocluster() ->
-    ekka:callback(stop, fun emqx_machine_boot:stop_apps/0),
-    ekka:callback(start, fun emqx_machine_boot:ensure_apps_started/0),
-    %% returns 'ok' or a pid or 'any()' as in spec
-    _ = ekka:autocluster(emqx),
-    ok.
-
 stop_apps() ->
     ?SLOG(notice, #{msg => "stopping_emqx_apps"}),
     %% Shut the readiness gate first: `GET /status' reports not_running
@@ -93,6 +82,8 @@ stop_apps() ->
     ok = stop_listeners(),
     _ = emqx_alarm_handler:unload(),
     ok = emqx_conf_app:unset_config_loaded(),
+    %% Also covers a reboot at a constant run level, where the leave
+    %% action of the plugins level does not run:
     ok = emqx_plugins:ensure_stopped(),
     lists:foreach(fun stop_one_app/1, lists:reverse(sorted_reboot_apps())).
 
@@ -148,15 +139,18 @@ ensure_apps_started() ->
     %% so no client connects before plugin hooks are registered.
     ok = emqx_node_readiness:mark_not_ready(),
     lists:foreach(fun start_one_app/1, sorted_reboot_apps()),
-    %% Start plugin applications only after all EMQX applications are up,
-    %% so a plugin may depend on any of them.  Plugin apps are not part of
-    %% `sorted_reboot_apps/0'; `stop_apps/0' stops them explicitly via
-    %% `emqx_plugins:ensure_stopped/0'.
-    %% Note: this function is also the ekka cluster join/leave callback,
-    %% so plugins restart after a join as well (see `start_autocluster/0').
-    ok = emqx_plugins:ensure_started(),
-    ok = emqx_node_readiness:mark_ready(),
+    %% `emqx_machine:on_run_level/2' marks the node ready when the node
+    %% passes the accept-traffic level.  When the reboot happens without
+    %% a run level change, no hook fires, but `emqx_plugins_app' has
+    %% replayed the plugin start already:
+    ok = maybe_mark_ready(),
     ?tp(emqx_machine_boot_apps_started, #{}).
+
+maybe_mark_ready() ->
+    case classy:run_level() >= ?emqx_rl_accept_traffic of
+        true -> emqx_node_readiness:mark_ready();
+        false -> ok
+    end.
 
 start_one_app(App) ->
     ?SLOG(debug, #{msg => "starting_app", app => App}),
@@ -190,17 +184,21 @@ restart_type(App) ->
 %% the list of (re)started apps depends on release type/edition
 reboot_apps() ->
     ConfigApps0 = application:get_env(emqx_machine, applications, []),
-    BaseRebootApps = basic_reboot_apps(),
+    {BaseRebootApps, Protected} = basic_reboot_apps(),
     ConfigApps = lists:filter(fun(App) -> not lists:member(App, BaseRebootApps) end, ConfigApps0),
-    BaseRebootApps ++ ConfigApps.
+    (BaseRebootApps ++ ConfigApps) -- Protected.
 
 basic_reboot_apps() ->
     #{
+        protected := Protected,
         common_business_apps := CommonBusinessApps,
         ee_business_apps := EEBusinessApps
     } = read_apps(),
     BusinessApps = CommonBusinessApps ++ EEBusinessApps,
-    ?BASIC_REBOOT_APPS ++ (BusinessApps -- excluded_apps()).
+    {
+        ?BASIC_REBOOT_APPS ++ (BusinessApps -- excluded_apps()),
+        Protected
+    }.
 
 %% @doc Read business apps belonging to the current profile/edition.
 read_apps() ->

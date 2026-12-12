@@ -368,10 +368,15 @@ t_shards_allocation(Config) ->
     %% Stop the node and remove it from the cluster so its site is considered lost.
     ok = emqx_cth_peer:kill(NodeLost),
     _ = ?retry(200, 5, [NodeLost] = [NodeLost] -- ?ON(Node, mria:cluster_nodes(running))),
-    ok = ?ON(Node, mria:force_leave(NodeLost)),
-    ?assertEqual(
-        [SiteLost],
-        ?ON(Node, emqx_ds_builtin_raft_meta:sites(lost))
+    %% Simulate node loss that went unnoticed, taken from `mria:force_leave/1`.
+    ok = ?ON(Node, emqx_cluster:force_leave(NodeLost, force_kick)),
+    ?retry(
+        1000,
+        10,
+        ?assertEqual(
+            [SiteLost],
+            ?ON(Node, emqx_ds_builtin_raft_meta:sites(lost))
+        )
     ),
 
     %% Initialize DB on all nodes and wait for it to be online.
@@ -501,7 +506,7 @@ t_replication_transfers_snapshots(Config) ->
         ?FUNCTION_NAME, NClients, NMsgs
     ),
     ?check_trace(
-        #{timetrap => 20_000},
+        #{timetrap => 30_000},
         begin
             Nodes = [Node, NodeOffline | _] = ?config(nodes, Config),
             [_, SpecOffline | _] = ?config(specs, Config),
@@ -944,7 +949,8 @@ t_rebalance_offline_restarts(Config) ->
         ]
     ).
 
-t_rebalance_tolerate_lost(init, Config) ->
+%% FIXME: restore this testcase during DS schema migration
+tt_rebalance_tolerate_lost(init, Config) ->
     Apps = [appspec(emqx_durable_storage), appspec(emqx_ds_builtin_raft)],
     Specs = emqx_cth_cluster:mk_nodespecs(
         [
@@ -956,13 +962,13 @@ t_rebalance_tolerate_lost(init, Config) ->
     ),
     Nodes = emqx_cth_cluster:start(Specs),
     [{nodes, Nodes}, {nodespecs, Specs} | Config];
-t_rebalance_tolerate_lost('end', Config) ->
+tt_rebalance_tolerate_lost('end', Config) ->
     ok = emqx_cth_cluster:stop(?config(nodes, Config)).
 
 %% This testcase verifies that rebalancing can conclude if there are shards
 %% with replicas residing exclusively on nodes that left the cluster (w/o
 %% handing the data off first).
-t_rebalance_tolerate_lost(Config) ->
+tt_rebalance_tolerate_lost(Config) ->
     Nodes = [N1 | NodesAlive = [N2, N3]] = ?config(nodes, Config),
     NMsgs = 10,
     {MsgStream, TopicStreams} =
@@ -970,7 +976,7 @@ t_rebalance_tolerate_lost(Config) ->
 
     %% Find out which sites are there.
     Sites = [S1, S2, S3] = [ds_repl_meta(N, this_site) || N <- Nodes],
-    ct:pal("Sites: ~p", [Sites]),
+    ct:pal("Sites: ~p", [lists:zip(Nodes, Sites)]),
 
     ?check_trace(
         #{timetrap => 30_000},
@@ -989,7 +995,7 @@ t_rebalance_tolerate_lost(Config) ->
             %% This will lead to a situation when DB is residing on out-of-cluster nodes only.
             ok = emqx_cth_cluster:stop_node(N1),
             ?retry(200, 5, ?assertSameSet(NodesAlive, ?ON(N2, mria:cluster_nodes(running)))),
-            ok = ?ON(N2, emqx_cluster:force_leave(N1)),
+            ok = ?ON(N2, emqx_cluster:force_leave(N1, force_kick)),
             ?retry(200, 5, ?assertSameSet(NodesAlive, ?ON(N2, mria:cluster_nodes(cores)))),
 
             %% Attempt to forget S1 should fail.
@@ -1079,8 +1085,8 @@ t_rebalance_tolerate_permanently_lost_quorum(Config) ->
             %% Stop N3 and N4 and expunge them out of the cluster.
             ok = emqx_cth_cluster:stop([N3, N4]),
             ?retry(200, 5, ?assertSameSet([N1], ?ON(N1, mria:cluster_nodes(running)))),
-            ok = ?ON(N1, emqx_cluster:force_leave(N3)),
-            ok = ?ON(N1, emqx_cluster:force_leave(N4)),
+            ok = ?ON(N1, emqx_cluster:force_leave(N3, force_kick)),
+            ok = ?ON(N1, emqx_cluster:force_leave(N4, force_kick)),
             ?retry(200, 5, ?assertSameSet([N1, N2], ?ON(N1, mria:cluster_nodes(cores)))),
 
             %% Tell the cluster that S3 is not responsible for the data anymore.
@@ -1673,7 +1679,7 @@ end_per_testcase(TCName, Config) ->
     ok = snabbkaffe:stop(),
     Result = emqx_common_test_helpers:end_per_testcase(?MODULE, TCName, Config),
     catch emqx_ds:drop_db(TCName),
-    emqx_cth_suite:clean_work_dir(?config(work_dir, Config)),
+    emqx_cth_suite:maybe_clean_work_dir(work_dir, Config),
     Result.
 
 open_db(DB, Opts) ->

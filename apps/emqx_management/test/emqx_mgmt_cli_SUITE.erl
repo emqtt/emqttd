@@ -114,105 +114,82 @@ t_print_command_audit_level(_Config) ->
 t_unknown_command(_Config) ->
     ?assertMatch({error, _}, emqx_ctl:run_command(["pr18794_unknown_command"])).
 
-t_cluster(_Config) ->
-    SelfNode = node(),
-    FakeNode = 'fake@127.0.0.1',
+t_cluster(Config) ->
+    %% This used to mock `mria_mnesia:running_nodes/0' and seed a fake
+    %% node, but the cluster CLI operates on the classy membership: a
+    %% node that is not a classy member has no site, so `force-leave'
+    %% cannot resolve it and cannot clean up its cluster RPC entries.
+    %% Exercise the commands against a real two-node cluster instead.
+    Apps = [emqx, emqx_conf, emqx_ctl, emqx_management],
+    NodeSpecs = emqx_cth_cluster:mk_nodespecs(
+        [
+            {t_cluster_1, #{role => core, apps => Apps}},
+            {t_cluster_2, #{role => core, apps => Apps}}
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
+    ),
+    Nodes = [N1, N2] = emqx_cth_cluster:start(NodeSpecs),
+    ok = emqx_common_test_helpers:on_exit(fun() -> emqx_cth_cluster:stop(Nodes) end),
+    ok = lists:foreach(fun(N) -> ok = erpc:call(N, emqx_mgmt_cli, load, []) end, Nodes),
+    %% The MFA is replayed by the cluster RPC machinery on every node,
+    %% and `apply_mfa' appends the options map as its last argument and
+    %% requires an `ok' return, so use the suite's own `format/2':
     MFA = {?MODULE, format, [""]},
-    meck:new(mria_mnesia, [non_strict, passthrough, no_link]),
-    meck:expect(mria_mnesia, running_nodes, 0, [SelfNode, FakeNode]),
     {atomic, {ok, TnxId, _}} =
-        mria:transaction(
-            emqx_cluster_rpc_shard,
-            fun emqx_cluster_rpc:init_mfa/2,
-            [SelfNode, MFA]
+        erpc:call(
+            N1,
+            mria,
+            transaction,
+            [emqx_cluster_rpc_shard, fun emqx_cluster_rpc:init_mfa/2, [N1, MFA]]
         ),
-    emqx_cluster_rpc:maybe_init_tnx_id(FakeNode, TnxId),
-    ?assertMatch(
-        {atomic, [
-            #{
-                node := SelfNode,
-                mfa := MFA,
-                created_at := _,
-                tnx_id := TnxId,
-                initiator := SelfNode
-            },
-            #{
-                node := FakeNode,
-                mfa := MFA,
-                created_at := _,
-                tnx_id := TnxId,
-                initiator := SelfNode
-            }
-        ]},
-        emqx_cluster_rpc:status()
-    ),
-    %% cluster join <Node>        # Join the cluster
-    %% cluster leave              # Leave the cluster
-    %% cluster force-leave <Node> # Force the node leave from cluster
-    %% cluster status             # Cluster status
-    emqx_ctl:run_command(["cluster", "status"]),
-
-    ?assertEqual(
-        {error, {node_down, 'nosuchnode@127.0.0.1'}},
-        emqx_ctl:run_command(["cluster", "join", "nosuchnode@127.0.0.1"])
-    ),
-
-    emqx_ctl:run_command(["cluster", "force-leave", atom_to_list(FakeNode)]),
-    ?assertMatch(
-        {atomic, [
-            #{
-                node := SelfNode,
-                mfa := MFA,
-                created_at := _,
-                tnx_id := TnxId,
-                initiator := SelfNode
-            }
-        ]},
-        emqx_cluster_rpc:status()
-    ),
-    meck:unload(mria_mnesia),
-    ok.
-
--doc """
-Verifies that `cluster join' is refused with a readable error while node
-boot is still in progress, and allowed again once boot is complete.
-""".
-t_cluster_join_refused_while_booting(_Config) ->
-    ok = emqx_cluster:set_booting(true),
-    try
+    %% The transaction replicates to the second node asynchronously;
+    %% wait for its commit entry to show up in the status:
+    ?retry(
+        200,
+        100,
         ?assertMatch(
-            {error, "This node has not fully booted" ++ _},
-            emqx_ctl:run_command(["cluster", "join", "nosuchnode@127.0.0.1"])
+            {atomic, [
+                #{
+                    node := N1,
+                    mfa := MFA,
+                    created_at := _,
+                    tnx_id := TnxId,
+                    initiator := N1
+                },
+                #{
+                    node := N2,
+                    mfa := MFA,
+                    created_at := _,
+                    tnx_id := TnxId,
+                    initiator := N1
+                }
+            ]},
+            erpc:call(N1, emqx_cluster_rpc, status, [])
         )
-    after
-        ok = emqx_cluster:set_booting(false)
-    end,
-    %% after boot completes the same command proceeds to the peer check
+    ),
+    ok = erpc:call(N1, emqx_ctl, run_command, [["cluster", "status"]]),
+
     ?assertEqual(
         {error, {node_down, 'nosuchnode@127.0.0.1'}},
-        emqx_ctl:run_command(["cluster", "join", "nosuchnode@127.0.0.1"])
+        erpc:call(N1, emqx_ctl, run_command, [["cluster", "join", "nosuchnode@127.0.0.1"]])
     ),
-    ok.
 
--doc """
-Verifies that on a replicant node `cluster join' is NOT refused while boot is
-in progress: a replicant cannot finish booting without a core node, so a
-mid-boot join is what bootstraps it under manual cluster discovery. The
-command must proceed past the boot guard to the peer check.
-""".
-t_cluster_join_allowed_while_booting_on_replicant(_Config) ->
-    ok = meck:new(mria_rlog, [passthrough, no_history]),
-    ok = meck:expect(mria_rlog, role, fun() -> replicant end),
-    ok = emqx_cluster:set_booting(true),
-    try
-        ?assertEqual(
-            {error, {node_down, 'nosuchnode@127.0.0.1'}},
-            emqx_ctl:run_command(["cluster", "join", "nosuchnode@127.0.0.1"])
-        )
-    after
-        ok = emqx_cluster:set_booting(false),
-        ok = meck:unload(mria_rlog)
-    end,
+    %% Force-leaving a real cluster member cleans up its cluster RPC
+    %% entries (`emqx_cluster_rpc:on_kick_decided' runs the cleanup
+    %% while the kicked site is still resolvable):
+    ok = erpc:call(N1, emqx_ctl, run_command, [["cluster", "force-leave", atom_to_list(N2)]]),
+    ?assertMatch(
+        {atomic, [
+            #{
+                node := N1,
+                mfa := MFA,
+                created_at := _,
+                tnx_id := TnxId,
+                initiator := N1
+            }
+        ]},
+        erpc:call(N1, emqx_cluster_rpc, status, [])
+    ),
     ok.
 
 t_clients(_Config) ->
@@ -970,79 +947,6 @@ t_admin(_Config) ->
     %% admins del <Username>                          # Delete dashboard user
     ok.
 
-t_autocluster_leave('init', Config) ->
-    [Core1, Core2, Repl1, Repl2] =
-        Nodes = [
-            t_autocluster_leave_core1,
-            t_autocluster_leave_core2,
-            t_autocluster_leave_replicant1,
-            t_autocluster_leave_replicant2
-        ],
-    NodeNames = [emqx_cth_cluster:node_name(N) || N <- Nodes],
-    AppSpec = [
-        emqx,
-        {emqx_conf, #{
-            config => #{
-                cluster => #{
-                    discovery_strategy => static,
-                    static => #{seeds => NodeNames}
-                }
-            }
-        }},
-        emqx_management
-    ],
-    Cluster = emqx_cth_cluster:start(
-        [
-            {Core1, #{role => core, apps => AppSpec}},
-            {Core2, #{role => core, apps => AppSpec}},
-            {Repl1, #{role => replicant, apps => AppSpec}},
-            {Repl2, #{role => replicant, apps => AppSpec}}
-        ],
-        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
-    ),
-    [{cluster, Cluster} | Config];
-t_autocluster_leave('end', Config) ->
-    emqx_cth_cluster:stop(?config(cluster, Config)).
-
-t_autocluster_leave(Config) ->
-    [Core1, Core2, Repl1, Repl2] = Cluster = ?config(cluster, Config),
-    ClusterView = [lists:sort(rpc:call(N, emqx, running_nodes, [])) || N <- Cluster],
-    [View1, View2, View3, View4] = ClusterView,
-    ?assertEqual(lists:sort(Cluster), View1),
-    ?assertEqual(View1, View2),
-    ?assertEqual(View1, View3),
-    ?assertEqual(View1, View4),
-
-    rpc:call(Core2, emqx_mgmt_cli, cluster, [["leave"]]),
-    timer:sleep(1000),
-    %% Replicant nodes can discover Core2 which is now split from [Core1, Core2],
-    %% but they are  expected to ignore Core2,
-    %% since mria_lb must filter out core nodes that disabled discovery.
-    ?assertMatch([Core2], rpc:call(Core2, emqx, running_nodes, [])),
-    ?assertEqual(undefined, rpc:call(Core1, erlang, whereis, [ekka_autocluster])),
-    ?assertEqual(lists:sort([Core1, Repl1, Repl2]), rpc:call(Core1, emqx, running_nodes, [])),
-    ?assertEqual(lists:sort([Core1, Repl1, Repl2]), rpc:call(Repl1, emqx, running_nodes, [])),
-    ?assertEqual(lists:sort([Core1, Repl1, Repl2]), rpc:call(Repl2, emqx, running_nodes, [])),
-
-    rpc:call(Repl1, emqx_mgmt_cli, cluster, [["leave"]]),
-    timer:sleep(1000),
-    ?assertEqual(lists:sort([Core1, Repl2]), rpc:call(Core1, emqx, running_nodes, [])),
-
-    ct:pal("enabling discovery for core2"),
-    rpc:call(Core2, emqx_mgmt_cli, cluster, [["discovery", "enable"]]),
-    ct:pal("enabling discovery for repl1"),
-    rpc:call(Repl1, emqx_mgmt_cli, cluster, [["discovery", "enable"]]),
-    %% nodes will join and restart asyncly, may need more time to re-cluster
-    ct:pal("waiting recovery"),
-    ?retry(
-        1_000,
-        30,
-        ?assertEqual(
-            {ClusterView, []},
-            rpc:multicall(Cluster, emqx, running_nodes, [])
-        )
-    ).
-
 t_leave_rejected_ds_nonempty('init', Config) ->
     ok = snabbkaffe:start_trace(),
     AppSpec = [
@@ -1089,7 +993,7 @@ t_leave_rejected_ds_nonempty(Config) ->
     %% Should not be possible to leave, because there are shard replicas.
     ct:pal("N2 attempts to leave", []),
     ?assertEqual(
-        {error, [nonempty_ds_site]},
+        {error, nonempty_ds_site},
         ?ON(N2, emqx_mgmt_cli:cluster(["leave"]))
     ),
 
@@ -1124,7 +1028,7 @@ t_leave_rejected_ds_nonempty(Config) ->
     %% Should not be possible to leave, even if transitions are still in-progress.
     ct:pal("N1 attempts to leave", []),
     ?assertEqual(
-        {error, [nonempty_ds_site]},
+        {error, nonempty_ds_site},
         ?ON(N1, emqx_mgmt_cli:cluster(["leave"]))
     ).
 
