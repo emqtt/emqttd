@@ -52,13 +52,20 @@ all() ->
 
 groups() ->
     TCsQuic = [t_connect_clean_start_unresp_old_client],
+    %% These cases send raw MQTT frames over TCP or WebSocket.
+    TCsRaw = [
+        t_connect_max_packet_size_zero,
+        t_connack_too_large,
+        t_connack_too_large_resumed_session,
+        t_reauth_response_too_large
+    ],
     TCs = emqx_common_test_helpers:all(?MODULE) -- TCsQuic,
     [
         {tcp, [], TCs},
         {tcp_beam_framing, [], TCs},
         {tcp_socket, [], TCs},
         {ws, [], TCs},
-        {quic, [], TCs ++ TCsQuic}
+        {quic, [], (TCs -- TCsRaw) ++ TCsQuic}
     ].
 
 init_per_group(tcp, Config) ->
@@ -1466,6 +1473,7 @@ t_publish_wildtopic(Config) ->
 t_publish_payload_format_indicator(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Topic = nth(1, ?TOPICS),
+    %% A value other than 0 or 1 is allowed on purpose and forwarded unchanged.
     Properties = #{'Payload-Format-Indicator' => 233},
 
     {ok, Client1} = emqtt:start_link([{proto_ver, v5} | Config]),
@@ -2065,6 +2073,219 @@ t_shared_subscriptions_client_terminates_when_qos_eq_2(Config) ->
 
     ?assertEqual(1, counters:get(CRef, 1)),
     process_flag(trap_exit, false).
+
+-doc """
+A CONNECT with Maximum Packet Size 0 is rejected. The CONNACK does not fit
+in the client's Maximum Packet Size, so it is not sent, and the connection
+closes. The test sends raw frames, because a client with Maximum Packet
+Size 0 discards every packet it gets.
+""".
+t_connect_max_packet_size_zero(Config) ->
+    ClientId = <<"max_packet_size_zero">>,
+    Sock = raw_connect(Config, ClientId, true, #{'Maximum-Packet-Size' => 0}),
+    assert_closed_without_data(Sock),
+    ?assertEqual([], emqx_cm:lookup_channels(ClientId)).
+
+-doc """
+When the CONNACK is larger than the client's Maximum Packet Size, the CONNACK
+is not sent and the connection closes, so that the client does not wait for it.
+The test sends raw frames, so that a close by the broker is not confused with
+a parse error in the client.
+""".
+t_connack_too_large(Config) ->
+    ClientId = <<"connack_too_large">>,
+    Sock = raw_connect(Config, ClientId, true, #{'Maximum-Packet-Size' => 16}),
+    assert_closed_without_data(Sock),
+    ?retry(100, 50, ?assertEqual([], emqx_cm:lookup_channels(ClientId))).
+
+-doc """
+When the CONNACK does not fit and the session has a queued message that would
+fit, nothing is sent: the connection closes before the session is resumed.
+The close is a normal disconnect: `client.disconnected` runs, and the session
+and its queued message are kept until the next connection.
+""".
+t_connack_too_large_resumed_session(Config) ->
+    ConnFun = ?config(conn_fun, Config),
+    ClientId = <<"connack_too_large_resumed">>,
+    Topic = <<"t/r">>,
+    HookMFA = {?MODULE, notify_disconnected, [self(), ClientId]},
+    ok = emqx_hooks:add('client.disconnected', HookMFA, ?HP_HIGHEST),
+    try
+        connack_too_large_resumed_session(ConnFun, ClientId, Topic, Config)
+    after
+        emqx_hooks:del('client.disconnected', {?MODULE, notify_disconnected})
+    end.
+
+connack_too_large_resumed_session(ConnFun, ClientId, Topic, Config) ->
+    {ok, Sub} = emqtt:start_link([
+        {proto_ver, v5},
+        {clientid, ClientId},
+        {clean_start, true},
+        {properties, #{'Session-Expiry-Interval' => 60}}
+        | Config
+    ]),
+    {ok, _} = emqtt:ConnFun(Sub),
+    {ok, _, [?QOS_1]} = emqtt:subscribe(Sub, Topic, ?QOS_1),
+    ok = emqtt:disconnect(Sub),
+    ?assertReceive({client_disconnected, ClientId, _}, 5000),
+    {ok, Pub} = emqtt:start_link([{proto_ver, v5} | Config]),
+    {ok, _} = emqtt:ConnFun(Pub),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"x">>, ?QOS_1),
+    ok = emqtt:disconnect(Pub),
+    %% The queued PUBLISH is 11 bytes and fits; the CONNACK does not.
+    Sock = raw_connect(Config, ClientId, false, #{
+        'Maximum-Packet-Size' => 16, 'Session-Expiry-Interval' => 60
+    }),
+    assert_closed_without_data(Sock),
+    ?assertReceive({client_disconnected, ClientId, _}, 5000),
+    %% Resume the session with a normal client, then discard it.
+    {ok, Resumed} = emqtt:start_link([
+        {proto_ver, v5}, {clientid, ClientId}, {clean_start, false} | Config
+    ]),
+    {ok, _} = emqtt:ConnFun(Resumed),
+    ?assertReceive({publish, #{topic := Topic, payload := <<"x">>}}, 5000),
+    ok = emqtt:disconnect(Resumed).
+
+notify_disconnected(#{clientid := ClientId}, Reason, _ConnInfo, Pid, ClientId) ->
+    Pid ! {client_disconnected, ClientId, Reason},
+    ok;
+notify_disconnected(_ClientInfo, _Reason, _ConnInfo, _Pid, _ClientId) ->
+    ok.
+
+-doc """
+When the AUTH packet that answers a re-authentication is larger than the
+client's Maximum Packet Size, the AUTH packet is not sent and the connection
+closes. The close is a normal disconnect: `client.disconnected` runs.
+""".
+t_reauth_response_too_large(Config) ->
+    ClientId = <<"reauth_too_large">>,
+    AuthHook = {?MODULE, authenticate_by_data, []},
+    DisconnHook = {?MODULE, notify_disconnected, [self(), ClientId]},
+    ok = emqx_hooks:add('client.authenticate', AuthHook, ?HP_HIGHEST),
+    ok = emqx_hooks:add('client.disconnected', DisconnHook, ?HP_HIGHEST),
+    try
+        reauth_response_too_large(ClientId, Config)
+    after
+        emqx_hooks:del('client.authenticate', {?MODULE, authenticate_by_data}),
+        emqx_hooks:del('client.disconnected', {?MODULE, notify_disconnected})
+    end.
+
+reauth_response_too_large(ClientId, Config) ->
+    Method = <<"test-method">>,
+    Sock = raw_connect(Config, ClientId, true, #{
+        'Maximum-Packet-Size' => 200,
+        'Authentication-Method' => Method,
+        'Authentication-Data' => <<"connect">>
+    }),
+    ?assertMatch(?CONNACK_PACKET(?RC_SUCCESS, 0, _), raw_recv_packet(Sock)),
+    Auth = emqx_frame:serialize(
+        ?AUTH_PACKET(?RC_RE_AUTHENTICATE, #{
+            'Authentication-Method' => Method,
+            'Authentication-Data' => <<"reauth">>
+        }),
+        ?MQTT_PROTO_V5
+    ),
+    ok = raw_send(Sock, Auth),
+    assert_closed_without_data(Sock),
+    ?assertReceive({client_disconnected, ClientId, _}, 5000).
+
+%% The AUTH packet that answers a re-authentication carries 300 bytes of
+%% data, which do not fit in the Maximum Packet Size of 200.
+authenticate_by_data(#{auth_method := <<"test-method">>, auth_data := Data}, _Acc) ->
+    case Data of
+        <<"reauth">> -> {stop, {ok, #{}, binary:copy(<<"d">>, 300)}};
+        _ -> {stop, {ok, #{}}}
+    end;
+authenticate_by_data(_Credential, _Acc) ->
+    ok.
+
+raw_send({tcp, Sock}, Bin) ->
+    gen_tcp:send(Sock, Bin);
+raw_send({ws, ConnPid, StreamRef}, Bin) ->
+    gun:ws_send(ConnPid, StreamRef, {binary, Bin}).
+
+raw_recv_packet(Sock) ->
+    raw_recv_packet(Sock, emqx_frame:initial_parse_state(#{version => ?MQTT_PROTO_V5})).
+
+raw_recv_packet(Sock, ParseState) ->
+    Data =
+        receive
+            {tcp, _, D} -> D;
+            {gun_ws, _, _, {binary, D}} -> D
+        after 5000 ->
+            ct:fail({no_packet, Sock})
+        end,
+    case emqx_frame:parse(Data, ParseState) of
+        {#mqtt_packet{} = Packet, <<>>, _} -> Packet;
+        {_More, NParseState} -> raw_recv_packet(Sock, NParseState)
+    end.
+
+raw_connect(Config, ClientId, CleanStart, Props) ->
+    Connect = emqx_frame:serialize(
+        ?CONNECT_PACKET(#mqtt_packet_connect{
+            proto_ver = ?MQTT_PROTO_V5,
+            proto_name = <<"MQTT">>,
+            clean_start = CleanStart,
+            clientid = ClientId,
+            properties = Props
+        }),
+        ?MQTT_PROTO_V5
+    ),
+    Port = ?config(port, Config),
+    case ?config(conn_fun, Config) of
+        connect ->
+            {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, true}], 5000),
+            ok = gen_tcp:send(Sock, Connect),
+            {tcp, Sock};
+        ws_connect ->
+            {ok, ConnPid} = gun:open("127.0.0.1", Port, #{retry => 0}),
+            {ok, _} = gun:await_up(ConnPid, 5000),
+            StreamRef = gun:ws_upgrade(ConnPid, "/mqtt", [], #{
+                protocols => [{<<"mqtt">>, gun_ws_h}]
+            }),
+            receive
+                {gun_upgrade, ConnPid, StreamRef, [<<"websocket">>], _} -> ok
+            after 5000 ->
+                ct:fail(ws_upgrade_timeout)
+            end,
+            ok = gun:ws_send(ConnPid, StreamRef, {binary, Connect}),
+            {ws, ConnPid, StreamRef}
+    end.
+
+assert_closed_without_data({tcp, Sock}) ->
+    receive
+        {tcp_closed, Sock} -> ok;
+        {tcp, Sock, Data} -> ct:fail({unexpected_data, Data})
+    after 5000 ->
+        ct:fail(not_closed)
+    end;
+assert_closed_without_data({ws, ConnPid, StreamRef}) ->
+    receive
+        {gun_ws, ConnPid, StreamRef, {binary, Data}} ->
+            ct:fail({unexpected_data, Data});
+        {gun_ws, ConnPid, StreamRef, Close} when element(1, Close) =:= close; Close =:= close ->
+            gun:close(ConnPid);
+        {gun_down, ConnPid, _, _, _} ->
+            gun:close(ConnPid)
+    after 5000 ->
+        ct:fail(not_closed)
+    end.
+
+-doc """
+A Will Payload Format Indicator other than 0 or 1 is allowed on purpose.
+""".
+t_connect_will_payload_format_indicator_any(Config) ->
+    ConnFun = ?config(conn_fun, Config),
+    {ok, Client} = emqtt:start_link([
+        {proto_ver, v5},
+        {will_flag, true},
+        {will_topic, <<"will/t">>},
+        {will_payload, <<"will">>},
+        {will_props, #{'Payload-Format-Indicator' => 2}}
+        | Config
+    ]),
+    ?assertMatch({ok, _}, emqtt:ConnFun(Client)),
+    ok = emqtt:disconnect(Client).
 
 t_share_subscribe_no_local(Config) ->
     ConnFun = ?config(conn_fun, Config),
